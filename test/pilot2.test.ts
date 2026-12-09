@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { diffLineCount, git } from '../src/git.ts';
-import { jestFailures, projectContext, resolveCommand, runChecks, runSetup } from '../src/handlers/context.ts';
+import { checkEnvironment, jestFailures, projectContext, resolveCommand, runChecks, runSetup } from '../src/handlers/context.ts';
 import { deriveDevVerdict, deriveQaVerdict } from '../src/handlers/verdicts.ts';
 import type { ProjectProfile } from '../src/projects.ts';
 import { VALID_ENVELOPE } from '../src/provider/fake.ts';
@@ -69,6 +69,11 @@ describe('baseline-aware Jest check', () => {
     assert.equal(result.passed, false);
     assert.match(result.outputTail, /did not produce a report/);
   });
+});
+
+test('checks and setup do not inherit the settings of an outer npm run', () => {
+  const env = checkEnvironment({ PATH: 'p', npm_config_loglevel: 'silent', npm_lifecycle_event: 'harness', NPM_CONFIG_USERCONFIG: 'x', INIT_CWD: 'c', NODE_TEST_CONTEXT: 'child' });
+  assert.deepEqual(Object.keys(env), ['PATH']);
 });
 
 test('npm runs without a shell through npm-cli.js', async () => {

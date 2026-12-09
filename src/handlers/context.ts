@@ -59,8 +59,13 @@ export async function withHeartbeat<T>(ctx: HandlerContext, leases: Lease | Leas
  * must give the same answer wherever the harness runs.
  */
 export function checkEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const clean = { ...env };
-  delete clean.NODE_TEST_CONTEXT;
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    // npm_* and INIT_CWD come from launching the harness with `npm run`: an inner `npm ci` inherited
+    // its silent log level and settings, and failed with no output. Checks must not depend on that.
+    if (key === 'NODE_TEST_CONTEXT' || key === 'INIT_CWD' || /^npm_/i.test(key)) continue;
+    clean[key] = value;
+  }
   return clean;
 }
 
