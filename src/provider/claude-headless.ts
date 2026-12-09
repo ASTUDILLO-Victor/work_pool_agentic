@@ -54,6 +54,25 @@ export interface ParsedOutput {
   permissionDenials: PermissionDenial[];
   envelope: unknown;
   envelopeSource: EnvelopeSource;
+  details: Record<string, unknown>;
+}
+
+/** Facts that explain the numbers: whether the cost is a list price, how long the cache lives, why the run stopped. */
+function detailsOf(json: Record<string, unknown>): Record<string, unknown> {
+  const usage = isRecord(json.usage) ? json.usage : {};
+  const cacheCreation = isRecord(usage.cache_creation) ? usage.cache_creation : {};
+  const outputDetails = isRecord(usage.output_tokens_details) ? usage.output_tokens_details : {};
+  const firstModel = isRecord(json.modelUsage) ? Object.values(json.modelUsage).find(isRecord) : undefined;
+  return {
+    terminalReason: json.terminal_reason ?? null,
+    stopReason: json.stop_reason ?? null,
+    costBasis: firstModel?.costBasis ?? null,
+    cacheWrite1hTokens: asNumber(cacheCreation.ephemeral_1h_input_tokens),
+    cacheWrite5mTokens: asNumber(cacheCreation.ephemeral_5m_input_tokens),
+    thinkingTokens: asNumber(outputDetails.thinking_tokens),
+    apiDurationMs: asNumber(json.duration_api_ms),
+    apiErrorStatus: json.api_error_status ?? null,
+  };
 }
 
 function extractEnvelope(json: Record<string, unknown>, resultText: string | null): { envelope: unknown; source: EnvelopeSource } {
@@ -86,7 +105,7 @@ export function parseOutput(stdout: string): ParsedOutput {
   }
   const empty: TokenUsage = { inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null };
   if (!json) {
-    return { json: null, subtype: null, isError: true, resultText: null, costUsd: null, numTurns: null, providerDurationMs: null, usage: empty, modelIds: [], permissionDenials: [], envelope: null, envelopeSource: 'none' };
+    return { json: null, subtype: null, isError: true, resultText: null, costUsd: null, numTurns: null, providerDurationMs: null, usage: empty, modelIds: [], permissionDenials: [], envelope: null, envelopeSource: 'none', details: {} };
   }
 
   const resultText = typeof json.result === 'string' ? json.result : null;
@@ -118,6 +137,7 @@ export function parseOutput(stdout: string): ParsedOutput {
     permissionDenials,
     envelope,
     envelopeSource: source,
+    details: detailsOf(json),
   };
 }
 
@@ -179,6 +199,7 @@ export class ClaudeHeadlessProvider implements Provider {
       envelopeSource: parsed.envelopeSource,
       envelopeProblems: problems,
       errorText: shortError(status, parsed, result),
+      details: parsed.details,
       rawPath: `${base}.stdout.json`,
     };
   }

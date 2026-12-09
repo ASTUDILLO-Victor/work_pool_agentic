@@ -54,6 +54,8 @@ export interface RunOutcome {
   envelopeProblems: string[];
   /** Short error text for the run record; the full output is in rawPath. */
   errorText: string | null;
+  /** Provider-specific facts worth keeping with the run (cost basis, cache lifetimes, stop reasons). */
+  details: Record<string, unknown>;
   rawPath: string;
 }
 

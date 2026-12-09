@@ -54,7 +54,7 @@ export async function recordRun(db: Queryable, context: RunContext, request: Run
       outcome.envelopeSource,
       outcome.envelopeProblems,
       outcome.rawPath,
-      JSON.stringify({ ...context.notes, subtype: outcome.subtype, error: outcome.errorText }),
+      JSON.stringify({ ...context.notes, ...outcome.details, subtype: outcome.subtype, error: outcome.errorText }),
     ],
   );
   if (!rowCount) throw new StaleFencingTokenError(`work:${context.workItemId}`, context.fencingToken);

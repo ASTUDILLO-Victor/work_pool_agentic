@@ -41,6 +41,7 @@ export class FakeProvider implements Provider {
       envelopeSource: 'structured_output',
       envelopeProblems: [],
       errorText: null,
+      details: {},
       rawPath: '',
       ...overrides,
     };
