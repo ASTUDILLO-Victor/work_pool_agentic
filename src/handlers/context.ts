@@ -6,6 +6,7 @@ import type { Actor } from '../events.ts';
 import { heartbeat, type Lease } from '../leases.ts';
 import { runProcess } from '../process.ts';
 import type { Provider } from '../provider/types.ts';
+import type { QaAdapters } from '../qa/adapters.ts';
 import type { Check } from '../queue.ts';
 import type { CheckResult } from './verdicts.ts';
 
@@ -19,6 +20,8 @@ export interface HandlerContext {
   heartbeatMs: number;
   now: () => Date;
   log: (message: string) => void;
+  /** Deployment and suite adapters; required only by QA items. */
+  qa?: QaAdapters;
 }
 
 export const actorOf = (ctx: HandlerContext): Actor => ({ kind: 'system', id: ctx.workerId });
@@ -26,19 +29,22 @@ export const actorOf = (ctx: HandlerContext): Actor => ({ kind: 'system', id: ct
 export const commandLine = (check: Check): string => [check.command, ...check.args].join(' ');
 
 /**
- * Keeps the work lease alive while `work` runs. If a heartbeat is rejected the lease is lost: the
+ * Keeps the given leases alive while `work` runs. If a heartbeat is rejected a lease is lost: the
  * result must not be recorded, so this throws after `work` ends.
  */
-export async function withHeartbeat<T>(ctx: HandlerContext, lease: Lease, work: () => Promise<T>): Promise<T> {
+export async function withHeartbeat<T>(ctx: HandlerContext, leases: Lease | Lease[], work: () => Promise<T>): Promise<T> {
+  const held = Array.isArray(leases) ? leases : [leases];
   let lost: Error | null = null;
   const timer = setInterval(() => {
-    heartbeat(ctx.db, lease.leaseId, lease.fencingToken, ctx.ttlSeconds, ctx.now()).catch((error: Error) => {
-      lost ??= error;
-    });
+    for (const lease of held) {
+      heartbeat(ctx.db, lease.leaseId, lease.fencingToken, ctx.ttlSeconds, ctx.now()).catch((error: Error) => {
+        lost ??= new Error(`The lease on ${lease.targetId} was lost while working: ${error.message}`);
+      });
+    }
   }, ctx.heartbeatMs);
   try {
     const result = await work();
-    if (lost) throw new Error(`The lease on ${lease.targetId} was lost while working: ${(lost as Error).message}`);
+    if (lost) throw lost;
     return result;
   } finally {
     clearInterval(timer);

@@ -2,6 +2,7 @@
 // agent declares is one input, never the deciding one.
 import type { ResultEnvelope } from '../provider/envelope.ts';
 import type { RunStatus } from '../provider/types.ts';
+import type { SuiteResult, VerificationLevel } from '../qa/adapters.ts';
 import type { Verdict } from '../queue.ts';
 
 export interface CheckResult {
@@ -66,3 +67,29 @@ export function deriveReviewVerdict(runStatus: RunStatus, envelope: ResultEnvelo
 }
 
 export const isPassing = (verdict: Verdict | null): boolean => verdict === 'PASSED' || verdict === 'PASSED_WITH_WARNINGS';
+
+export interface QaEvidence {
+  deployOk: boolean;
+  ready: boolean;
+  level: VerificationLevel;
+  suite: Pick<SuiteResult, 'exitCode' | 'total' | 'failed' | 'failures'> | null;
+  healthyAfter: boolean | null;
+}
+
+/**
+ * The decision matrix of section 7.3. The order matters: a product failure can only be claimed when
+ * the right version was deployed and the environment stayed healthy through the tests.
+ */
+export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
+  if (!evidence.deployOk) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the deployment of the candidate failed'] };
+  if (!evidence.ready) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the environment never became ready'] };
+  if (evidence.level !== 'MACHINE_VERIFIED') return { verdict: 'BLOCKED', status: 'blocked', reasons: [`the deployed version could not be verified (${evidence.level})`] };
+  if (!evidence.suite) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the suite did not run'] };
+  if (evidence.healthyAfter === false) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the environment was not healthy after the tests, so failures cannot be blamed on the product'] };
+  if (evidence.suite.total === 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: ['the suite ran no test'] };
+  if (evidence.suite.failed > 0 || evidence.suite.exitCode !== 0) {
+    const reasons = evidence.suite.failures.map((f) => `QA test "${f.name}" failed: ${f.message}`);
+    return { verdict: 'FAILED', status: 'completed', reasons: reasons.length > 0 ? reasons : [`the suite exited with ${evidence.suite.exitCode}`] };
+  }
+  return { verdict: 'PASSED', status: 'completed', reasons: [] };
+}
