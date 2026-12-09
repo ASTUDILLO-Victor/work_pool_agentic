@@ -153,7 +153,8 @@ export function classify(parsed: ParsedOutput, result: Pick<ProcessResult, 'time
 
 function shortError(status: RunStatus, parsed: ParsedOutput, result: ProcessResult): string | null {
   if (status === 'ok') return null;
-  const text = parsed.resultText || result.stderr || result.stdout;
+  const errors = Array.isArray(parsed.json?.errors) ? parsed.json.errors.map(String).join('; ') : '';
+  const text = errors || parsed.resultText || result.stderr || result.stdout;
   return `${status}${parsed.subtype ? ` (${parsed.subtype})` : ''}: ${text.trim().slice(-400)}`;
 }
 

@@ -30,10 +30,10 @@ const RUN_TIMEOUT_MS = 15 * 60_000;
 const READ_TOOLS = ['Read', 'Glob', 'Grep'];
 // On Windows Claude Code runs commands through its PowerShell tool, so a Bash rule alone does not
 // cover them (seen in the first M3 and M4 runs: both test runs were denied).
+// Edit and Write are NOT listed: a rule without a path allows writing anywhere, which let the first
+// M5 run create a file outside the worktree. Edits inside the worktree come from acceptEdits.
 const FIX_TOOLS = [
   ...READ_TOOLS,
-  'Edit',
-  'Write',
   'Bash(node --test)',
   'Bash(node --test:*)',
   'PowerShell(node --test)',
