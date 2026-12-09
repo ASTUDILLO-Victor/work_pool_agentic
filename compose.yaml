@@ -1,0 +1,25 @@
+# Local state database for the harness.
+# Values come from the env file outside the repository (see README):
+#   docker compose --env-file <env file> up -d --wait
+name: harness
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: harness
+      POSTGRES_USER: harness
+      POSTGRES_PASSWORD: ${HARNESS_PG_PASSWORD:?HARNESS_PG_PASSWORD is not set}
+    ports:
+      - "127.0.0.1:${HARNESS_PG_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harness -d harness"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  pgdata:

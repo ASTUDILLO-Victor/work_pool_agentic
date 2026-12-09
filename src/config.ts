@@ -1,0 +1,86 @@
+// Configuration is read from an env file that lives outside the repository and outside the data
+// directory (WP-ADR-008). Process environment variables take precedence over the file.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
+
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+const PG_USER = 'harness';
+const PG_DATABASE = 'harness';
+const PG_HOST = '127.0.0.1';
+const DEFAULT_PG_PORT = 55432;
+
+export const REQUIRED_KEYS = ['HARNESS_PG_PASSWORD', 'HARNESS_DATA_DIR'] as const;
+
+export interface HarnessConfig {
+  envFile: string;
+  pgPort: number;
+  databaseUrl: string;
+  dataDir: string;
+}
+
+export class ConfigError extends Error {
+  override name = 'ConfigError';
+}
+
+export function envFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  return env.HARNESS_ENV_FILE ?? path.join(os.homedir(), '.harness', 'harness.env');
+}
+
+export function readEnvFile(file: string): Record<string, string> | undefined {
+  if (!fs.existsSync(file)) return undefined;
+  const parsed = parseEnv(fs.readFileSync(file, 'utf8'));
+  const values: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed)) if (value !== undefined) values[key] = value;
+  return values;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): HarnessConfig {
+  const envFile = envFilePath(env);
+  const fromFile = readEnvFile(envFile) ?? {};
+  const get = (key: string): string | undefined => env[key] ?? fromFile[key];
+
+  const missing = REQUIRED_KEYS.filter((key) => !get(key));
+  if (missing.length > 0) {
+    throw new ConfigError(
+      `Missing ${missing.join(', ')}. Run "npm run harness -- init" (env file: ${envFile}).`,
+    );
+  }
+
+  const pgPort = Number(get('HARNESS_PG_PORT') ?? DEFAULT_PG_PORT);
+  if (!Number.isInteger(pgPort) || pgPort <= 0) throw new ConfigError(`HARNESS_PG_PORT is not a port: ${get('HARNESS_PG_PORT')}`);
+
+  const password = get('HARNESS_PG_PASSWORD') as string;
+  return {
+    envFile,
+    pgPort,
+    databaseUrl: buildDatabaseUrl(password, pgPort, PG_DATABASE),
+    dataDir: path.resolve(get('HARNESS_DATA_DIR') as string),
+  };
+}
+
+export function buildDatabaseUrl(password: string, port: number, database: string): string {
+  return `postgresql://${PG_USER}:${encodeURIComponent(password)}@${PG_HOST}:${port}/${database}`;
+}
+
+/** Same server and credentials, another database (used by the tests). */
+export function databaseUrlFor(config: HarnessConfig, database: string): string {
+  const url = new URL(config.databaseUrl);
+  url.pathname = `/${database}`;
+  return url.toString();
+}
+
+export function defaultEnvFileContent(): string {
+  const dataDir = path.resolve(REPO_ROOT, '..', 'harness-data');
+  return [
+    '# Harness local configuration. Not versioned: it holds a secret.',
+    `HARNESS_PG_PORT=${DEFAULT_PG_PORT}`,
+    `HARNESS_PG_PASSWORD=${crypto.randomBytes(24).toString('hex')}`,
+    `HARNESS_DATA_DIR=${dataDir}`,
+    '',
+  ].join('\n');
+}
