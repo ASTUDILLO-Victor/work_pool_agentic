@@ -56,7 +56,7 @@ export async function recordRun(db: Queryable, context: RunContext, request: Run
         outcome.envelopeSource,
         outcome.envelopeProblems,
         outcome.rawPath,
-        JSON.stringify({ ...context.notes, ...outcome.details, subtype: outcome.subtype, error: outcome.errorText }),
+        JSON.stringify({ ...context.notes, ...outcome.details, subtype: outcome.subtype, error: outcome.errorText, guard: outcome.guard }),
       ],
     );
     if (!rowCount) throw new StaleFencingTokenError(`work:${context.workItemId}`, context.fencingToken);
@@ -75,9 +75,14 @@ export async function recordRun(db: Queryable, context: RunContext, request: Run
         costUsd: outcome.costUsd,
         numTurns: outcome.numTurns,
         permissionDenials: outcome.permissionDenials.length,
+        guardDecisions: outcome.guard?.decisions ?? null,
+        guardDenials: outcome.guard?.denied.length ?? null,
         envelopeValid: outcome.envelope !== null,
         rawPath: outcome.rawPath,
       },
     });
+    for (const denial of outcome.guard?.denied ?? []) {
+      emit(client, { type: 'guard.denied', actor: { kind: 'system', id: 'guard' }, occurredAt: context.finishedAt, workItemId: context.workItemId, runId: context.runId, payload: denial });
+    }
   });
 }

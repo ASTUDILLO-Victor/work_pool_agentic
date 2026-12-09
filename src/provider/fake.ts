@@ -42,6 +42,7 @@ export class FakeProvider implements Provider {
       envelopeProblems: [],
       errorText: null,
       details: {},
+      guard: request.guard ? { decisions: 1, denied: [] } : null,
       rawPath: '',
       ...overrides,
     };

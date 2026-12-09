@@ -3,13 +3,26 @@
 // and AmbienteErpIA\.claude\tooling\probar-permisos.mjs (prompt on stdin, permission_denials, usage limits).
 import fs from 'node:fs';
 import path from 'node:path';
+import { REPO_ROOT } from '../config.ts';
+import type { GuardPolicy } from '../guard/policy.ts';
 import { runProcess, type ProcessResult } from '../process.ts';
 import { envelopeProblems, RESULT_SCHEMA_JSON, type ResultEnvelope } from './envelope.ts';
-import type { EnvelopeSource, PermissionDenial, Provider, RunOutcome, RunRequest, RunStatus, TokenUsage } from './types.ts';
+import type { EnvelopeSource, GuardSummary, PermissionDenial, Provider, RunOutcome, RunRequest, RunStatus, TokenUsage } from './types.ts';
 
 const USAGE_LIMIT = /session limit|usage limit|rate limit|resets \d|limit reached/i;
+const GUARD_HOOK = path.join(REPO_ROOT, 'src', 'guard', 'hook.ts');
+const forward = (p: string) => p.replace(/\\/g, '/');
 
-export function buildArgs(request: RunRequest, schemaJson = RESULT_SCHEMA_JSON): string[] {
+/** Settings passed with --settings: only the guard hook, on every tool. */
+export function guardSettings(nodeExecutable = process.execPath, hook = GUARD_HOOK): Record<string, unknown> {
+  return {
+    hooks: {
+      PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `"${forward(nodeExecutable)}" "${forward(hook)}"`, timeout: 15 }] }],
+    },
+  };
+}
+
+export function buildArgs(request: RunRequest, schemaJson = RESULT_SCHEMA_JSON, settingsPath?: string): string[] {
   const args = [
     '-p',
     '--output-format', 'json',
@@ -24,8 +37,19 @@ export function buildArgs(request: RunRequest, schemaJson = RESULT_SCHEMA_JSON):
   ];
   if (request.allowedTools.length > 0) args.push('--allowedTools', request.allowedTools.join(','));
   if (request.isolation === 'safe-mode') args.push('--safe-mode');
-  else args.push('--setting-sources', 'project', '--strict-mcp-config', '--disable-slash-commands');
+  else args.push('--setting-sources', request.isolation === 'harness-only' ? '' : 'project', '--strict-mcp-config', '--disable-slash-commands');
+  if (settingsPath) args.push('--settings', settingsPath);
+  if (request.appendSystemPrompt) args.push('--append-system-prompt', request.appendSystemPrompt);
   return args;
+}
+
+export function readGuardLog(logPath: string): GuardSummary {
+  if (!fs.existsSync(logPath)) return { decisions: 0, denied: [] };
+  const entries = fs.readFileSync(logPath, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as { tool: string | null; decision: string; rule: string; reason: string; target?: string });
+  return {
+    decisions: entries.length,
+    denied: entries.filter((e) => e.decision === 'deny').map(({ tool, rule, reason, target }) => ({ tool, rule, reason, ...(target ? { target } : {}) })),
+  };
 }
 
 /** The child must not inherit the variables of the Claude Code session this process may run in. */
@@ -167,26 +191,46 @@ export class ClaudeHeadlessProvider implements Provider {
   }
 
   async run(request: RunRequest): Promise<RunOutcome> {
-    const args = buildArgs(request);
     fs.mkdirSync(request.rawDir, { recursive: true });
     const base = path.join(request.rawDir, request.runId.replace(/[^\w.-]/g, '_'));
+    const env = childEnvironment();
+
+    let settingsPath: string | undefined;
+    let guardLog: string | undefined;
+    if (request.guard) {
+      if (request.isolation === 'safe-mode') throw new Error('safe-mode ignores hooks from --settings: a guarded run needs harness-only isolation.');
+      guardLog = `${base}.guard.jsonl`;
+      const policy: GuardPolicy = { version: 1, ...request.guard, logPath: guardLog };
+      const policyPath = `${base}.guard-policy.json`;
+      settingsPath = `${base}.settings.json`;
+      fs.writeFileSync(policyPath, JSON.stringify(policy, null, 2));
+      fs.writeFileSync(settingsPath, JSON.stringify(guardSettings(), null, 2));
+      fs.rmSync(guardLog, { force: true });
+      env.HARNESS_GUARD_POLICY = policyPath;
+    }
+
+    const args = buildArgs(request, RESULT_SCHEMA_JSON, settingsPath);
     // The schema is long and identical for every run: it is recorded once in the schema file, not here.
     fs.writeFileSync(`${base}.request.json`, JSON.stringify({ args: args.map((a) => (a === RESULT_SCHEMA_JSON ? '<result-schema.json>' : a)), cwd: request.cwd, prompt: request.prompt }, null, 2));
 
-    const result = await runProcess(this.executable, args, {
-      cwd: request.cwd,
-      input: request.prompt,
-      timeoutMs: request.timeoutMs,
-      env: childEnvironment(),
-    });
+    const result = await runProcess(this.executable, args, { cwd: request.cwd, input: request.prompt, timeoutMs: request.timeoutMs, env });
     fs.writeFileSync(`${base}.stdout.json`, result.stdout);
     if (result.stderr) fs.writeFileSync(`${base}.stderr.txt`, result.stderr);
 
     const parsed = parseOutput(result.stdout);
-    const status = classify(parsed, result);
+    let status = classify(parsed, result);
+    let errorText = shortError(status, parsed, result);
+    const guard = guardLog ? readGuardLog(guardLog) : null;
+    // The structured result itself goes through the hook, so a guarded run that finished with no
+    // decision at all means the hook never ran: nothing the agent did was checked.
+    if (guard && guard.decisions === 0 && status === 'ok') {
+      status = 'error';
+      errorText = 'error: the guard hook never ran, so the run cannot be trusted';
+    }
     const problems = parsed.envelopeSource === 'none' ? ['no envelope in the output'] : envelopeProblems(parsed.envelope);
     return {
       status,
+      guard,
       exitCode: result.exitCode,
       durationMs: result.durationMs,
       providerDurationMs: parsed.providerDurationMs,
@@ -199,7 +243,7 @@ export class ClaudeHeadlessProvider implements Provider {
       envelope: problems.length === 0 ? (parsed.envelope as ResultEnvelope) : null,
       envelopeSource: parsed.envelopeSource,
       envelopeProblems: problems,
-      errorText: shortError(status, parsed, result),
+      errorText,
       details: parsed.details,
       rawPath: `${base}.stdout.json`,
     };
