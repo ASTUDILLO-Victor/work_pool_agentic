@@ -35,8 +35,8 @@ Setup
 Work
   submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b]
                              Queue a change for an agent. Checks and scope default to the project profile.
-  submit qa --project <id> --branch <name>
-                             Queue QA for the head of an existing branch.
+  submit qa --project <id> --branch <name> --goal "<what the change is meant to do>"
+                             Queue QA for the head of an existing branch. The goal guides any rework.
   worker [--once | --until-idle] [--pools dev,review,qa]
                              Process items. Without a mode it keeps polling until Ctrl+C.
   status [<item id>]         Latest items, or the whole chain an item belongs to.
@@ -118,7 +118,9 @@ async function submitDev(pool: Pool, args: string[]): Promise<number> {
 async function submitQa(pool: Pool, args: string[]): Promise<number> {
   const projectId = option(args, '--project');
   const branch = option(args, '--branch');
-  if (!projectId || !branch) throw new Error('submit qa needs --project and --branch.');
+  const goal = option(args, '--goal');
+  // Without the intent of the change, a rework can only guess it (and did, from the branch name).
+  if (!projectId || !branch || !goal) throw new Error('submit qa needs --project, --branch and --goal.');
   const project = await requireProject(pool, projectId);
   const qa = project.profile.qa;
   if (!qa) throw new Error(`Project ${projectId} has no QA profile.`);
@@ -137,7 +139,7 @@ async function submitQa(pool: Pool, args: string[]): Promise<number> {
     risk: project.profile.dev.risk,
     priority: 'P1',
     idempotency_key: `${projectId}:qa:${commit}:${qa.suite.ref}`,
-    goal: `QA of ${branch} at ${commit.slice(0, 12)}`,
+    goal,
     inputs: [{ kind: 'commit', ...subject }],
     scope: { allow: project.profile.dev.scopeAllow, deny: project.profile.dev.scopeDeny },
     requires: ['docker', 'git'],

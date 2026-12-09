@@ -34,8 +34,19 @@ export async function reworkCount(db: Queryable, itemId: string): Promise<number
   return rows[0]?.n ?? 0;
 }
 
+/**
+ * The product contract the change must satisfy: QA failures seen anywhere up the chain. It travels
+ * to every later item, so a developer or reviewer never "fixes" the change by contradicting it
+ * (seen in the first real QA-failure demo: a reviewer asked to rewrite the tests to match the bug).
+ */
+export function contractOf(item: WorkItem): string[] {
+  return Array.isArray(item.envelope.contract) ? (item.envelope.contract as string[]) : [];
+}
+
 function child(parent: WorkItem, now: Date, type: WorkItemEnvelope['type'], pool: string, fields: Partial<WorkItemEnvelope>): WorkItemEnvelope {
+  const contract = contractOf(parent);
   return {
+    ...(contract.length > 0 ? { contract } : {}),
     id: newItemId(now),
     type,
     pool,
@@ -64,8 +75,10 @@ export function reviewItem(parent: WorkItem, subject: Subject, now: Date): WorkI
   });
 }
 
-export function reworkItem(parent: WorkItem, findings: string[], from: { baseRef: string; baseSha: string }, now: Date): WorkItemEnvelope {
+export function reworkItem(parent: WorkItem, findings: string[], from: { baseRef: string; baseSha: string }, now: Date, contract: string[] = []): WorkItemEnvelope {
+  const merged = [...new Set([...contractOf(parent), ...contract])];
   return child(parent, now, 'rework', 'dev', {
+    ...(merged.length > 0 ? { contract: merged } : {}),
     inputs: [{ kind: 'commit', sha: from.baseRef }],
     requires: ['provider:anthropic', 'git'],
     deliverable: { kind: 'patch' },

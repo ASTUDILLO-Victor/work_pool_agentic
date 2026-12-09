@@ -146,7 +146,7 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
     followUp = approvalItem(item, subject, `QA passed on ${subject.commit.slice(0, 12)}: ${counts}. Evidence manifest ${evidence.manifestSha256.slice(0, 12)}.`, now);
   } else if (judgement.verdict === 'FAILED' && (await reworkCount(ctx.db, item.id)) < MAX_REWORK_CYCLES) {
     const findings = [...judgement.reasons, 'The QA suite is the product contract and lives in another repository: change the code, not the expectations.'];
-    followUp = reworkItem(item, findings, { baseRef: subject.commit, baseSha: subject.base }, now);
+    followUp = reworkItem(item, findings, { baseRef: subject.commit, baseSha: subject.base }, now, judgement.reasons);
   } else {
     followUp = approvalItem(item, subject, `QA ${judgement.verdict}: ${judgement.reasons.join(' | ')}${restored ? '' : ' The environment is QUARANTINED.'}`, now);
   }

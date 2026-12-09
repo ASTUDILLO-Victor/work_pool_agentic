@@ -24,8 +24,15 @@ function findingsFor(judgement: DevJudgement, checks: CheckResult[]): string[] {
   return [...judgement.reasons, ...failedOutput];
 }
 
+/** The diff hash of an empty diff: the change cancels out against its base. */
+export const EMPTY_DIFF_SHA256 = sha256('');
+
 async function nextAfterDev(ctx: HandlerContext, item: WorkItem, judgement: DevJudgement, subject: Subject | null, checks: CheckResult[], start: { ref: string; baseSha: string }): Promise<WorkItemEnvelope | null> {
   const now = ctx.now();
+  if (isPassing(judgement.verdict) && subject?.diff_sha256 === EMPTY_DIFF_SHA256) {
+    // Nothing to review or test: the branch ends up identical to its base (for example, a rework that reverted an accidental change).
+    return approvalItem(item, null, `The change cancels out: ${subject.branch} at ${subject.commit.slice(0, 12)} is identical to its base ${subject.base.slice(0, 12)}. There is nothing to merge; consider dropping the branch.`, now);
+  }
   if (isPassing(judgement.verdict) && subject) return reviewItem(item, subject, now);
   if (judgement.verdict === 'BLOCKED') return approvalItem(item, null, `The agent is blocked: ${judgement.reasons.join(' | ')}`, now);
   if (judgement.verdict === 'FAILED') {

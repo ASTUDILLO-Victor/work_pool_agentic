@@ -104,6 +104,29 @@ describe('dev items', () => {
     assert.ok((rework?.envelope.prior_findings as string[]).some((f) => f.includes('test/money.test.js')));
   });
 
+  test('a change that cancels out against its base goes to the person, not to review', async () => {
+    // main gets a working slugify, then a branch adds an accidental change that the agent reverts.
+    fs.writeFileSync(path.join(project.repo, 'src', 'slugify.js'), FIXED_SLUGIFY);
+    git(project.repo, 'commit', '-q', '-am', 'fix slugify');
+    const base = git(project.repo, 'rev-parse', 'main');
+    const original = fs.readFileSync(path.join(project.repo, 'src', 'money.js'), 'utf8');
+    git(project.repo, 'checkout', '-q', '-b', 'accident');
+    fs.appendFileSync(path.join(project.repo, 'src', 'money.js'), '// accidental\n');
+    git(project.repo, 'commit', '-q', '-am', 'accident');
+    git(project.repo, 'checkout', '-q', 'main');
+
+    await submit(pool, { ...devEnvelope('WI-1'), type: 'rework', base_ref: 'accident', base_sha: base }, new Date());
+    const reverting = new FakeProvider((request) => {
+      fs.writeFileSync(path.join(request.cwd, 'src', 'money.js'), original);
+      return { envelope: { ...VALID_ENVELOPE, validation: 'pass' } };
+    });
+    const done = await claimAndRun(['dev'], reverting);
+    assert.equal(done.verdict, 'PASSED');
+    const [next] = await childOf('WI-1');
+    assert.equal(next?.type, 'approval');
+    assert.match(String(next?.envelope.note), /cancels out/);
+  });
+
   test('after two failed reworks the chain goes to the person instead of looping', async () => {
     await submit(pool, devEnvelope('WI-1'), new Date());
     const doNothing = new FakeProvider(() => ({}));

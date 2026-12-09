@@ -9,6 +9,17 @@ const ENVELOPE_RULE =
 
 const MAX_DIFF_CHARS = 60_000;
 
+function contractLines(item: WorkItem): string[] {
+  const contract = Array.isArray(item.envelope.contract) ? (item.envelope.contract as string[]) : [];
+  if (contract.length === 0) return [];
+  return [
+    'Product contract: the QA suite of this project, kept in another repository, failed on an earlier version of this change. ' +
+      'The change must make these pass. Do not change unit tests or code to match the failing behavior; ' +
+      'if the goal itself contradicts the contract, set status to "blocked" and explain it in limits, so a person decides.',
+    ...contract.map((line) => `- ${line.split('\n')[0]}`),
+  ];
+}
+
 export function devPrompt(item: WorkItem): string {
   const scope = item.envelope.scope;
   const checks = (item.envelope.checks ?? []).map(commandLine);
@@ -22,6 +33,7 @@ export function devPrompt(item: WorkItem): string {
     ...(findings.length > 0
       ? ['A previous attempt was rejected. Address each of these findings, quoted as they were reported:', ...findings.map((f) => `- ${f}`)]
       : []),
+    ...contractLines(item),
     'Do not commit, push or change git state: the harness commits for you. Change nothing the goal does not need.',
     ENVELOPE_RULE,
   ].join('\n');
@@ -34,6 +46,7 @@ export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[
     `Goal of the change: ${item.envelope.goal}`,
     `Allowed scope: ${item.envelope.scope.allow.join(', ')}.`,
     `The harness already ran these checks on the reviewed commit and they passed: ${checksPassed.map((c) => `\`${c}\``).join(', ') || 'none'}.`,
+    ...contractLines(item),
     'Your working directory is the repository at the reviewed commit; read any file you need. Do not modify files.',
     `The diff from the base to the reviewed commit${truncated ? ` (truncated to ${MAX_DIFF_CHARS} characters)` : ''}:`,
     '```diff',
