@@ -9,9 +9,29 @@ export interface Environment {
   readyPath: string;
   versionPath: string;
   readyTimeoutSeconds: number;
+  /**
+   * How the deployed commit is proven. version-endpoint: the application reports it (MACHINE_VERIFIED).
+   * image-label: the running container's image carries the commit label set by the harness build
+   * (ARTIFACT_VERIFIED), for services without a version endpoint.
+   */
+  verification?: 'version-endpoint' | 'image-label';
+  /** Compose service that runs the application (image-label verification). Default "app". */
+  service?: string;
+  /** Harness files copied into the build checkout: destination in the checkout -> source under the harness repo. */
+  overlay?: Record<string, string>;
+  /** Secret names the build needs, passed to docker compose as environment variables (WP-ADR-021). */
+  buildSecrets?: string[];
+  /** Limit for build plus start. Default 10 minutes. */
+  deployTimeoutMinutes?: number;
 }
 
 export type VerificationLevel = 'MACHINE_VERIFIED' | 'ARTIFACT_VERIFIED' | 'OPERATOR_ATTESTED' | 'UNVERIFIED';
+
+const LEVEL_RANK: Record<VerificationLevel, number> = { UNVERIFIED: 0, OPERATOR_ATTESTED: 1, ARTIFACT_VERIFIED: 2, MACHINE_VERIFIED: 3 };
+
+export function levelAtLeast(level: VerificationLevel, minimum: VerificationLevel): boolean {
+  return LEVEL_RANK[level] >= LEVEL_RANK[minimum];
+}
 
 export interface DeployResult {
   ok: boolean;

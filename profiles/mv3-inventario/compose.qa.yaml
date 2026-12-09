@@ -1,0 +1,38 @@
+# QA environment of Murano V3 inventario run by the harness (WP-ADR-020): smoke only, WITHOUT any
+# database setting. The local Murano stack writes to the shared remote MySQL, so this container gets
+# no BD_* variable at all: a request that reaches the data layer cannot connect anywhere.
+#   APP_COMMIT=<sha> QA_PORT=<port> NPM_TOKEN=<from the harness> docker compose -p qa-mv3-inventario -f compose.qa.yaml up -d --build --wait
+services:
+  redis:
+    image: redis:alpine
+
+  app:
+    build:
+      context: .
+      dockerfile: .harness.Dockerfile
+      args:
+        COMMIT: ${APP_COMMIT:?APP_COMMIT is required}
+      secrets:
+        - npm_token
+    depends_on:
+      - redis
+    environment:
+      MS_IP: 0.0.0.0
+      MS_PUERTO: "5003"
+      REDIS_IP: redis
+      REDIS_PUERTO: "6379"
+      # Errors would otherwise be shipped to Elasticsearch.
+      GRABAR_LOG: "false"
+      # A throwaway key: no token issued anywhere can be valid here.
+      JWT_PUBLIC_KEY: harness-qa-smoke-key-not-a-secret
+    ports:
+      - "127.0.0.1:${QA_PORT:-58103}:5003"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5003/openapi.json').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+secrets:
+  npm_token:
+    environment: NPM_TOKEN

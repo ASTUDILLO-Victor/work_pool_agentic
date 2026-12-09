@@ -13,6 +13,7 @@ import { branchExists, diffText, headSha, sha256 } from './git.ts';
 import type { HandlerContext } from './handlers/context.ts';
 import { newItemId, type Subject } from './handlers/followups.ts';
 import { expireLeases } from './leases.ts';
+import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
 import { initPilot } from './pilot.ts';
 import { requireProject } from './projects.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
@@ -31,6 +32,10 @@ Setup
   db up | db migrate | db down
                              Start PostgreSQL and migrate / migrate only / stop (the volume is kept).
   pilot init                 Create the demo-app and demo-qa repositories and register them.
+  project add mv3-inventario --source <path to the inventario repository>
+                             Clone it (or update the clone), install dependencies, record the failing
+                             tests of its base branch and register it with its smoke QA environment.
+                             The source repository is only read.
 
 Work
   submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b]
@@ -104,7 +109,8 @@ async function submitDev(pool: Pool, args: string[]): Promise<number> {
     idempotency_key: `${projectId}:dev:${id}`,
     goal,
     inputs: [{ kind: 'branch', ref: project.profile.defaultBranch, sha: headSha(project.profile.repo, project.profile.defaultBranch) }],
-    scope: { allow: list(option(args, '--allow')) ?? project.profile.dev.scopeAllow, deny: list(option(args, '--deny')) ?? project.profile.dev.scopeDeny },
+    // --allow narrows the scope; --deny adds to the profile's denials, never replaces them (forbidden zones stay closed).
+    scope: { allow: list(option(args, '--allow')) ?? project.profile.dev.scopeAllow, deny: [...project.profile.dev.scopeDeny, ...(list(option(args, '--deny')) ?? [])] },
     requires: ['provider:anthropic', 'git'],
     deliverable: { kind: 'patch' },
     budget: { minutes_max: project.profile.dev.timeoutMinutes, on_exceed: 'abort', usd_max: project.profile.dev.budgetUsd },
@@ -286,6 +292,21 @@ async function main(argv: string[]): Promise<number> {
           return 0;
         });
       }
+      break;
+    case 'project':
+      if (sub === 'add' && rest[0] === MV3_INVENTARIO) {
+        const source = option(rest, '--source');
+        if (!source) throw new Error('project add mv3-inventario needs --source <path to the inventario repository>.');
+        return withPool(config, async (pool) => {
+          await migrate(pool);
+          const result = await addMuranoInventario(pool, config.dataDir, path.resolve(source), new Date(), (message) => console.log(message), person());
+          console.log(`Registered ${MV3_INVENTARIO} at ${result.baseSha.slice(0, 12)} (${result.profile.defaultBranch}).`);
+          console.log(`Failing tests on the base branch, kept as the baseline (${result.baselineFailures.length}):`);
+          for (const failure of result.baselineFailures) console.log(`  - ${failure}`);
+          return 0;
+        });
+      }
+      if (sub === 'add') throw new Error(`Only ${MV3_INVENTARIO} can be added for now.`);
       break;
     case 'submit':
       if (sub === 'dev') return withPool(config, (pool) => submitDev(pool, rest));

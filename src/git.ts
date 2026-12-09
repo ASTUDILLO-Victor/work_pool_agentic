@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync(
@@ -27,13 +28,22 @@ export function branchExists(repo: string, branch: string): boolean {
   }
 }
 
-/** Removes a worktree left by an earlier attempt of the same item, and its branch when asked. */
+/**
+ * Removes a worktree left by an earlier attempt of the same item, and its branch when asked.
+ * On Windows, Docker Desktop keeps a handle on a folder it used as build context while the environment
+ * runs, so the folder itself may refuse to go: git still forgets the worktree, and an empty leftover
+ * folder is harmless, so that case is not an error.
+ */
 export function removeWorktree(repo: string, dir: string, branch?: string): void {
   if (fs.existsSync(dir)) {
     try {
       git(repo, 'worktree', 'remove', '--force', dir);
     } catch {
-      fs.rmSync(dir, { recursive: true, force: true });
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Locked by another process; see above.
+      }
     }
   }
   git(repo, 'worktree', 'prune');
@@ -51,6 +61,20 @@ export function changedFiles(cwd: string): string[] {
   const modified = lines(git(cwd, 'diff', '--name-only', '--ignore-cr-at-eol', 'HEAD'));
   const added = lines(git(cwd, 'ls-files', '--others', '--exclude-standard'));
   return [...new Set([...modified, ...added])].sort();
+}
+
+/** Lines added plus removed in the working tree, new files included (binary files count 0). */
+export function diffLineCount(cwd: string): number {
+  let total = 0;
+  for (const line of lines(git(cwd, 'diff', '--numstat', '--ignore-cr-at-eol', 'HEAD'))) {
+    const [added = '0', removed = '0'] = line.split('\t');
+    total += (Number(added) || 0) + (Number(removed) || 0);
+  }
+  for (const file of lines(git(cwd, 'ls-files', '--others', '--exclude-standard'))) {
+    const content = fs.readFileSync(path.join(cwd, file), 'utf8');
+    total += content === '' ? 0 : content.split('\n').length - (content.endsWith('\n') ? 1 : 0);
+  }
+  return total;
 }
 
 export function commitAll(cwd: string, message: string): string {

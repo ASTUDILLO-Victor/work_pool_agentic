@@ -2,7 +2,7 @@
 // commits and hands off (WORK-POOL-AGENT.md sections 3, 8 and 10; WP-ADR-016).
 import fs from 'node:fs';
 import { tx } from '../events.ts';
-import { addWorktree, changedFiles, commitAll, diffText, headSha, removeWorktree, sha256 } from '../git.ts';
+import { addWorktree, changedFiles, commitAll, diffLineCount, diffText, headSha, removeWorktree, sha256 } from '../git.ts';
 import { matchesAny } from '../glob.ts';
 import { ALWAYS_DENIED_WRITES, DEFAULT_EXTRA_TOOLS } from '../guard/policy.ts';
 import type { Lease } from '../leases.ts';
@@ -10,7 +10,7 @@ import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
 import { completeItem, markRunning, setBranch, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { nextRunId, recordRun } from '../runs.ts';
-import { actorOf, commandLine, runChecks, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
+import { actorOf, commandLine, projectContext, runChecks, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, reviewItem, reworkCount, reworkItem, type Subject } from './followups.ts';
 import { devPrompt } from './prompts.ts';
 import { deriveDevVerdict, isPassing, type CheckResult, type DevJudgement } from './verdicts.ts';
@@ -60,6 +60,11 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
   const root = fs.realpathSync.native(worktree);
   const startSha = headSha(root);
   const baseSha = typeof item.envelope.base_sha === 'string' ? item.envelope.base_sha : startSha;
+  const setup = project.profile.setup ?? [];
+  if (setup.length > 0) {
+    ctx.log(`${item.id}: preparing the worktree (${setup.map(commandLine).join('; ')})`);
+    await withHeartbeat(ctx, lease, () => runSetup(setup, root, ctx.dataDir));
+  }
 
   const checks = item.envelope.checks ?? [];
   const commands = checks.map(commandLine);
@@ -67,7 +72,7 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
     runId: await nextRunId(ctx.db, item.id),
     cwd: root,
     prompt: devPrompt(item),
-    appendSystemPrompt: project.profile.context,
+    appendSystemPrompt: projectContext(project.profile, root),
     model: ctx.model,
     effort: settings.effort,
     allowedTools: ['Read', 'Glob', 'Grep', ...commands.flatMap((c) => [`Bash(${c})`, `PowerShell(${c})`])],
@@ -87,8 +92,9 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
   // anything), then whether the checks pass.
   const changed = changedFiles(root);
   const strayFiles = outOfScope(changed, item.envelope.scope);
-  const checkResults = await withHeartbeat(ctx, lease, () => runChecks(root, checks));
-  const judgement = deriveDevVerdict({ runStatus: outcome.status, envelope: outcome.envelope, checks: checkResults, changed, outOfScope: strayFiles });
+  const diffLines = diffLineCount(root);
+  const checkResults = await withHeartbeat(ctx, lease, () => runChecks(root, checks, settings.timeoutMinutes * 60_000, runsDir(ctx, item.id)));
+  const judgement = deriveDevVerdict({ runStatus: outcome.status, envelope: outcome.envelope, checks: checkResults, changed, outOfScope: strayFiles, diffLines, ...(settings.maxDiffLines !== undefined ? { maxDiffLines: settings.maxDiffLines } : {}) });
 
   await recordRun(ctx.db, {
     runId: request.runId,
@@ -98,7 +104,7 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
     provider: ctx.provider.name,
     startedAt,
     finishedAt,
-    notes: { verdict: judgement.verdict, reasons: judgement.reasons, checks: checkResults.map(({ outputTail: _, ...rest }) => rest), changed, outOfScope: strayFiles },
+    notes: { verdict: judgement.verdict, reasons: judgement.reasons, checks: checkResults.map(({ outputTail: _, ...rest }) => rest), changed, outOfScope: strayFiles, diffLines },
   }, request, outcome);
 
   let subject: Subject | null = null;

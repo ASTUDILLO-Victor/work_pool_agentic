@@ -9,6 +9,17 @@ const ENVELOPE_RULE =
 
 const MAX_DIFF_CHARS = 60_000;
 
+/** Tests that already fail on the base branch: not part of the task, and never to be edited (MV3 CONSTITUCION). */
+function baselineLines(item: WorkItem): string[] {
+  const known = (item.envelope.checks ?? []).flatMap((check) => (check.kind === 'jest-baseline' ? (check.baseline ?? []) : []));
+  if (known.length === 0) return [];
+  return [
+    'These tests already fail on the base branch. They are not part of this task: do not fix, edit, skip or delete them. ' +
+      'The harness only fails the change on NEW failures.',
+    ...known.map((test) => `- ${test}`),
+  ];
+}
+
 function contractLines(item: WorkItem): string[] {
   const contract = Array.isArray(item.envelope.contract) ? (item.envelope.contract as string[]) : [];
   if (contract.length === 0) return [];
@@ -34,6 +45,7 @@ export function devPrompt(item: WorkItem): string {
       ? ['A previous attempt was rejected. Address each of these findings, quoted as they were reported:', ...findings.map((f) => `- ${f}`)]
       : []),
     ...contractLines(item),
+    ...baselineLines(item),
     'Do not commit, push or change git state: the harness commits for you. Change nothing the goal does not need.',
     ENVELOPE_RULE,
   ].join('\n');
@@ -47,6 +59,7 @@ export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[
     `Allowed scope: ${item.envelope.scope.allow.join(', ')}.`,
     `The harness already ran these checks on the reviewed commit and they passed: ${checksPassed.map((c) => `\`${c}\``).join(', ') || 'none'}.`,
     ...contractLines(item),
+    ...baselineLines(item),
     'Your working directory is the repository at the reviewed commit; read any file you need. Do not modify files.',
     ...(checksPassed.length > 0
       ? [`You may run ${checksPassed.map((c) => `\`${c}\``).join(', ')} yourself, exactly as written and one at a time. No other command is allowed.`]

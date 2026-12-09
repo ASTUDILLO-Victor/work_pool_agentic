@@ -1,0 +1,146 @@
+// Pilot 2: Murano V3 inventario. The harness works on its OWN clone of the developer's repository
+// (WP-ADR-019): the working copy in Desktop\AmbienteErpIA is only read, never written, and nothing
+// goes to GitLab. QA is a smoke run without any database setting (WP-ADR-020).
+import fs from 'node:fs';
+import path from 'node:path';
+import { REPO_ROOT } from './config.ts';
+import type { Queryable } from './db/pool.ts';
+import { SYSTEM, type Actor } from './events.ts';
+import { git, headSha } from './git.ts';
+import { checkEnvironment, jestFailures, resolveCommand, runSetup } from './handlers/context.ts';
+import { runProcess } from './process.ts';
+import { upsertProject, type ProjectProfile, type SetupCommand } from './projects.ts';
+import { upsertResource } from './qa/resources.ts';
+import type { Check } from './queue.ts';
+
+export const MV3_INVENTARIO = 'mv3-inventario';
+const ENVIRONMENT = 'qa-mv3-inventario';
+const QA_PORT = 58103;
+const BASE_BRANCH = 'development';
+
+// Curated from Murano's CONSTITUCION and the CLAUDE.md of the developer's copy (which is not
+// versioned and points to tools the agent does not have). Workers load no CLAUDE.md themselves.
+const CONTEXT = [
+  'Project mv3-inventario: the "inventario" microservice of the Murano V3 ERP (products, warehouses, stock movements, purchase orders, requisitions).',
+  'Stack: TypeScript (strict: false), Express, TypeORM over MySQL, multi-tenant; Node 22 in production.',
+  'Architecture: every module in src/modules follows routes.ts -> controller.ts -> component.ts -> repository.ts. Business errors use the statusCode/cause shape.',
+  'Domain names, user messages and code comments are written in Spanish.',
+  'Multi-tenancy: every query filters by codEmpresa; never remove or bypass a tenant filter. Connections: cnxConsulta (read-only) and cnxProceso (read-write).',
+  'Tests: Jest, *.spec.ts next to the code. Unit tests use the mocked connections in src/__test-helpers__ (cnxMock.ts, reqMock.ts, usuarioSistemaMock.ts) and never a real database.',
+  'Team rules (Murano CONSTITUCION): never touch src/middlewares, src/globals or src/connections (the harness blocks it); never edit, skip or weaken a failing test to make it pass;',
+  'no new dependencies; keep the change under 400 lines; never put real personal or payment data in code, tests or logs (Ecuador LOPDP, PCI-DSS).',
+].join('\n');
+
+const SETUP: SetupCommand[] = [
+  {
+    command: 'npm',
+    // The npmrc only references ${NPM_TOKEN}; the value reaches npm through its environment.
+    args: ['ci', '--userconfig', '${HARNESS_DATA_DIR}/npm/npmrc', '--no-audit', '--no-fund', '--prefer-offline'],
+    secrets: ['NPM_TOKEN'],
+    timeoutMinutes: 15,
+  },
+];
+
+const TYPECHECK: Check = { command: 'node', args: ['node_modules/typescript/bin/tsc', '--noEmit'] };
+const JEST: Check = { command: 'node', args: ['node_modules/jest/bin/jest.js', '--no-coverage'], kind: 'jest-baseline' };
+const FORBIDDEN_ZONES = ['src/middlewares/**', 'src/globals/**', 'src/connections/**'];
+
+function ensureNpmrc(dataDir: string): void {
+  const file = path.join(dataDir, 'npm', 'npmrc');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n');
+}
+
+/** Failing tests on the base branch: the Jest check only fails a change on NEW failures. */
+export async function jestBaseline(cwd: string, reportDir: string): Promise<string[]> {
+  const report = path.join(reportDir, `jest-baseline-${Date.now()}.json`);
+  const { file, args } = resolveCommand(JEST.command, [...JEST.args, '--json', `--outputFile=${report}`]);
+  const result = await runProcess(file, args, { cwd, timeoutMs: 20 * 60_000, env: checkEnvironment() });
+  if (!fs.existsSync(report)) throw new Error(`Jest produced no report on the base branch (exit ${result.exitCode}).`);
+  const failures = jestFailures(JSON.parse(fs.readFileSync(report, 'utf8')), cwd);
+  fs.rmSync(report, { force: true });
+  return failures;
+}
+
+function initSuiteRepository(target: string): void {
+  if (fs.existsSync(target)) return;
+  fs.cpSync(path.join(REPO_ROOT, 'pilot', 'mv3-inventario-qa'), target, { recursive: true });
+  git(target, 'init', '-q', '-b', 'main');
+  git(target, 'add', '-A');
+  git(target, 'commit', '-q', '-m', 'Smoke suite of mv3-inventario from the harness template');
+}
+
+export interface MuranoResult {
+  clone: string;
+  baseSha: string;
+  baselineFailures: string[];
+  profile: ProjectProfile;
+}
+
+/**
+ * Registers (or refreshes) mv3-inventario: clones the developer's repository if needed, brings the
+ * base branch up to date, installs dependencies, records the failing tests of the base branch and
+ * registers the project and its QA environment. Only reads the source repository.
+ */
+export async function addMuranoInventario(db: Queryable, dataDir: string, source: string, now: Date, log: (message: string) => void, actor: Actor = SYSTEM): Promise<MuranoResult> {
+  if (!fs.existsSync(path.join(source, '.git'))) throw new Error(`${source} is not a git repository.`);
+  const clone = path.join(dataDir, 'projects', MV3_INVENTARIO);
+  if (!fs.existsSync(clone)) {
+    log(`Cloning ${source} (${BASE_BRANCH}) into ${clone}`);
+    git(path.dirname(clone), 'clone', '-q', '--branch', BASE_BRANCH, source, clone);
+  } else {
+    log(`Updating ${BASE_BRANCH} of ${clone} from ${source}`);
+    git(clone, 'checkout', '-q', BASE_BRANCH);
+    git(clone, 'pull', '-q', '--ff-only', 'origin', BASE_BRANCH);
+  }
+  ensureNpmrc(dataDir);
+  log('Installing dependencies (npm ci)');
+  await runSetup(SETUP, clone, dataDir);
+  log('Recording the failing tests of the base branch (Jest, about a minute)');
+  const baselineFailures = await jestBaseline(clone, path.join(dataDir, 'npm'));
+  const baselineFiles = [...new Set(baselineFailures.map((failure) => failure.split(' > ')[0]!))];
+
+  const suiteRepo = path.join(dataDir, 'projects', `${MV3_INVENTARIO}-qa`);
+  initSuiteRepository(suiteRepo);
+  const baseSha = headSha(clone, BASE_BRANCH);
+
+  const profile: ProjectProfile = {
+    repo: clone,
+    defaultBranch: BASE_BRANCH,
+    context: CONTEXT,
+    setup: SETUP,
+    dev: {
+      checks: [TYPECHECK, { ...JEST, baseline: baselineFailures }],
+      scopeAllow: ['src/**'],
+      // Failing tests are not to be edited (CONSTITUCION): their files are closed to writes.
+      scopeDeny: [...FORBIDDEN_ZONES, ...baselineFiles],
+      risk: 'R1',
+      effort: 'low',
+      budgetUsd: 3,
+      timeoutMinutes: 30,
+      maxDiffLines: 400,
+    },
+    review: { effort: 'low', budgetUsd: 1.5, timeoutMinutes: 20 },
+    qa: {
+      suite: { kind: 'node-test', repo: suiteRepo, ref: headSha(suiteRepo) },
+      environment: {
+        resourceId: ENVIRONMENT,
+        composeFile: 'compose.qa.yaml',
+        port: QA_PORT,
+        readyPath: '/openapi.json',
+        versionPath: '',
+        readyTimeoutSeconds: 300,
+        verification: 'image-label',
+        service: 'app',
+        overlay: { 'compose.qa.yaml': 'profiles/mv3-inventario/compose.qa.yaml', '.harness.Dockerfile': 'profiles/mv3-inventario/Dockerfile' },
+        buildSecrets: ['NPM_TOKEN'],
+        deployTimeoutMinutes: 30,
+      },
+      // No version endpoint in this service: the image label is the strongest proof available, enough up to R2.
+      minimumLevel: { R0: 'ARTIFACT_VERIFIED', R1: 'ARTIFACT_VERIFIED', R2: 'ARTIFACT_VERIFIED', R3: 'MACHINE_VERIFIED' },
+    },
+  };
+  await upsertProject(db, MV3_INVENTARIO, profile, now, actor);
+  await upsertResource(db, { id: ENVIRONMENT, projectId: MV3_INVENTARIO, url: `http://127.0.0.1:${QA_PORT}`, baselineSha: baseSha }, now, actor);
+  return { clone, baseSha, baselineFailures, profile };
+}

@@ -6,7 +6,7 @@ import type { Queryable } from '../db/pool.ts';
 import { emit, tx, type Actor } from '../events.ts';
 import { acquireLease, releaseLease, type Lease } from '../leases.ts';
 import { requireProject } from '../projects.ts';
-import type { DeployResult, Environment, SuiteResult, Verification } from '../qa/adapters.ts';
+import { levelAtLeast, type DeployResult, type Environment, type SuiteResult, type Verification, type VerificationLevel } from '../qa/adapters.ts';
 import { recordEvidence, writeEvidence } from '../qa/evidence.ts';
 import { getResource, setResourceStatus, type ResourceStatus } from '../qa/resources.ts';
 import { completeItem, markRunning, returnToQueue, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
@@ -14,9 +14,9 @@ import { actorOf, withHeartbeat, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, reworkCount, reworkItem, type Subject } from './followups.ts';
 import { deriveQaVerdict } from './verdicts.ts';
 
-async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: string; resourceId: string; purpose: 'candidate' | 'restore'; adapter: string; commit: string; verification: Verification; result: DeployResult; startedAt: Date; finishedAt: Date }): Promise<void> {
+async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: string; resourceId: string; purpose: 'candidate' | 'restore'; adapter: string; commit: string; verification: Verification; minimum: VerificationLevel; result: DeployResult; startedAt: Date; finishedAt: Date }): Promise<void> {
   await tx(db, async (client) => {
-    const ok = row.result.ok && row.verification.level === 'MACHINE_VERIFIED';
+    const ok = row.result.ok && levelAtLeast(row.verification.level, row.minimum);
     await client.query(
       `INSERT INTO qa_deployments (work_item_id, resource_id, purpose, adapter, commit_sha, verification_level, ok, started_at, finished_at, details)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
@@ -50,6 +50,8 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
   const resource = await getResource(ctx.db, qa.environment.resourceId);
   if (!resource) throw new Error(`Resource ${qa.environment.resourceId} is not registered.`);
   const environment: Environment = { ...qa.environment, url: resource.url };
+  // A service without a version endpoint can only reach ARTIFACT_VERIFIED; the profile says, per risk, what is enough.
+  const minimum: VerificationLevel = qa.minimumLevel?.[item.risk] ?? 'MACHINE_VERIFIED';
 
   await markRunning(ctx.db, item.id, lease.fencingToken, ctx.now(), actor);
   const resourceLease = await acquireLease(ctx.db, { kind: 'resource', targetId: resource.id, ownerItemId: item.id, holder: { kind: 'worker', id: ctx.workerId }, term: { ttlSeconds: ctx.ttlSeconds }, now: ctx.now(), actor });
@@ -79,9 +81,9 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
       deploy = await adapters.deploy.deploy(environment, project.profile.repo, subject.commit, path.join(workDir, 'deploy'));
       await status('VERIFYING', { deployedSha: deploy.ok ? subject.commit : null });
       verification = deploy.ok ? await adapters.deploy.verify(environment, subject.commit) : NOT_DEPLOYED;
-      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'candidate', adapter: adapters.deploy.name, commit: subject.commit, verification, result: deploy, startedAt: deployStarted, finishedAt: ctx.now() });
+      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'candidate', adapter: adapters.deploy.name, commit: subject.commit, verification, minimum, result: deploy, startedAt: deployStarted, finishedAt: ctx.now() });
 
-      if (deploy.ok && verification.ready && verification.level === 'MACHINE_VERIFIED') {
+      if (deploy.ok && verification.ready && levelAtLeast(verification.level, minimum)) {
         await status('READY');
         await status('TESTING');
         const suiteStarted = ctx.now();
@@ -99,7 +101,7 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
     throw error;
   }
 
-  const judgement = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, suite, healthyAfter });
+  const judgement = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
   const finalSuite = suite as SuiteResult | null;
   const evidence = writeEvidence(path.join(ctx.dataDir, 'evidence', item.id), item.id, [
     { name: 'deployment.json', kind: 'deployment', content: JSON.stringify({ commit: subject.commit, adapter: adapters.deploy.name, ...deploy }, null, 2) },
@@ -122,8 +124,8 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
       const restoreStarted = ctx.now();
       const result = await adapters.deploy.deploy(environment, project.profile.repo, resource.baselineSha, path.join(workDir, 'restore'));
       const check = result.ok ? await adapters.deploy.verify(environment, resource.baselineSha) : NOT_DEPLOYED;
-      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'restore', adapter: adapters.deploy.name, commit: resource.baselineSha, verification: check, result, startedAt: restoreStarted, finishedAt: ctx.now() });
-      restored = result.ok && check.level === 'MACHINE_VERIFIED';
+      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'restore', adapter: adapters.deploy.name, commit: resource.baselineSha, verification: check, minimum, result, startedAt: restoreStarted, finishedAt: ctx.now() });
+      restored = result.ok && levelAtLeast(check.level, minimum);
     });
   } catch (error) {
     restored = false;

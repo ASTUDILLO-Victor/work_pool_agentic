@@ -12,10 +12,16 @@ export type WorkItemStatus =
   | 'queued' | 'leased' | 'running' | 'waiting_dependency' | 'awaiting_approval' | 'blocked'
   | 'retry_scheduled' | 'completed' | 'failed' | 'cancelled' | 'superseded' | 'dead_letter';
 
-/** A verification command the harness runs itself, without a shell: `command` and its `args`. */
+/**
+ * A verification command the harness runs itself, without a shell: `command` and its `args`.
+ * kind "jest-baseline": the suite already fails on the base branch, so the check passes when no test
+ * fails beyond the `baseline` list (failing test ids recorded when the project was added).
+ */
 export interface Check {
   command: string;
   args: string[];
+  kind?: 'exit-code' | 'jest-baseline';
+  baseline?: string[];
 }
 
 /** The input envelope (section 3.2). Fields beyond these travel untouched in `envelope`. */

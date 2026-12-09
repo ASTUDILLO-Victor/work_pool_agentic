@@ -2,7 +2,7 @@
 // agent declares is one input, never the deciding one.
 import type { ResultEnvelope } from '../provider/envelope.ts';
 import type { RunStatus } from '../provider/types.ts';
-import type { SuiteResult, VerificationLevel } from '../qa/adapters.ts';
+import { levelAtLeast, type SuiteResult, type VerificationLevel } from '../qa/adapters.ts';
 import type { Verdict } from '../queue.ts';
 
 export interface CheckResult {
@@ -19,6 +19,9 @@ export interface DevEvidence {
   checks: CheckResult[];
   changed: string[];
   outOfScope: string[];
+  /** Lines added plus removed; checked against the team's limit when the project sets one. */
+  diffLines?: number;
+  maxDiffLines?: number;
 }
 
 export interface DevJudgement {
@@ -43,6 +46,9 @@ export function deriveDevVerdict(evidence: DevEvidence): DevJudgement {
   const reasons: string[] = [];
   if (evidence.changed.length === 0) reasons.push('the agent changed no file');
   if (evidence.outOfScope.length > 0) reasons.push(`files changed outside the scope: ${evidence.outOfScope.join(', ')}`);
+  if (evidence.maxDiffLines !== undefined && (evidence.diffLines ?? 0) > evidence.maxDiffLines) {
+    reasons.push(`the change has ${evidence.diffLines} lines added or removed, over the project limit of ${evidence.maxDiffLines}`);
+  }
   for (const check of evidence.checks.filter((c) => !c.passed)) {
     reasons.push(`check "${check.command}" ${check.timedOut ? 'timed out' : `exited with ${check.exitCode}`}`);
   }
@@ -72,6 +78,8 @@ export interface QaEvidence {
   deployOk: boolean;
   ready: boolean;
   level: VerificationLevel;
+  /** Lowest level that lets QA judge the change, by the item's risk. Default MACHINE_VERIFIED. */
+  minimumLevel?: VerificationLevel;
   suite: Pick<SuiteResult, 'exitCode' | 'total' | 'failed' | 'failures'> | null;
   healthyAfter: boolean | null;
 }
@@ -83,7 +91,10 @@ export interface QaEvidence {
 export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
   if (!evidence.deployOk) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the deployment of the candidate failed'] };
   if (!evidence.ready) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the environment never became ready'] };
-  if (evidence.level !== 'MACHINE_VERIFIED') return { verdict: 'BLOCKED', status: 'blocked', reasons: [`the deployed version could not be verified (${evidence.level})`] };
+  const minimum = evidence.minimumLevel ?? 'MACHINE_VERIFIED';
+  if (!levelAtLeast(evidence.level, minimum)) {
+    return { verdict: 'BLOCKED', status: 'blocked', reasons: [`the deployed version could only be verified as ${evidence.level}, and this change needs ${minimum}`] };
+  }
   if (!evidence.suite) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the suite did not run'] };
   if (evidence.healthyAfter === false) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the environment was not healthy after the tests, so failures cannot be blamed on the product'] };
   if (evidence.suite.total === 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: ['the suite ran no test'] };

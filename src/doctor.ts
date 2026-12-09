@@ -109,6 +109,14 @@ export function checkEnvFile(file = envFilePath()): CheckResult {
   return { id: 'env-file', label: 'Env file', state: 'OK', detail: file };
 }
 
+/** Projects with private npm packages need the token file; its content is never read here. */
+export function checkNpmTokenFile(file = envFilePath()): CheckResult {
+  const tokenFile = process.env.HARNESS_NPM_TOKEN_FILE ?? readEnvFile(file)?.HARNESS_NPM_TOKEN_FILE;
+  if (!tokenFile) return { id: 'npm-token', label: 'npm token', state: 'OPCIONAL', detail: 'HARNESS_NPM_TOKEN_FILE not set; needed by projects with private npm packages' };
+  if (!fs.existsSync(tokenFile) || fs.statSync(tokenFile).size === 0) return { id: 'npm-token', label: 'npm token', state: 'FALTA', detail: 'HARNESS_NPM_TOKEN_FILE points to a missing or empty file', fix: `Fix the path in ${file}.` };
+  return { id: 'npm-token', label: 'npm token', state: 'OK', detail: `file present (${tokenFile})` };
+}
+
 async function checkDatabase(): Promise<CheckResult[]> {
   let config;
   try {
@@ -185,6 +193,7 @@ export async function runDoctor(): Promise<{ results: CheckResult[]; resources: 
     commandCheck('claude', 'Claude Code', 'claude', ['--version'], 'Install Claude Code.'),
     checkClaudeAuth(),
     checkEnvFile(),
+    checkNpmTokenFile(),
     ...(await checkDatabase()),
     checkDataDir(),
   ];

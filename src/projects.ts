@@ -3,6 +3,7 @@
 import type { Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import type { Effort } from './provider/types.ts';
+import type { Environment, VerificationLevel } from './qa/adapters.ts';
 import type { Check, Risk } from './queue.ts';
 
 export interface AgentSettings {
@@ -13,14 +14,16 @@ export interface AgentSettings {
 
 export interface QaProfile {
   suite: { kind: 'node-test'; repo: string; ref: string };
-  environment: {
-    resourceId: string;
-    composeFile: string;
-    port: number;
-    readyPath: string;
-    versionPath: string;
-    readyTimeoutSeconds: number;
-  };
+  environment: Omit<Environment, 'url'>;
+  /** Lowest verification level that lets QA judge a change, per risk (QA.txt v1.1 section 5). Default MACHINE_VERIFIED. */
+  minimumLevel?: Partial<Record<Risk, VerificationLevel>>;
+}
+
+/** A command the harness runs in every fresh worktree before an agent works there, such as `npm ci`. */
+export interface SetupCommand extends Check {
+  /** Secret names passed to this command only, as environment variables (WP-ADR-021). */
+  secrets?: string[];
+  timeoutMinutes?: number;
 }
 
 export interface ProjectProfile {
@@ -28,7 +31,10 @@ export interface ProjectProfile {
   defaultBranch: string;
   /** Stack, conventions and rules; appended to the system prompt of every run. */
   context: string;
-  dev: AgentSettings & { checks: Check[]; scopeAllow: string[]; scopeDeny: string[]; risk: Risk };
+  /** Repository files appended to that context, such as the CLAUDE.md of the service. */
+  contextFiles?: string[];
+  setup?: SetupCommand[];
+  dev: AgentSettings & { checks: Check[]; scopeAllow: string[]; scopeDeny: string[]; risk: Risk; maxDiffLines?: number };
   review: AgentSettings;
   qa?: QaProfile;
 }

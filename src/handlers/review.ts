@@ -10,7 +10,7 @@ import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
 import { completeItem, markRunning, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { nextRunId, recordRun } from '../runs.ts';
-import { actorOf, commandLine, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
+import { actorOf, commandLine, projectContext, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, qaItem, reworkCount, reworkItem, type Subject } from './followups.ts';
 import { reviewPrompt } from './prompts.ts';
 import { deriveReviewVerdict, type DevJudgement } from './verdicts.ts';
@@ -23,7 +23,7 @@ export function buildReviewRequest(options: { item: WorkItem; project: Project; 
     runId: options.runId,
     cwd: options.root,
     prompt: reviewPrompt(options.item, options.diff, commands),
-    appendSystemPrompt: options.project.profile.context,
+    appendSystemPrompt: projectContext(options.project.profile, options.root),
     model: options.model,
     effort: settings.effort,
     allowedTools: ['Read', 'Glob', 'Grep', ...commands.flatMap((c) => [`Bash(${c})`, `PowerShell(${c})`])],
@@ -47,6 +47,9 @@ export async function handleReview(ctx: HandlerContext, item: WorkItem, lease: L
   removeWorktree(subject.repo, worktree);
   addWorktree(subject.repo, worktree, { from: subject.commit });
   const root = fs.realpathSync.native(worktree);
+  // The reviewer may run the checks (WP-ADR-018), so its worktree needs the same preparation.
+  const setup = project.profile.setup ?? [];
+  if (setup.length > 0) await withHeartbeat(ctx, lease, () => runSetup(setup, root, ctx.dataDir));
   const diff = diffText(subject.repo, subject.base, subject.commit);
   const request = buildReviewRequest({ item, project, root, diff, runId: await nextRunId(ctx.db, item.id), rawDir: runsDir(ctx, item.id), model: ctx.model });
 

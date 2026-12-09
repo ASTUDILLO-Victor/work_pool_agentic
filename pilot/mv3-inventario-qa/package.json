@@ -1,0 +1,10 @@
+{
+  "name": "mv3-inventario-qa",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Smoke suite of Murano V3 inventario, run by the harness against its QA environment. Never logs in and never reaches the database.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
