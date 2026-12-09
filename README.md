@@ -9,8 +9,9 @@ submit dev ─► dev     un agente (Opus) cambia el código en su propio worktr
                       compara los archivos con el alcance y hace commit en la rama del item
           ─► review   otro agente, con contexto limpio y sin poder escribir, juzga el diff;
                       puede correr los checks del item (WP-ADR-018)
-          ─► qa       sin modelo: despliega el commit exacto con Docker Compose, verifica /version,
-                      corre la suite de QA fijada, guarda evidencia y restaura el baseline
+          ─► qa       sin modelo: despliega el commit exacto con Docker Compose, verifica /version
+                      o la etiqueta de la imagen, corre la suite de QA fijada, guarda evidencia
+                      y restaura el baseline
           ─► approval la persona decide en la bandeja; la aprobación queda atada al hash del commit y del diff
 ```
 
@@ -47,16 +48,33 @@ QA directo de una rama existente: `submit qa --project demo-app --branch <rama> 
 
 Integridad: `events verify` recalcula la cadena de eventos y `evidence verify <id>` recalcula la evidencia de un item de QA.
 
+## Proyecto real: Murano V3 `inventario` (piloto 2)
+
+```
+# en %USERPROFILE%\.harness\harness.env, solo la ruta (el valor nunca se copia):
+HARNESS_NPM_TOKEN_FILE=C:/ruta/al/npm_token.txt
+
+npm run harness -- project add mv3-inventario --source <ruta a la copia de inventario>
+npm run harness -- submit dev --project mv3-inventario --risk R0 --allow <archivos> --goal "..."
+```
+
+- `project add` clona la copia del desarrollador en el directorio de datos (o actualiza `development` con `pull --ff-only`) y solo la lee (WP-ADR-019). Instala con `npm ci`, registra las pruebas que ya fallan en `development` y da de alta el ambiente `qa-mv3-inventario`. Repetirlo refresca el clon y la línea base.
+- **Checks:** `tsc --noEmit` y Jest contra la línea base. Un cambio pasa si no agrega fallas nuevas. Los archivos de las pruebas que ya fallan quedan cerrados a escritura, igual que `src/middlewares`, `src/globals` y `src/connections`. Un diff de más de 400 líneas es FAILED.
+- **QA de humo sin base (WP-ADR-020):** el contenedor se construye con `profiles/mv3-inventario/` y corre sin ninguna variable de base de datos. La suite `pilot/mv3-inventario-qa` comprueba `/openapi.json`, `/docs` y que cada módulo responda 401 sin token o con un token falso. Nunca hace login. El nivel alcanzado es `ARTIFACT_VERIFIED`, suficiente hasta R2.
+- `--deny` suma a las zonas cerradas del perfil; nunca las reemplaza.
+
 ## Seguridad de las corridas
 
 - Cada corrida de agente usa `--setting-sources ""`: no carga configuración de usuario ni del repositorio, y por eso los hooks de un repositorio no se ejecutan. Solo carga lo que pasa el Harness con `--settings`.
 - La guardia (`src/guard/`) decide cada llamada a herramienta y falla cerrada:
   - escritura solo dentro del worktree y del alcance del item;
   - lectura solo dentro del worktree;
+  - `.env*`, `.npmrc*`, `environments/` y `npm_token.txt`: nunca se leen ni se escriben;
   - comandos solo los listados, de a uno;
   - nunca commit, push ni borrados recursivos;
   - cualquier otra herramienta, denegada.
 - Una corrida con guardia en la que el hook nunca se ejecutó se trata como error.
+- Secretos (WP-ADR-021): el Harness lee el archivo del token en memoria y lo pasa como variable de entorno solo al comando que lo declara (`npm ci`, `docker build` como secreto de BuildKit). El proceso del agente nunca lo recibe, y la salida de esos comandos se redacta.
 
 ## Comandos de desarrollo
 
@@ -79,7 +97,10 @@ src/qa/                          adaptadores de despliegue y suite, recursos, ev
 src/approvals.ts                 aprobación atada al hash
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso
-pilot/                           plantillas de demo-app y demo-qa
+src/secrets.ts                   lectura y redacción de secretos de proyecto
+src/murano.ts                    alta de mv3-inventario
+profiles/mv3-inventario/         Dockerfile y Compose de QA del Harness para inventario
+pilot/                           plantillas de demo-app, demo-qa y la suite de humo de inventario
 spike/                           mediciones y sondas
 test/                            pruebas
 ```
