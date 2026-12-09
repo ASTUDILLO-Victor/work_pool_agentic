@@ -259,6 +259,24 @@ export async function expireLeases(db: Queryable, now: Date, actor: Actor = SYST
 }
 
 /**
+ * Expires right away every active lease of one holder. Only for a holder known to be dead, such as
+ * the previous instance of a worker whose single-instance lock the caller now holds.
+ */
+export async function expireLeasesOfHolder(db: Queryable, holderId: string, now: Date, actor: Actor = SYSTEM): Promise<Lease[]> {
+  return tx(db, async (client) => {
+    const { rows } = await client.query<LeaseRow>(
+      `UPDATE leases SET status = 'expired', ended_at = $2, end_reason = 'holder restarted'
+       WHERE status = 'active' AND holder_kind <> 'human' AND holder_id = $1
+       RETURNING *`,
+      [holderId, now],
+    );
+    const leases = rows.map(toLease);
+    for (const lease of leases) emit(client, leaseEvent('lease.expired', lease, actor, now, { reason: 'holder restarted' }));
+    return leases;
+  });
+}
+
+/**
  * Closes an expired lease after someone checked that its holder is gone and the target is clean,
  * which frees the target for a new lease. Without this call the target stays blocked.
  */

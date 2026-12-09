@@ -1,22 +1,62 @@
 // Command line of the harness. Run with: npm run harness -- <command>
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT } from './config.ts';
+import { decideApproval, inbox, mergeBase } from './approvals.ts';
+import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
 import { migrate } from './db/migrate.ts';
-import { createPool } from './db/pool.ts';
+import { createPool, type Pool } from './db/pool.ts';
 import { formatReport, runDoctor } from './doctor.ts';
+import { verifyChain, type Actor } from './events.ts';
+import { branchExists, diffText, headSha, sha256 } from './git.ts';
+import type { HandlerContext } from './handlers/context.ts';
+import { newItemId, type Subject } from './handlers/followups.ts';
 import { expireLeases } from './leases.ts';
+import { initPilot } from './pilot.ts';
+import { requireProject } from './projects.ts';
+import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
+import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
+import { verifyEvidence } from './qa/evidence.ts';
+import { NodeTestSuiteAdapter } from './qa/suite-node-test.ts';
+import { getWorkItem, listItems, RISKS, submit, type Risk, type WorkItem, type WorkItemEnvelope } from './queue.ts';
+import { runWorker, WORKER_CAPABILITIES, WORKER_POOLS } from './worker.ts';
 
 const USAGE = `Usage: npm run harness -- <command>
 
-  init            Create the env file outside the repository (an existing file is kept).
-  doctor [--json] Check this machine. Exit 0 = ready, 1 = something to install or run,
-                  2 = a human action is pending, 3 = Node is not usable.
-  db up           Start PostgreSQL with Docker Compose and apply the migrations.
-  db migrate      Apply pending migrations.
-  db down         Stop PostgreSQL. The data volume is kept.
-  sweep           Expire leases past their deadline and list them.`;
+Setup
+  init                       Create the env file outside the repository (an existing file is kept).
+  doctor [--json]            Check this machine. Exit 0 = ready, 1 = something to install or run,
+                             2 = a human action is pending, 3 = Node is not usable.
+  db up | db migrate | db down
+                             Start PostgreSQL and migrate / migrate only / stop (the volume is kept).
+  pilot init                 Create the demo-app and demo-qa repositories and register them.
+
+Work
+  submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b]
+                             Queue a change for an agent. Checks and scope default to the project profile.
+  submit qa --project <id> --branch <name>
+                             Queue QA for the head of an existing branch.
+  worker [--once | --until-idle] [--pools dev,review,qa]
+                             Process items. Without a mode it keeps polling until Ctrl+C.
+  status [<item id>]         Latest items, or the whole chain an item belongs to.
+
+Person
+  inbox                      Approvals waiting for you.
+  approve <id> [--note "<text>"]
+  reject <id> --note "<text>"
+
+Integrity
+  events verify              Recompute the hash chain of the event ledger.
+  evidence verify <item id>  Recompute the hashes of a QA evidence package.
+  sweep                      Expire leases past their deadline and list them.`;
+
+const option = (args: string[], name: string): string | undefined => {
+  const index = args.indexOf(name);
+  return index >= 0 ? args[index + 1] : undefined;
+};
+const list = (value: string | undefined): string[] | undefined => value?.split(',').map((v) => v.trim()).filter(Boolean);
+const person = (): Actor => ({ kind: 'human', id: os.userInfo().username });
 
 function init(): number {
   const file = envFilePath();
@@ -30,64 +70,263 @@ function init(): number {
   return 0;
 }
 
-function compose(args: string[]): number {
-  const config = loadConfig();
-  const result = spawnSync(
-    'docker',
-    ['compose', '--env-file', config.envFile, '-f', path.join(REPO_ROOT, 'compose.yaml'), ...args],
-    { stdio: 'inherit', windowsHide: true },
-  );
+function compose(config: HarnessConfig, args: string[]): number {
+  const result = spawnSync('docker', ['compose', '--env-file', config.envFile, '-f', path.join(REPO_ROOT, 'compose.yaml'), ...args], { stdio: 'inherit', windowsHide: true });
   if (result.error) throw result.error;
   return result.status ?? 1;
 }
 
-async function migrateDatabase(): Promise<number> {
-  const pool = createPool(loadConfig().databaseUrl, 1);
+async function withPool<T>(config: HarnessConfig, work: (pool: Pool) => Promise<T>, max = 4): Promise<T> {
+  const pool = createPool(config.databaseUrl, max);
   try {
-    const applied = await migrate(pool);
-    console.log(applied.length > 0 ? `Applied: ${applied.join(', ')}` : 'No pending migrations.');
-    return 0;
+    return await work(pool);
   } finally {
     await pool.end();
   }
 }
 
-async function sweep(): Promise<number> {
-  const pool = createPool(loadConfig().databaseUrl, 1);
-  try {
-    const { expired, overdue } = await expireLeases(pool, new Date());
-    for (const lease of expired) console.log(`expired  lease ${lease.leaseId} on ${lease.kind}:${lease.targetId} (holder ${lease.holder.id})`);
-    for (const lease of overdue) console.log(`overdue  lease ${lease.leaseId} on ${lease.kind}:${lease.targetId} (holder ${lease.holder.id})`);
-    if (expired.length + overdue.length === 0) console.log('Nothing to expire.');
+async function submitDev(pool: Pool, args: string[]): Promise<number> {
+  const projectId = option(args, '--project');
+  const goal = option(args, '--goal');
+  if (!projectId || !goal) throw new Error('submit dev needs --project and --goal.');
+  const project = await requireProject(pool, projectId);
+  const risk = (option(args, '--risk') ?? project.profile.dev.risk) as Risk;
+  if (!RISKS.includes(risk)) throw new Error('--risk must be R0, R1, R2 or R3.');
+  const now = new Date();
+  const id = newItemId(now);
+  const envelope: WorkItemEnvelope = {
+    id,
+    type: 'dev',
+    pool: 'dev',
+    project_id: projectId,
+    risk,
+    priority: 'P1',
+    idempotency_key: `${projectId}:dev:${id}`,
+    goal,
+    inputs: [{ kind: 'branch', ref: project.profile.defaultBranch, sha: headSha(project.profile.repo, project.profile.defaultBranch) }],
+    scope: { allow: list(option(args, '--allow')) ?? project.profile.dev.scopeAllow, deny: list(option(args, '--deny')) ?? project.profile.dev.scopeDeny },
+    requires: ['provider:anthropic', 'git'],
+    deliverable: { kind: 'patch' },
+    budget: { minutes_max: project.profile.dev.timeoutMinutes, on_exceed: 'abort', usd_max: project.profile.dev.budgetUsd },
+    checks: project.profile.dev.checks,
+  };
+  await submit(pool, envelope, now, person());
+  console.log(`Queued ${id} (dev, ${risk}) for ${projectId}. Run: npm run harness -- worker --until-idle`);
+  return 0;
+}
+
+async function submitQa(pool: Pool, args: string[]): Promise<number> {
+  const projectId = option(args, '--project');
+  const branch = option(args, '--branch');
+  if (!projectId || !branch) throw new Error('submit qa needs --project and --branch.');
+  const project = await requireProject(pool, projectId);
+  const qa = project.profile.qa;
+  if (!qa) throw new Error(`Project ${projectId} has no QA profile.`);
+  const repo = project.profile.repo;
+  if (!branchExists(repo, branch)) throw new Error(`Branch ${branch} does not exist in ${repo}.`);
+  const commit = headSha(repo, `refs/heads/${branch}`);
+  const base = mergeBase(repo, project.profile.defaultBranch, commit);
+  const subject: Subject = { repo, branch, base, commit, diff_sha256: sha256(diffText(repo, base, commit)) };
+  const now = new Date();
+  const id = newItemId(now);
+  await submit(pool, {
+    id,
+    type: 'qa',
+    pool: 'qa',
+    project_id: projectId,
+    risk: project.profile.dev.risk,
+    priority: 'P1',
+    idempotency_key: `${projectId}:qa:${commit}:${qa.suite.ref}`,
+    goal: `QA of ${branch} at ${commit.slice(0, 12)}`,
+    inputs: [{ kind: 'commit', ...subject }],
+    scope: { allow: project.profile.dev.scopeAllow, deny: project.profile.dev.scopeDeny },
+    requires: ['docker', 'git'],
+    deliverable: { kind: 'verdict' },
+    budget: { minutes_max: 30, on_exceed: 'abort' },
+    resource_id: qa.environment.resourceId,
+    subject,
+    checks: project.profile.dev.checks,
+  }, now, person());
+  console.log(`Queued ${id} (qa) for ${branch} at ${commit.slice(0, 12)}.`);
+  return 0;
+}
+
+async function lastCompletion(pool: Pool, itemId: string): Promise<Record<string, unknown> | null> {
+  const { rows } = await pool.query<{ payload: Record<string, unknown> }>("SELECT payload FROM events WHERE work_item_id = $1 AND type = 'work_item.completed' ORDER BY seq DESC LIMIT 1", [itemId]);
+  return rows[0]?.payload ?? null;
+}
+
+async function rootOf(pool: Pool, item: WorkItem): Promise<WorkItem> {
+  let current = item;
+  while (current.parentId) current = (await getWorkItem(pool, current.parentId))!;
+  return current;
+}
+
+async function status(pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id) {
+    const items = await listItems(pool, { limit: 30 });
+    console.table(items.map((i) => ({ id: i.id, type: i.type, pool: i.pool, status: i.status, verdict: i.verdict ?? '', parent: i.parentId ?? '', project: i.projectId, updated: i.updatedAt.toISOString().slice(0, 19) })));
     return 0;
-  } finally {
-    await pool.end();
   }
+  const item = await getWorkItem(pool, id);
+  if (!item) throw new Error(`No item ${id}.`);
+  const root = await rootOf(pool, item);
+  const chain = await listItems(pool, { rootId: root.id });
+  const depth = new Map<string, number>([[root.id, 0]]);
+  console.log(`Goal: ${root.envelope.goal}\n`);
+  for (const step of chain) {
+    const level = step.parentId ? (depth.get(step.parentId) ?? 0) + 1 : 0;
+    depth.set(step.id, level);
+    const done = await lastCompletion(pool, step.id);
+    console.log(`${'  '.repeat(level)}${step.type.padEnd(8)} ${step.id}  ${step.status}${step.verdict ? ` ${step.verdict}` : ''}${step.branch ? `  [${step.branch}]` : ''}`);
+    const reasons = Array.isArray(done?.reasons) ? (done.reasons as string[]) : [];
+    for (const reason of reasons.slice(0, 5)) console.log(`${'  '.repeat(level)}         - ${reason.split('\n')[0]}`);
+    if (step.type === 'approval' && typeof step.envelope.note === 'string') console.log(`${'  '.repeat(level)}         note: ${step.envelope.note}`);
+  }
+  return 0;
+}
+
+async function showInbox(pool: Pool): Promise<number> {
+  const items = await inbox(pool);
+  if (items.length === 0) {
+    console.log('Nothing waiting for you.');
+    return 0;
+  }
+  for (const item of items) {
+    const subject = item.envelope.subject as Subject | null;
+    console.log(`${item.id}  ${item.projectId}  ${item.createdAt.toISOString().slice(0, 19)}`);
+    console.log(`  goal: ${item.envelope.goal}`);
+    if (subject) console.log(`  change: ${subject.branch} at ${subject.commit.slice(0, 12)} (base ${subject.base.slice(0, 12)})`);
+    console.log(`  note: ${String(item.envelope.note ?? '')}\n`);
+  }
+  console.log('Decide with: npm run harness -- approve <id>   or   reject <id> --note "<why>"');
+  return 0;
+}
+
+async function decide(pool: Pool, args: string[], decision: 'approved' | 'rejected'): Promise<number> {
+  const id = args[0];
+  const note = option(args, '--note');
+  if (!id) throw new Error(`${decision === 'approved' ? 'approve' : 'reject'} needs an item id.`);
+  if (decision === 'rejected' && !note) throw new Error('reject needs --note with the reason.');
+  const result = await decideApproval(pool, id, decision, person(), note, new Date());
+  console.log(`${id}: ${decision}${result.subjectHash ? ` (subject ${result.subjectHash.slice(0, 12)})` : ''}.`);
+  if (result.mergeCommand) console.log(`The harness does not merge. To merge, run:\n  ${result.mergeCommand}`);
+  return 0;
+}
+
+async function worker(config: HarnessConfig, args: string[]): Promise<number> {
+  const mode = args.includes('--once') ? 'once' : args.includes('--until-idle') ? 'until-idle' : 'forever';
+  const controller = new AbortController();
+  process.once('SIGINT', () => {
+    console.log('Stopping after the current item...');
+    controller.abort();
+  });
+  return withPool(config, async (pool) => {
+    const ctx: HandlerContext = {
+      db: pool,
+      provider: new ClaudeHeadlessProvider(),
+      workerId: process.env.HARNESS_WORKER_ID ?? `${os.hostname().toLowerCase()}-worker`,
+      dataDir: config.dataDir,
+      model: 'opus',
+      ttlSeconds: 180,
+      heartbeatMs: 30_000,
+      now: () => new Date(),
+      log: (message) => console.log(`${new Date().toISOString().slice(11, 19)}  ${message}`),
+      qa: { deploy: new ComposeDeployAdapter(), suite: new NodeTestSuiteAdapter() },
+    };
+    const result = await runWorker(ctx, { pools: list(option(args, '--pools')) ?? WORKER_POOLS, capabilities: WORKER_CAPABILITIES, mode, pollMs: 5000, signal: controller.signal });
+    console.log(`Worker ${ctx.workerId} processed ${result.processed} item(s).`);
+    return 0;
+  }, 8);
 }
 
 async function main(argv: string[]): Promise<number> {
-  const [command, sub] = argv;
+  const [command, sub, ...rest] = argv;
+  if (command === 'init') return init();
+  if (command === 'doctor') {
+    const report = await runDoctor();
+    console.log(argv.includes('--json') ? JSON.stringify(report, null, 2) : formatReport(report.results));
+    return report.exitCode;
+  }
+  if (command === undefined || command === 'help') {
+    console.log(USAGE);
+    return 0;
+  }
+
+  const config = loadConfig();
   switch (command) {
-    case 'init':
-      return init();
-    case 'doctor': {
-      const report = await runDoctor();
-      console.log(argv.includes('--json') ? JSON.stringify(report, null, 2) : formatReport(report.results));
-      return report.exitCode;
-    }
     case 'db':
       if (sub === 'up') {
-        const status = compose(['up', '-d', '--wait']);
-        return status === 0 ? migrateDatabase() : status;
+        const code = compose(config, ['up', '-d', '--wait']);
+        if (code !== 0) return code;
+        return withPool(config, async (pool) => {
+          const applied = await migrate(pool);
+          console.log(applied.length > 0 ? `Applied: ${applied.join(', ')}` : 'No pending migrations.');
+          return 0;
+        });
       }
-      if (sub === 'migrate') return migrateDatabase();
-      if (sub === 'down') return compose(['stop']);
+      if (sub === 'migrate') {
+        return withPool(config, async (pool) => {
+          const applied = await migrate(pool);
+          console.log(applied.length > 0 ? `Applied: ${applied.join(', ')}` : 'No pending migrations.');
+          return 0;
+        });
+      }
+      if (sub === 'down') return compose(config, ['stop']);
+      break;
+    case 'pilot':
+      if (sub === 'init') {
+        return withPool(config, async (pool) => {
+          await migrate(pool);
+          const result = await initPilot(pool, config.dataDir, new Date(), person());
+          console.log(`${result.created ? 'Created' : 'Kept'} ${result.appRepo}\nQA suite: ${result.qaRepo} at ${result.profile.qa?.suite.ref.slice(0, 12)}\nProject demo-app and environment qa-demo-app registered.`);
+          return 0;
+        });
+      }
+      break;
+    case 'submit':
+      if (sub === 'dev') return withPool(config, (pool) => submitDev(pool, rest));
+      if (sub === 'qa') return withPool(config, (pool) => submitQa(pool, rest));
+      break;
+    case 'worker':
+      return worker(config, argv.slice(1));
+    case 'status':
+      return withPool(config, (pool) => status(pool, argv.slice(1)));
+    case 'inbox':
+      return withPool(config, showInbox);
+    case 'approve':
+      return withPool(config, (pool) => decide(pool, argv.slice(1), 'approved'));
+    case 'reject':
+      return withPool(config, (pool) => decide(pool, argv.slice(1), 'rejected'));
+    case 'events':
+      if (sub === 'verify') {
+        return withPool(config, async (pool) => {
+          const result = await verifyChain(pool);
+          console.log(result.ok ? `Event chain intact: ${result.events} events.` : `Event chain BROKEN at event ${result.brokenAt}: ${result.reason} (${result.events} events verified before it).`);
+          return result.ok ? 0 : 1;
+        });
+      }
+      break;
+    case 'evidence':
+      if (sub === 'verify' && rest[0]) {
+        const dir = path.join(config.dataDir, 'evidence', rest[0]);
+        const bad = verifyEvidence(dir);
+        console.log(bad.length === 0 ? `Evidence of ${rest[0]} matches its manifest.` : `Evidence of ${rest[0]} does NOT match its manifest: ${bad.join(', ')}`);
+        return bad.length === 0 ? 0 : 1;
+      }
       break;
     case 'sweep':
-      return sweep();
+      return withPool(config, async (pool) => {
+        const { expired, overdue } = await expireLeases(pool, new Date(), person());
+        for (const lease of expired) console.log(`expired  lease ${lease.leaseId} on ${lease.kind}:${lease.targetId} (holder ${lease.holder.id})`);
+        for (const lease of overdue) console.log(`overdue  lease ${lease.leaseId} on ${lease.kind}:${lease.targetId} (holder ${lease.holder.id})`);
+        if (expired.length + overdue.length === 0) console.log('Nothing to expire.');
+        return 0;
+      });
   }
   console.log(USAGE);
-  return command === undefined || command === 'help' ? 0 : 1;
+  return 1;
 }
 
 main(process.argv.slice(2)).then(
