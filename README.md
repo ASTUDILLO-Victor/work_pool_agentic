@@ -62,6 +62,8 @@ npm run harness -- submit dev --project mv3-inventario --risk R0 --allow <archiv
 - **Checks:** `tsc --noEmit` y Jest contra la línea base. Un cambio pasa si no agrega fallas nuevas. Los archivos de las pruebas que ya fallan quedan cerrados a escritura, igual que `src/middlewares`, `src/globals` y `src/connections`. Un diff de más de 400 líneas es FAILED.
 - **QA de humo sin base (WP-ADR-020):** el contenedor se construye con `profiles/mv3-inventario/` y corre sin ninguna variable de base de datos. La suite `pilot/mv3-inventario-qa` comprueba `/openapi.json`, `/docs` y que cada módulo responda 401 sin token o con un token falso. Nunca hace login. El nivel alcanzado es `ARTIFACT_VERIFIED`, suficiente hasta R2.
 - `--deny` suma a las zonas cerradas del perfil; nunca las reemplaza.
+- `--reopen <archivo>` reabre, para ese item, un archivo de pruebas que ya falla en `development` (WP-ADR-022). Sus pruebas pasan a ser obligatorias, y el Harness compara sus aserciones con la base: si hay menos, o más pruebas saltadas o enfocadas, la verificación es FAILED. Lo mismo vale para cualquier `*.spec.ts` existente que el agente modifique.
+- El check de Jest acepta rutas (WP-ADR-023): el agente y el revisor pueden correr `node node_modules/jest/bin/jest.js --no-coverage <ruta>` sobre archivos o carpetas del worktree, nunca con opciones.
 
 ## Seguridad de las corridas
 
@@ -99,6 +101,7 @@ src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso
 src/secrets.ts                   lectura y redacción de secretos de proyecto
 src/murano.ts                    alta de mv3-inventario
+src/scope.ts                     reapertura de archivos de la línea base por item
 profiles/mv3-inventario/         Dockerfile y Compose de QA del Harness para inventario
 pilot/                           plantillas de demo-app, demo-qa y la suite de humo de inventario
 spike/                           mediciones y sondas
