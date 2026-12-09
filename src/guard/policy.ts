@@ -31,8 +31,16 @@ export interface Decision {
 }
 
 export const DEFAULT_EXTRA_TOOLS = ['StructuredOutput', 'TodoWrite'];
-/** Never writable, whatever the scope says: version control and agent configuration. */
-export const ALWAYS_DENIED_WRITES = ['.git/**', '**/.git/**', '.claude/**', '**/.claude/**'];
+/** Files that hold or may hold secrets: never readable nor writable by an agent (WP-ADR-021). */
+export const SECRET_FILES = [
+  '.env', '**/.env', '*.env', '**/*.env', '.env.*', '**/.env.*',
+  '.npmrc', '**/.npmrc', '.npmrc.*', '**/.npmrc.*',
+  'environments/**', '**/environments/**',
+  'npm_token.txt', '**/npm_token.txt',
+];
+
+/** Never writable, whatever the scope says: version control, agent configuration and secrets. */
+export const ALWAYS_DENIED_WRITES = ['.git/**', '**/.git/**', '.claude/**', '**/.claude/**', ...SECRET_FILES];
 
 const READ_TOOLS: Record<string, string> = { Read: 'file_path', Glob: 'path', Grep: 'path', LS: 'path' };
 const WRITE_TOOLS: Record<string, string> = { Edit: 'file_path', MultiEdit: 'file_path', Write: 'file_path', NotebookEdit: 'notebook_path' };
@@ -100,6 +108,11 @@ export function decide(policy: GuardPolicy, call: ToolCall): Decision {
     const pattern = call.tool_input?.pattern;
     if (tool === 'Glob' && typeof pattern === 'string' && (path.isAbsolute(pattern) || pattern.split(/[\\/]/).includes('..'))) {
       return deny('outside-root', `glob pattern ${pattern} can reach outside the worktree`, pattern);
+    }
+    if (checked.relative !== '' && matchesAny(checked.relative, SECRET_FILES)) return deny('secret-file', `${checked.relative} may hold secrets and is never readable by an agent`, checked.relative);
+    const grepGlob = call.tool_input?.glob;
+    if (tool === 'Grep' && typeof grepGlob === 'string' && matchesAny(grepGlob.replace(/^\*\*\//, ''), SECRET_FILES)) {
+      return deny('secret-file', `searching ${grepGlob} would read files that may hold secrets`, grepGlob);
     }
     return allow('read-inside-root', checked.relative);
   }
