@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import { decider } from '../src/approvals.ts';
 import { git } from '../src/git.ts';
 import { decide, type GuardPolicy } from '../src/guard/policy.ts';
 import { checkPermissions } from '../src/handlers/context.ts';
@@ -145,6 +146,13 @@ describe('checks run on some paths (WP-ADR-023)', () => {
     assert.ok(allowedTools.includes(`PowerShell(${jest} *)`) && allowedTools.includes(`Bash(${jest} *)`));
     assert.ok(!allowedTools.some((rule) => rule.startsWith(`PowerShell(${tsc} `) || rule.startsWith(`Bash(${tsc} `)));
   });
+});
+
+test('a delegated decision names the agent and the person who delegated (WP-ADR-024)', () => {
+  assert.deepEqual(decider(undefined, undefined, 'ana'), { kind: 'human', id: 'ana' });
+  assert.deepEqual(decider('claude-code', 'QA passed', 'ana'), { kind: 'agent', id: 'claude-code (delegated by ana)' });
+  assert.throws(() => decider('claude-code', undefined, 'ana'), /needs --note/);
+  assert.throws(() => decider(' ', 'x', 'ana'), /name of the agent/);
 });
 
 test('reopened files reach the prompts and the follow-ups', () => {

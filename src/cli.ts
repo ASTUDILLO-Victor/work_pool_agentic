@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { decideApproval, inbox, mergeBase } from './approvals.ts';
+import { decideApproval, decider, inbox, mergeBase } from './approvals.ts';
 import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
 import { migrate } from './db/migrate.ts';
 import { createPool, type Pool } from './db/pool.ts';
@@ -51,8 +51,10 @@ Work
 
 Person
   inbox                      Approvals waiting for you.
-  approve <id> [--note "<text>"]
-  reject <id> --note "<text>"
+  approve <id> [--note "<text>"] [--delegated-to <agent>]
+  reject <id> --note "<text>" [--delegated-to <agent>]
+                             --delegated-to records that an agent decided on the person's behalf;
+                             it needs --note.
 
 Integrity
   events verify              Recompute the hash chain of the event ledger.
@@ -228,7 +230,7 @@ async function decide(pool: Pool, args: string[], decision: 'approved' | 'reject
   const note = option(args, '--note');
   if (!id) throw new Error(`${decision === 'approved' ? 'approve' : 'reject'} needs an item id.`);
   if (decision === 'rejected' && !note) throw new Error('reject needs --note with the reason.');
-  const result = await decideApproval(pool, id, decision, person(), note, new Date());
+  const result = await decideApproval(pool, id, decision, decider(option(args, '--delegated-to'), note, os.userInfo().username), note, new Date());
   console.log(`${id}: ${decision}${result.subjectHash ? ` (subject ${result.subjectHash.slice(0, 12)})` : ''}.`);
   if (result.mergeCommand) console.log(`The harness does not merge. To merge, run:\n  ${result.mergeCommand}`);
   return 0;

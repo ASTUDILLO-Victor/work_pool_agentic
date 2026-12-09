@@ -30,6 +30,17 @@ export function staleReason(subject: Subject): string | null {
   return null;
 }
 
+/**
+ * Who decides an approval. A person may delegate a decision to an agent explicitly (WP-ADR-024): the
+ * ledger then names the agent as the actor and the person who delegated, never the person alone.
+ */
+export function decider(delegate: string | undefined, note: string | undefined, username: string): Actor {
+  if (delegate === undefined) return { kind: 'human', id: username };
+  if (!delegate.trim()) throw new Error('--delegated-to needs the name of the agent that decides.');
+  if (!note?.trim()) throw new Error('A delegated decision needs --note with its reason.');
+  return { kind: 'agent', id: `${delegate.trim()} (delegated by ${username})` };
+}
+
 export interface DecisionResult {
   item: WorkItem;
   subjectHash: string | null;
