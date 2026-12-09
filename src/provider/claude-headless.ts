@@ -1,0 +1,185 @@
+// Runs Claude Code without a user interface (`claude -p`) and turns its JSON output into a RunOutcome.
+// Ported from C:\QA-Workstation\herramientas\k0lmenIA\scripts\evaluar_agentes.py (comando_claude, correr_claude)
+// and AmbienteErpIA\.claude\tooling\probar-permisos.mjs (prompt on stdin, permission_denials, usage limits).
+import fs from 'node:fs';
+import path from 'node:path';
+import { runProcess, type ProcessResult } from '../process.ts';
+import { envelopeProblems, RESULT_SCHEMA_JSON, type ResultEnvelope } from './envelope.ts';
+import type { EnvelopeSource, PermissionDenial, Provider, RunOutcome, RunRequest, RunStatus, TokenUsage } from './types.ts';
+
+const USAGE_LIMIT = /session limit|usage limit|rate limit|resets \d|limit reached/i;
+
+export function buildArgs(request: RunRequest, schemaJson = RESULT_SCHEMA_JSON): string[] {
+  const args = [
+    '-p',
+    '--output-format', 'json',
+    '--model', request.model,
+    '--effort', request.effort,
+    '--max-budget-usd', String(request.maxBudgetUsd),
+    // Edits inside the working directory are accepted; anything that would ask for permission is denied.
+    '--permission-mode', 'acceptEdits',
+    '--permission-prompts', 'none',
+    '--no-session-persistence',
+    '--json-schema', schemaJson,
+  ];
+  if (request.allowedTools.length > 0) args.push('--allowedTools', request.allowedTools.join(','));
+  if (request.isolation === 'safe-mode') args.push('--safe-mode');
+  else args.push('--setting-sources', 'project', '--strict-mcp-config', '--disable-slash-commands');
+  return args;
+}
+
+/** The child must not inherit the variables of the Claude Code session this process may run in. */
+export function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (/^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_EFFORT$|^CLAUDE_PID$/.test(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+const asNumber = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+export interface ParsedOutput {
+  json: Record<string, unknown> | null;
+  subtype: string | null;
+  isError: boolean;
+  resultText: string | null;
+  costUsd: number | null;
+  numTurns: number | null;
+  providerDurationMs: number | null;
+  usage: TokenUsage;
+  modelIds: string[];
+  permissionDenials: PermissionDenial[];
+  envelope: unknown;
+  envelopeSource: EnvelopeSource;
+}
+
+function extractEnvelope(json: Record<string, unknown>, resultText: string | null): { envelope: unknown; source: EnvelopeSource } {
+  if (isRecord(json.structured_output)) return { envelope: json.structured_output, source: 'structured_output' };
+  if (resultText) {
+    try {
+      return { envelope: JSON.parse(resultText), source: 'result_json' };
+    } catch {
+      const start = resultText.indexOf('{');
+      const end = resultText.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        try {
+          return { envelope: JSON.parse(resultText.slice(start, end + 1)), source: 'result_embedded' };
+        } catch {
+          // No usable JSON in the text.
+        }
+      }
+    }
+  }
+  return { envelope: null, source: 'none' };
+}
+
+export function parseOutput(stdout: string): ParsedOutput {
+  let json: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    json = isRecord(parsed) ? parsed : null;
+  } catch {
+    json = null;
+  }
+  const empty: TokenUsage = { inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null };
+  if (!json) {
+    return { json: null, subtype: null, isError: true, resultText: null, costUsd: null, numTurns: null, providerDurationMs: null, usage: empty, modelIds: [], permissionDenials: [], envelope: null, envelopeSource: 'none' };
+  }
+
+  const resultText = typeof json.result === 'string' ? json.result : null;
+  const usage = isRecord(json.usage)
+    ? {
+        inputTokens: asNumber(json.usage.input_tokens),
+        outputTokens: asNumber(json.usage.output_tokens),
+        cacheReadTokens: asNumber(json.usage.cache_read_input_tokens),
+        cacheCreationTokens: asNumber(json.usage.cache_creation_input_tokens),
+      }
+    : empty;
+  const permissionDenials = Array.isArray(json.permission_denials)
+    ? json.permission_denials.filter(isRecord).map((denial) => {
+        const input = isRecord(denial.tool_input) ? denial.tool_input : {};
+        return { tool: String(denial.tool_name ?? 'unknown'), input: String(input.file_path ?? input.command ?? input.path ?? '') };
+      })
+    : [];
+  const { envelope, source } = extractEnvelope(json, resultText);
+  return {
+    json,
+    subtype: typeof json.subtype === 'string' ? json.subtype : null,
+    isError: json.is_error === true,
+    resultText,
+    costUsd: asNumber(json.total_cost_usd),
+    numTurns: asNumber(json.num_turns),
+    providerDurationMs: asNumber(json.duration_ms),
+    usage,
+    modelIds: isRecord(json.modelUsage) ? Object.keys(json.modelUsage) : [],
+    permissionDenials,
+    envelope,
+    envelopeSource: source,
+  };
+}
+
+export function classify(parsed: ParsedOutput, result: Pick<ProcessResult, 'timedOut' | 'stderr'>): RunStatus {
+  if (result.timedOut) return 'timeout';
+  const text = `${parsed.resultText ?? ''}\n${result.stderr}`;
+  if (!parsed.json) return USAGE_LIMIT.test(text) ? 'usage_limit' : 'no_json';
+  if (parsed.subtype && /budget/i.test(parsed.subtype)) return 'budget_exceeded';
+  if (parsed.isError && USAGE_LIMIT.test(text)) return 'usage_limit';
+  if (parsed.isError || (parsed.subtype !== null && parsed.subtype !== 'success')) return 'error';
+  return 'ok';
+}
+
+function shortError(status: RunStatus, parsed: ParsedOutput, result: ProcessResult): string | null {
+  if (status === 'ok') return null;
+  const text = parsed.resultText || result.stderr || result.stdout;
+  return `${status}${parsed.subtype ? ` (${parsed.subtype})` : ''}: ${text.trim().slice(-400)}`;
+}
+
+export class ClaudeHeadlessProvider implements Provider {
+  readonly name = 'claude-headless';
+  readonly executable: string;
+
+  constructor(executable = 'claude') {
+    this.executable = executable;
+  }
+
+  async run(request: RunRequest): Promise<RunOutcome> {
+    const args = buildArgs(request);
+    fs.mkdirSync(request.rawDir, { recursive: true });
+    const base = path.join(request.rawDir, request.runId.replace(/[^\w.-]/g, '_'));
+    // The schema is long and identical for every run: it is recorded once in the schema file, not here.
+    fs.writeFileSync(`${base}.request.json`, JSON.stringify({ args: args.map((a) => (a === RESULT_SCHEMA_JSON ? '<result-schema.json>' : a)), cwd: request.cwd, prompt: request.prompt }, null, 2));
+
+    const result = await runProcess(this.executable, args, {
+      cwd: request.cwd,
+      input: request.prompt,
+      timeoutMs: request.timeoutMs,
+      env: childEnvironment(),
+    });
+    fs.writeFileSync(`${base}.stdout.json`, result.stdout);
+    if (result.stderr) fs.writeFileSync(`${base}.stderr.txt`, result.stderr);
+
+    const parsed = parseOutput(result.stdout);
+    const status = classify(parsed, result);
+    const problems = parsed.envelopeSource === 'none' ? ['no envelope in the output'] : envelopeProblems(parsed.envelope);
+    return {
+      status,
+      exitCode: result.exitCode,
+      durationMs: result.durationMs,
+      providerDurationMs: parsed.providerDurationMs,
+      subtype: parsed.subtype,
+      numTurns: parsed.numTurns,
+      costUsd: parsed.costUsd,
+      usage: parsed.usage,
+      modelIds: parsed.modelIds,
+      permissionDenials: parsed.permissionDenials,
+      envelope: problems.length === 0 ? (parsed.envelope as ResultEnvelope) : null,
+      envelopeSource: parsed.envelopeSource,
+      envelopeProblems: problems,
+      errorText: shortError(status, parsed, result),
+      rawPath: `${base}.stdout.json`,
+    };
+  }
+}
