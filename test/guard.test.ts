@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, describe, test } from 'node:test';
 import { globToRegExp, matchesAny } from '../src/glob.ts';
 import { decide, DEFAULT_EXTRA_TOOLS, type GuardPolicy } from '../src/guard/policy.ts';
-import { buildArgs, readGuardLog } from '../src/provider/claude-headless.ts';
+import { buildArgs, guardSettings, readGuardLog } from '../src/provider/claude-headless.ts';
 
 const HOOK = fileURLToPath(new URL('../src/guard/hook.ts', import.meta.url));
 
@@ -142,6 +142,13 @@ describe('guard hook process', () => {
     const badPolicy = runHook({ HARNESS_GUARD_POLICY: broken }, call('Read', { file_path: 'src/a.js' }));
     assert.equal(JSON.parse(badPolicy.stdout).hookSpecificOutput.permissionDecision, 'deny');
   });
+});
+
+test('the hook command does not start with a quoted path (PowerShell rejects that)', () => {
+  const settings = guardSettings() as { hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
+  const command = settings.hooks.PreToolUse[0]!.hooks[0]!.command;
+  assert.match(command, /^node "/);
+  assert.ok(!command.includes('\\'), 'forward slashes only');
 });
 
 test('harness-only isolation loads no settings source and adds the guard settings', () => {

@@ -13,11 +13,16 @@ const USAGE_LIMIT = /session limit|usage limit|rate limit|resets \d|limit reache
 const GUARD_HOOK = path.join(REPO_ROOT, 'src', 'guard', 'hook.ts');
 const forward = (p: string) => p.replace(/\\/g, '/');
 
-/** Settings passed with --settings: only the guard hook, on every tool. */
-export function guardSettings(nodeExecutable = process.execPath, hook = GUARD_HOOK): Record<string, unknown> {
+/**
+ * Settings passed with --settings: only the guard hook, on every tool.
+ * On Windows Claude Code runs hook commands with PowerShell, where a line that starts with a quoted
+ * path is a syntax error (it broke every call in the first real guard check). A bare `node` followed
+ * by a quoted script path parses the same in PowerShell, Bash and cmd.
+ */
+export function guardSettings(hook = GUARD_HOOK): Record<string, unknown> {
   return {
     hooks: {
-      PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `"${forward(nodeExecutable)}" "${forward(hook)}"`, timeout: 15 }] }],
+      PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `node "${forward(hook)}"`, timeout: 15 }] }],
     },
   };
 }
