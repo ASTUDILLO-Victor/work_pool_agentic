@@ -48,6 +48,9 @@ export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[
     `The harness already ran these checks on the reviewed commit and they passed: ${checksPassed.map((c) => `\`${c}\``).join(', ') || 'none'}.`,
     ...contractLines(item),
     'Your working directory is the repository at the reviewed commit; read any file you need. Do not modify files.',
+    ...(checksPassed.length > 0
+      ? [`You may run ${checksPassed.map((c) => `\`${c}\``).join(', ')} yourself, exactly as written and one at a time. No other command is allowed.`]
+      : []),
     `The diff from the base to the reviewed commit${truncated ? ` (truncated to ${MAX_DIFF_CHARS} characters)` : ''}:`,
     '```diff',
     truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff,

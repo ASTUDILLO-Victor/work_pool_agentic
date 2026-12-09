@@ -1,11 +1,12 @@
 // review items: a second run with a clean context judges the change from its diff and the repository
-// at the reviewed commit. Read-only: the guard allows no write and no command.
+// at the reviewed commit. The reviewer cannot write with its tools; it may run the item's checks,
+// the same commands the harness already ran (owner decision of 2026-12-09, WP-ADR-018).
 import fs from 'node:fs';
 import { tx } from '../events.ts';
 import { addWorktree, diffText, removeWorktree } from '../git.ts';
 import { DEFAULT_EXTRA_TOOLS } from '../guard/policy.ts';
 import type { Lease } from '../leases.ts';
-import { requireProject } from '../projects.ts';
+import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
 import { completeItem, markRunning, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { nextRunId, recordRun } from '../runs.ts';
@@ -13,6 +14,26 @@ import { actorOf, commandLine, runsDir, withHeartbeat, workspaceDir, type Handle
 import { approvalItem, MAX_REWORK_CYCLES, qaItem, reworkCount, reworkItem, type Subject } from './followups.ts';
 import { reviewPrompt } from './prompts.ts';
 import { deriveReviewVerdict, type DevJudgement } from './verdicts.ts';
+
+/** The review run: read tools plus the item's checks, no write rule, a guard with no writable path. */
+export function buildReviewRequest(options: { item: WorkItem; project: Project; root: string; diff: string; runId: string; rawDir: string; model: string }): RunRequest {
+  const settings = options.project.profile.review;
+  const commands = (options.item.envelope.checks ?? []).map(commandLine);
+  return {
+    runId: options.runId,
+    cwd: options.root,
+    prompt: reviewPrompt(options.item, options.diff, commands),
+    appendSystemPrompt: options.project.profile.context,
+    model: options.model,
+    effort: settings.effort,
+    allowedTools: ['Read', 'Glob', 'Grep', ...commands.flatMap((c) => [`Bash(${c})`, `PowerShell(${c})`])],
+    maxBudgetUsd: settings.budgetUsd,
+    timeoutMs: settings.timeoutMinutes * 60_000,
+    isolation: 'harness-only',
+    rawDir: options.rawDir,
+    guard: { root: options.root, writeAllow: [], writeDeny: [], commands, extraTools: DEFAULT_EXTRA_TOOLS },
+  };
+}
 
 export async function handleReview(ctx: HandlerContext, item: WorkItem, lease: Lease): Promise<void> {
   const actor = actorOf(ctx);
@@ -27,22 +48,7 @@ export async function handleReview(ctx: HandlerContext, item: WorkItem, lease: L
   addWorktree(subject.repo, worktree, { from: subject.commit });
   const root = fs.realpathSync.native(worktree);
   const diff = diffText(subject.repo, subject.base, subject.commit);
-  const settings = project.profile.review;
-
-  const request: RunRequest = {
-    runId: await nextRunId(ctx.db, item.id),
-    cwd: root,
-    prompt: reviewPrompt(item, diff, (item.envelope.checks ?? []).map(commandLine)),
-    appendSystemPrompt: project.profile.context,
-    model: ctx.model,
-    effort: settings.effort,
-    allowedTools: ['Read', 'Glob', 'Grep'],
-    maxBudgetUsd: settings.budgetUsd,
-    timeoutMs: settings.timeoutMinutes * 60_000,
-    isolation: 'harness-only',
-    rawDir: runsDir(ctx, item.id),
-    guard: { root, writeAllow: [], writeDeny: [], commands: [], extraTools: DEFAULT_EXTRA_TOOLS },
-  };
+  const request = buildReviewRequest({ item, project, root, diff, runId: await nextRunId(ctx.db, item.id), rawDir: runsDir(ctx, item.id), model: ctx.model });
 
   const startedAt = ctx.now();
   ctx.log(`${item.id}: review run started (effort ${request.effort})`);

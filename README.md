@@ -7,7 +7,8 @@ Work Pool de agentes, versión local. El diseño está en `../WORK-POOL-AGENT.md
 ```
 submit dev ─► dev     un agente (Opus) cambia el código en su propio worktree; el Harness corre los checks,
                       compara los archivos con el alcance y hace commit en la rama del item
-          ─► review   otro agente, con contexto limpio y solo lectura, juzga el diff
+          ─► review   otro agente, con contexto limpio y sin poder escribir, juzga el diff;
+                      puede correr los checks del item (WP-ADR-018)
           ─► qa       sin modelo: despliega el commit exacto con Docker Compose, verifica /version,
                       corre la suite de QA fijada, guarda evidencia y restaura el baseline
           ─► approval la persona decide en la bandeja; la aprobación queda atada al hash del commit y del diff
@@ -65,6 +66,7 @@ Integridad: `events verify` recalcula la cadena de eventos y `evidence verify <i
 | `npm run typecheck` | Verificación de tipos |
 | `npm run spike:measure` | Mediciones del Spike 0 (proveedor falso por defecto) |
 | `node spike/guard-check.ts` | Verifica la guardia contra Claude real con permisos inseguros a propósito |
+| `node spike/review-check.ts <proyecto> <rama>` | Corre una revisión real sobre una rama, sin crear items ni eventos |
 
 ## Estructura
 

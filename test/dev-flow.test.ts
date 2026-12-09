@@ -8,6 +8,7 @@ import { branchExists, git } from '../src/git.ts';
 import { handleDev } from '../src/handlers/dev.ts';
 import type { Subject } from '../src/handlers/followups.ts';
 import { handleReview } from '../src/handlers/review.ts';
+import { decide } from '../src/guard/policy.ts';
 import { FakeProvider, VALID_ENVELOPE } from '../src/provider/fake.ts';
 import type { RunRequest } from '../src/provider/types.ts';
 import { claimNext, getWorkItem, listItems, submit, type WorkItem } from '../src/queue.ts';
@@ -145,7 +146,7 @@ describe('review items', () => {
     return (await childOf('WI-1'))[0]!;
   }
 
-  test('the reviewer gets the diff read-only; a pass without a QA profile goes to approval', async () => {
+  test('the reviewer gets the diff, cannot write and may run only the item checks; a pass without a QA profile goes to approval', async () => {
     const review = await passedDev();
     const reviewer = new FakeProvider(() => ({ envelope: { ...VALID_ENVELOPE, validation: 'pass' } }));
     const done = await claimAndRun(['review'], reviewer);
@@ -153,9 +154,20 @@ describe('review items', () => {
 
     const request = reviewer.requests[0]!;
     assert.deepEqual(request.guard?.writeAllow, []);
-    assert.deepEqual(request.guard?.commands, []);
-    assert.deepEqual(request.allowedTools, ['Read', 'Glob', 'Grep']);
+    assert.deepEqual(request.guard?.commands, ['node --test'], 'the checks of the item, nothing else (WP-ADR-018)');
+    assert.deepEqual(request.allowedTools, ['Read', 'Glob', 'Grep', 'Bash(node --test)', 'PowerShell(node --test)']);
+    assert.ok(!request.allowedTools.some((t) => t === 'Edit' || t === 'Write'));
+    assert.match(request.prompt, /You may run `node --test` yourself/);
     assert.match(request.prompt, /```diff[\s\S]*slugify/);
+
+    // The calls real reviewers attempted in the demo of 2026-12-09, against the new review policy.
+    const policy = { version: 1 as const, ...request.guard!, logPath: '' };
+    const attempt = (command: string) => decide(policy, { tool_name: 'PowerShell', tool_input: { command }, cwd: request.cwd }).rule;
+    assert.equal(attempt('node --test'), 'listed-command', 'denied in the demo as command-not-listed; allowed now');
+    assert.equal(attempt(`node -e "import('./src/slugify.js').then(m => console.log(m.slugify('Hello World')))"`), 'compound-command');
+    assert.equal(attempt('git show --stat HEAD; git show 42e677f; cat src/slugify.js'), 'compound-command');
+    assert.equal(attempt('git show HEAD'), 'command-not-listed');
+    assert.equal(decide(policy, { tool_name: 'Write', tool_input: { file_path: 'src/x.js' }, cwd: request.cwd }).decision, 'deny', 'still no writes');
     assert.ok(!fs.existsSync(request.cwd), 'the review worktree is removed when the review ends');
 
     const [approval] = await childOf(review.id);
