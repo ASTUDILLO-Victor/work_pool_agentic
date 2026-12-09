@@ -1,0 +1,61 @@
+// Project registry: the profile the harness needs to work on a repository. Since workers run with no
+// settings source, the project context reaches the agent from here, not from the repository's CLAUDE.md.
+import type { Queryable } from './db/pool.ts';
+import { emit, SYSTEM, tx, type Actor } from './events.ts';
+import type { Effort } from './provider/types.ts';
+import type { Check, Risk } from './queue.ts';
+
+export interface AgentSettings {
+  effort: Effort;
+  budgetUsd: number;
+  timeoutMinutes: number;
+}
+
+export interface QaProfile {
+  suite: { kind: 'node-test'; repo: string; ref: string };
+  environment: {
+    resourceId: string;
+    composeFile: string;
+    port: number;
+    readyPath: string;
+    versionPath: string;
+    readyTimeoutSeconds: number;
+  };
+}
+
+export interface ProjectProfile {
+  repo: string;
+  defaultBranch: string;
+  /** Stack, conventions and rules; appended to the system prompt of every run. */
+  context: string;
+  dev: AgentSettings & { checks: Check[]; scopeAllow: string[]; scopeDeny: string[]; risk: Risk };
+  review: AgentSettings;
+  qa?: QaProfile;
+}
+
+export interface Project {
+  id: string;
+  profile: ProjectProfile;
+}
+
+export async function upsertProject(db: Queryable, id: string, profile: ProjectProfile, now: Date, actor: Actor = SYSTEM): Promise<void> {
+  await tx(db, async (client) => {
+    await client.query(
+      `INSERT INTO projects (id, profile, created_at, updated_at) VALUES ($1, $2, $3, $3)
+       ON CONFLICT (id) DO UPDATE SET profile = EXCLUDED.profile, updated_at = EXCLUDED.updated_at`,
+      [id, profile, now],
+    );
+    emit(client, { type: 'project.registered', actor, occurredAt: now, projectId: id, payload: { repo: profile.repo, qa: Boolean(profile.qa) } });
+  });
+}
+
+export async function getProject(db: Queryable, id: string): Promise<Project | null> {
+  const { rows } = await db.query<{ id: string; profile: ProjectProfile }>('SELECT id, profile FROM projects WHERE id = $1', [id]);
+  return rows[0] ?? null;
+}
+
+export async function requireProject(db: Queryable, id: string): Promise<Project> {
+  const project = await getProject(db, id);
+  if (!project) throw new Error(`Project ${id} is not registered.`);
+  return project;
+}

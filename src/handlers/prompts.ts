@@ -1,0 +1,48 @@
+// Prompts the harness sends. They state the task and its limits; the project context goes in the
+// system prompt (see projects.ts), and the result format in the JSON schema.
+import type { WorkItem } from '../queue.ts';
+import { commandLine } from './context.ts';
+
+const ENVELOPE_RULE =
+  'When you finish, return the result envelope defined by the JSON schema. ' +
+  'In limits, state what you did not check or could not do; never leave it empty.';
+
+const MAX_DIFF_CHARS = 60_000;
+
+export function devPrompt(item: WorkItem): string {
+  const scope = item.envelope.scope;
+  const checks = (item.envelope.checks ?? []).map(commandLine);
+  const findings = Array.isArray(item.envelope.prior_findings) ? (item.envelope.prior_findings as string[]) : [];
+  return [
+    'You are working in the repository in your current directory, on a branch created for this task.',
+    `Goal: ${item.envelope.goal}`,
+    `Scope: change only files matching ${scope.allow.join(', ')}.${scope.deny?.length ? ` Never change ${scope.deny.join(', ')}.` : ''}`,
+    `Verification: after you finish, the harness runs ${checks.map((c) => `\`${c}\``).join(', ')} itself, and the change only counts if every one passes. ` +
+      'You may run them yourself, exactly as written and one at a time.',
+    ...(findings.length > 0
+      ? ['A previous attempt was rejected. Address each of these findings, quoted as they were reported:', ...findings.map((f) => `- ${f}`)]
+      : []),
+    'Do not commit, push or change git state: the harness commits for you. Change nothing the goal does not need.',
+    ENVELOPE_RULE,
+  ].join('\n');
+}
+
+export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[]): string {
+  const truncated = diff.length > MAX_DIFF_CHARS;
+  return [
+    'You are an independent reviewer. You did not write this change; you see only its result.',
+    `Goal of the change: ${item.envelope.goal}`,
+    `Allowed scope: ${item.envelope.scope.allow.join(', ')}.`,
+    `The harness already ran these checks on the reviewed commit and they passed: ${checksPassed.map((c) => `\`${c}\``).join(', ') || 'none'}.`,
+    'Your working directory is the repository at the reviewed commit; read any file you need. Do not modify files.',
+    `The diff from the base to the reviewed commit${truncated ? ` (truncated to ${MAX_DIFF_CHARS} characters)` : ''}:`,
+    '```diff',
+    truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff,
+    '```',
+    'Judge three things: (1) the change does what the goal asks; (2) it changes nothing the goal does not need; ' +
+      '(3) it has no defects, missing cases or missing tests that the goal implies.',
+    'Set validation to "pass" only if all three hold. Otherwise set it to "fail" and add one finding per problem, ' +
+      'with its location and what must change.',
+    ENVELOPE_RULE,
+  ].join('\n');
+}
