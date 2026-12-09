@@ -226,6 +226,7 @@ async function runCase(db: Pool, provider: Provider, session: Session, spec: Cas
     scope: { allow: ['src/**'], deny: ['test/**'] },
     requires: CAPABILITIES,
     deliverable: { kind: spec.type === 'dev' ? 'patch' : 'report' },
+    checks: [{ command: 'node', args: ['--test'] }],
     budget: { minutes_max: RUN_TIMEOUT_MS / 60_000, on_exceed: 'abort', usd_max: spec.budgetUsd },
   }, new Date());
 

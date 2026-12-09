@@ -29,7 +29,9 @@ export async function openTestPool(max = 30): Promise<Pool> {
 }
 
 export async function resetTables(pool: Pool): Promise<void> {
-  await pool.query('TRUNCATE runs, leases, work_items RESTART IDENTITY CASCADE');
+  await pool.query(
+    'TRUNCATE approvals, artifacts, qa_test_runs, qa_deployments, events, runs, leases, work_items, resources, projects RESTART IDENTITY CASCADE',
+  );
 }
 
 export function envelope(id: string, overrides: Partial<WorkItemEnvelope> = {}): WorkItemEnvelope {
@@ -47,6 +49,7 @@ export function envelope(id: string, overrides: Partial<WorkItemEnvelope> = {}):
     requires: ['git'],
     deliverable: { kind: 'patch' },
     budget: { minutes_max: 10, on_exceed: 'return_partial' },
+    checks: [{ command: 'node', args: ['--test'] }],
     ...overrides,
   };
 }
