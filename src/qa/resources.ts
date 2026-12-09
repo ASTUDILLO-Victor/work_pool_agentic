@@ -48,6 +48,19 @@ export async function upsertResource(db: Queryable, resource: Omit<Resource, 'st
   });
 }
 
+/**
+ * After a person merges into the default branch, the QA environment must restore to the new head, not
+ * the old one. Refused unless the environment is idle: a QA item in progress restores to the baseline
+ * it started with. Returns the previous and the new baseline.
+ */
+export async function refreshBaseline(db: Queryable, resourceId: string, headSha: string, now: Date, actor: Actor = SYSTEM): Promise<{ from: string | null; to: string }> {
+  const resource = await getResource(db, resourceId);
+  if (!resource) throw new Error(`Resource ${resourceId} does not exist.`);
+  if (resource.status !== 'AVAILABLE') throw new Error(`Resource ${resourceId} is ${resource.status}; refresh it when it is AVAILABLE.`);
+  if (resource.baselineSha !== headSha) await upsertResource(db, { id: resource.id, projectId: resource.projectId, url: resource.url, baselineSha: headSha }, now, actor);
+  return { from: resource.baselineSha, to: headSha };
+}
+
 export async function getResource(db: Queryable, id: string): Promise<Resource | null> {
   const { rows } = await db.query<ResourceRow>('SELECT * FROM resources WHERE id = $1', [id]);
   return rows[0] ? toResource(rows[0]) : null;

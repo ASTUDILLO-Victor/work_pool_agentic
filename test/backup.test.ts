@@ -8,6 +8,7 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { relocateDatabase, relocatePath, relocateValue, shouldCopy, verifyBackup } from '../src/backup.ts';
 import type { Pool } from '../src/db/pool.ts';
+import { getResource, refreshBaseline, setResourceStatus, upsertResource } from '../src/qa/resources.ts';
 import { submit } from '../src/queue.ts';
 import { SYSTEM } from '../src/events.ts';
 import { envelope, openTestPool, resetTables } from './helpers/db.ts';
@@ -74,6 +75,26 @@ describe('backup integrity', () => {
     fs.writeFileSync(path.join(dir, 'data/extra.txt'), 'x');
     fs.rmSync(path.join(dir, 'db.dump'));
     assert.deepEqual(verifyBackup(dir).sort(), ['data/extra.txt is not in the manifest', 'data/projects/demo/a.txt does not match its hash', 'db.dump is missing']);
+  });
+});
+
+describe('refreshing a QA baseline after a merge', () => {
+  let pool: Pool;
+  before(async () => {
+    pool = await openTestPool();
+    await resetTables(pool);
+  });
+  after(async () => pool.end());
+
+  test('moves the baseline to the new head only while the environment is idle', async () => {
+    await makeProject(pool, 'demo');
+    await upsertResource(pool, { id: 'qa-x', projectId: 'demo', url: 'http://fake', baselineSha: 'old' }, new Date());
+    assert.deepEqual(await refreshBaseline(pool, 'qa-x', 'new', new Date()), { from: 'old', to: 'new' });
+    assert.equal((await getResource(pool, 'qa-x'))!.baselineSha, 'new');
+    assert.deepEqual(await refreshBaseline(pool, 'qa-x', 'new', new Date()), { from: 'new', to: 'new' });
+    await setResourceStatus(pool, 'qa-x', 'TESTING', new Date());
+    await assert.rejects(refreshBaseline(pool, 'qa-x', 'newer', new Date()), /is TESTING/);
+    assert.equal((await getResource(pool, 'qa-x'))!.baselineSha, 'new', 'unchanged while a QA run uses it');
   });
 });
 

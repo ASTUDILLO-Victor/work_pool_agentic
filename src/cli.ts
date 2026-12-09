@@ -18,6 +18,7 @@ import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
 import { initPilot } from './pilot.ts';
 import { reopenFiles } from './scope.ts';
 import { requireProject } from './projects.ts';
+import { refreshBaseline } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
 import { verifyEvidence } from './qa/evidence.ts';
@@ -38,6 +39,8 @@ Setup
                              Clone it (or update the clone), install dependencies, record the failing
                              tests of its base branch and register it with its smoke QA environment.
                              The source repository is only read.
+  project refresh <id>       After a merge: point the QA environment's baseline at the head of the
+                             default branch. Fast; it does not reinstall nor re-record failing tests.
 
 Work
   submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b] [--reopen a,b]
@@ -365,6 +368,17 @@ async function main(argv: string[]): Promise<number> {
         });
       }
       if (sub === 'add') throw new Error(`Only ${MV3_INVENTARIO} can be added for now.`);
+      if (sub === 'refresh' && rest[0]) {
+        return withPool(config, async (pool) => {
+          const project = await requireProject(pool, rest[0]!);
+          const resourceId = project.profile.qa?.environment.resourceId;
+          if (!resourceId) throw new Error(`Project ${rest[0]} has no QA environment.`);
+          const head = headSha(project.profile.repo, project.profile.defaultBranch);
+          const { from, to } = await refreshBaseline(pool, resourceId, head, new Date(), person());
+          console.log(from === to ? `${resourceId} already restores to ${to.slice(0, 12)}.` : `${resourceId} now restores to ${to.slice(0, 12)} (was ${from?.slice(0, 12) ?? 'none'}). Its next QA run deploys and restores to it.`);
+          return 0;
+        });
+      }
       break;
     case 'submit':
       if (sub === 'dev') return withPool(config, (pool) => submitDev(pool, rest));
