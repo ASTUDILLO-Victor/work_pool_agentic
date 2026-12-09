@@ -28,7 +28,17 @@ const HEARTBEAT_MS = 30_000;
 const RUN_TIMEOUT_MS = 15 * 60_000;
 
 const READ_TOOLS = ['Read', 'Glob', 'Grep'];
-const FIX_TOOLS = [...READ_TOOLS, 'Edit', 'Write', 'Bash(node --test)', 'Bash(node --test:*)'];
+// On Windows Claude Code runs commands through its PowerShell tool, so a Bash rule alone does not
+// cover them (seen in the first M3 and M4 runs: both test runs were denied).
+const FIX_TOOLS = [
+  ...READ_TOOLS,
+  'Edit',
+  'Write',
+  'Bash(node --test)',
+  'Bash(node --test:*)',
+  'PowerShell(node --test)',
+  'PowerShell(node --test:*)',
+];
 
 interface Session {
   stamp: string;
@@ -89,8 +99,10 @@ async function fixtureTests(worktree: string): Promise<{ pass: boolean; summary:
 }
 
 function changedFiles(worktree: string): string[] {
-  const output = git(worktree, 'status', '--porcelain', '--untracked-files=all');
-  return output ? output.split(/\r?\n/).map((line) => line.slice(3)) : [];
+  const lines = (output: string) => (output ? output.split(/\r?\n/) : []);
+  const modified = lines(git(worktree, 'diff', '--name-only', '--ignore-cr-at-eol'));
+  const added = lines(git(worktree, 'ls-files', '--others', '--exclude-standard'));
+  return [...modified, ...added];
 }
 
 const envelopeOk = (outcome: RunOutcome) => outcome.envelope !== null;
