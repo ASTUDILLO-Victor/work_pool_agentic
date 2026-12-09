@@ -68,7 +68,8 @@ export async function decideApproval(db: Pool, itemId: string, decision: 'approv
     return done;
   });
 
-  const mergeCommand = decision === 'approved' && subject ? `git -C "${subject.repo}" merge --no-ff ${subject.branch}` : null;
+  // Forward slashes: git accepts them on Windows, and the line then works in bash, PowerShell and cmd alike.
+  const mergeCommand = decision === 'approved' && subject ? `git -C "${subject.repo.replace(/\\/g, '/')}" merge --no-ff ${subject.branch}` : null;
   return { item: closed, subjectHash, mergeCommand };
 }
 

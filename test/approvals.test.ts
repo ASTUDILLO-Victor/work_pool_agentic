@@ -65,6 +65,7 @@ describe('approvals', () => {
     assert.equal(result.item.verdict, 'PASSED');
     assert.match(result.subjectHash ?? '', /^[0-9a-f]{64}$/);
     assert.match(result.mergeCommand ?? '', /merge --no-ff wp\/A$/);
+    assert.ok(!(result.mergeCommand ?? '').includes('\\'), 'the printed command has no backslashes, so it works in bash too');
     assert.equal(git(project.repo, 'rev-parse', 'main'), subject.base, 'the harness never merges');
 
     const { rows } = await pool.query('SELECT decision, subject_hash, decided_by FROM approvals');
