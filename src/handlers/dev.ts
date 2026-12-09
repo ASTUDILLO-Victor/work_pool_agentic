@@ -10,9 +10,10 @@ import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
 import { completeItem, markRunning, setBranch, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { nextRunId, recordRun } from '../runs.ts';
-import { actorOf, commandLine, projectContext, runChecks, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
+import { actorOf, checkPermissions, commandLine, projectContext, runChecks, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, reviewItem, reworkCount, reworkItem, type Subject } from './followups.ts';
 import { devPrompt } from './prompts.ts';
+import { weakenedTestFiles } from './test-integrity.ts';
 import { deriveDevVerdict, isPassing, type CheckResult, type DevJudgement } from './verdicts.ts';
 
 export function outOfScope(files: string[], scope: { allow: string[]; deny?: string[] }): string[] {
@@ -67,7 +68,7 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
   }
 
   const checks = item.envelope.checks ?? [];
-  const commands = checks.map(commandLine);
+  const { commands, pathCommands, allowedTools } = checkPermissions(checks);
   const request: RunRequest = {
     runId: await nextRunId(ctx.db, item.id),
     cwd: root,
@@ -75,12 +76,12 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
     appendSystemPrompt: projectContext(project.profile, root),
     model: ctx.model,
     effort: settings.effort,
-    allowedTools: ['Read', 'Glob', 'Grep', ...commands.flatMap((c) => [`Bash(${c})`, `PowerShell(${c})`])],
+    allowedTools,
     maxBudgetUsd: settings.budgetUsd,
     timeoutMs: settings.timeoutMinutes * 60_000,
     isolation: 'harness-only',
     rawDir: runsDir(ctx, item.id),
-    guard: { root, writeAllow: item.envelope.scope.allow, writeDeny: item.envelope.scope.deny ?? [], commands, extraTools: DEFAULT_EXTRA_TOOLS },
+    guard: { root, writeAllow: item.envelope.scope.allow, writeDeny: item.envelope.scope.deny ?? [], commands, pathCommands, extraTools: DEFAULT_EXTRA_TOOLS },
   };
 
   const startedAt = ctx.now();
@@ -93,8 +94,18 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
   const changed = changedFiles(root);
   const strayFiles = outOfScope(changed, item.envelope.scope);
   const diffLines = diffLineCount(root);
+  const weakenedTests = weakenedTestFiles(root, baseSha, changed, settings.testFiles ?? []);
   const checkResults = await withHeartbeat(ctx, lease, () => runChecks(root, checks, settings.timeoutMinutes * 60_000, runsDir(ctx, item.id)));
-  const judgement = deriveDevVerdict({ runStatus: outcome.status, envelope: outcome.envelope, checks: checkResults, changed, outOfScope: strayFiles, diffLines, ...(settings.maxDiffLines !== undefined ? { maxDiffLines: settings.maxDiffLines } : {}) });
+  const judgement = deriveDevVerdict({
+    runStatus: outcome.status,
+    envelope: outcome.envelope,
+    checks: checkResults,
+    changed,
+    outOfScope: strayFiles,
+    diffLines,
+    weakenedTests,
+    ...(settings.maxDiffLines !== undefined ? { maxDiffLines: settings.maxDiffLines } : {}),
+  });
 
   await recordRun(ctx.db, {
     runId: request.runId,
@@ -104,7 +115,7 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
     provider: ctx.provider.name,
     startedAt,
     finishedAt,
-    notes: { verdict: judgement.verdict, reasons: judgement.reasons, checks: checkResults.map(({ outputTail: _, ...rest }) => rest), changed, outOfScope: strayFiles, diffLines },
+    notes: { verdict: judgement.verdict, reasons: judgement.reasons, checks: checkResults.map(({ outputTail: _, ...rest }) => rest), changed, outOfScope: strayFiles, diffLines, weakenedTests },
   }, request, outcome);
 
   let subject: Subject | null = null;

@@ -15,6 +15,7 @@ import { newItemId, type Subject } from './handlers/followups.ts';
 import { expireLeases } from './leases.ts';
 import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
 import { initPilot } from './pilot.ts';
+import { reopenFiles } from './scope.ts';
 import { requireProject } from './projects.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
@@ -38,8 +39,10 @@ Setup
                              The source repository is only read.
 
 Work
-  submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b]
+  submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b] [--reopen a,b]
                              Queue a change for an agent. Checks and scope default to the project profile.
+                             --reopen opens test files that fail on the base branch: their tests must
+                             pass and their assertions may not drop. Forbidden zones never open.
   submit qa --project <id> --branch <name> --goal "<what the change is meant to do>"
                              Queue QA for the head of an existing branch. The goal guides any rework.
   worker [--once | --until-idle] [--pools dev,review,qa]
@@ -97,6 +100,13 @@ async function submitDev(pool: Pool, args: string[]): Promise<number> {
   const project = await requireProject(pool, projectId);
   const risk = (option(args, '--risk') ?? project.profile.dev.risk) as Risk;
   if (!RISKS.includes(risk)) throw new Error('--risk must be R0, R1, R2 or R3.');
+  // --allow narrows the scope; --deny adds to the profile's denials, never replaces them (forbidden zones stay closed).
+  const allow = list(option(args, '--allow')) ?? project.profile.dev.scopeAllow;
+  const extraDeny = list(option(args, '--deny')) ?? [];
+  const reopen = list(option(args, '--reopen')) ?? [];
+  const opened = reopen.length > 0
+    ? reopenFiles(project.profile.dev, allow, reopen)
+    : { scope: { allow, deny: project.profile.dev.scopeDeny }, checks: project.profile.dev.checks, reopened: [] };
   const now = new Date();
   const id = newItemId(now);
   const envelope: WorkItemEnvelope = {
@@ -109,15 +119,16 @@ async function submitDev(pool: Pool, args: string[]): Promise<number> {
     idempotency_key: `${projectId}:dev:${id}`,
     goal,
     inputs: [{ kind: 'branch', ref: project.profile.defaultBranch, sha: headSha(project.profile.repo, project.profile.defaultBranch) }],
-    // --allow narrows the scope; --deny adds to the profile's denials, never replaces them (forbidden zones stay closed).
-    scope: { allow: list(option(args, '--allow')) ?? project.profile.dev.scopeAllow, deny: [...project.profile.dev.scopeDeny, ...(list(option(args, '--deny')) ?? [])] },
+    scope: { allow: opened.scope.allow, deny: [...opened.scope.deny, ...extraDeny] },
     requires: ['provider:anthropic', 'git'],
     deliverable: { kind: 'patch' },
     budget: { minutes_max: project.profile.dev.timeoutMinutes, on_exceed: 'abort', usd_max: project.profile.dev.budgetUsd },
-    checks: project.profile.dev.checks,
+    checks: opened.checks,
+    ...(opened.reopened.length > 0 ? { reopened: opened.reopened } : {}),
   };
   await submit(pool, envelope, now, person());
   console.log(`Queued ${id} (dev, ${risk}) for ${projectId}. Run: npm run harness -- worker --until-idle`);
+  if (opened.reopened.length > 0) console.log(`Reopened (their tests must pass now, assertions may not drop): ${opened.reopened.join(', ')}`);
   return 0;
 }
 

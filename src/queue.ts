@@ -22,6 +22,8 @@ export interface Check {
   args: string[];
   kind?: 'exit-code' | 'jest-baseline';
   baseline?: string[];
+  /** Agents may run it followed by paths inside the worktree, to focus on some tests (WP-ADR-023). */
+  acceptsPaths?: boolean;
 }
 
 /** The input envelope (section 3.2). Fields beyond these travel untouched in `envelope`. */

@@ -10,7 +10,7 @@ import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
 import { completeItem, markRunning, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { nextRunId, recordRun } from '../runs.ts';
-import { actorOf, commandLine, projectContext, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
+import { actorOf, checkPermissions, projectContext, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, qaItem, reworkCount, reworkItem, type Subject } from './followups.ts';
 import { reviewPrompt } from './prompts.ts';
 import { deriveReviewVerdict, type DevJudgement } from './verdicts.ts';
@@ -18,20 +18,20 @@ import { deriveReviewVerdict, type DevJudgement } from './verdicts.ts';
 /** The review run: read tools plus the item's checks, no write rule, a guard with no writable path. */
 export function buildReviewRequest(options: { item: WorkItem; project: Project; root: string; diff: string; runId: string; rawDir: string; model: string }): RunRequest {
   const settings = options.project.profile.review;
-  const commands = (options.item.envelope.checks ?? []).map(commandLine);
+  const { commands, pathCommands, allowedTools } = checkPermissions(options.item.envelope.checks ?? []);
   return {
     runId: options.runId,
     cwd: options.root,
-    prompt: reviewPrompt(options.item, options.diff, commands),
+    prompt: reviewPrompt(options.item, options.diff, commands, pathCommands),
     appendSystemPrompt: projectContext(options.project.profile, options.root),
     model: options.model,
     effort: settings.effort,
-    allowedTools: ['Read', 'Glob', 'Grep', ...commands.flatMap((c) => [`Bash(${c})`, `PowerShell(${c})`])],
+    allowedTools,
     maxBudgetUsd: settings.budgetUsd,
     timeoutMs: settings.timeoutMinutes * 60_000,
     isolation: 'harness-only',
     rawDir: options.rawDir,
-    guard: { root: options.root, writeAllow: [], writeDeny: [], commands, extraTools: DEFAULT_EXTRA_TOOLS },
+    guard: { root: options.root, writeAllow: [], writeDeny: [], commands, pathCommands, extraTools: DEFAULT_EXTRA_TOOLS },
   };
 }
 

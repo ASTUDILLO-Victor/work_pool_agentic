@@ -34,7 +34,8 @@ export interface ProjectProfile {
   /** Repository files appended to that context, such as the CLAUDE.md of the service. */
   contextFiles?: string[];
   setup?: SetupCommand[];
-  dev: AgentSettings & { checks: Check[]; scopeAllow: string[]; scopeDeny: string[]; risk: Risk; maxDiffLines?: number };
+  /** testFiles: globs of the test files whose assertions an agent may never reduce (WP-ADR-022). */
+  dev: AgentSettings & { checks: Check[]; scopeAllow: string[]; scopeDeny: string[]; risk: Risk; maxDiffLines?: number; testFiles?: string[] };
   review: AgentSettings;
   qa?: QaProfile;
 }

@@ -42,7 +42,7 @@ const SETUP: SetupCommand[] = [
 ];
 
 const TYPECHECK: Check = { command: 'node', args: ['node_modules/typescript/bin/tsc', '--noEmit'] };
-const JEST: Check = { command: 'node', args: ['node_modules/jest/bin/jest.js', '--no-coverage'], kind: 'jest-baseline' };
+const JEST: Check = { command: 'node', args: ['node_modules/jest/bin/jest.js', '--no-coverage'], kind: 'jest-baseline', acceptsPaths: true };
 const FORBIDDEN_ZONES = ['src/middlewares/**', 'src/globals/**', 'src/connections/**'];
 
 function ensureNpmrc(dataDir: string): void {
@@ -119,6 +119,7 @@ export async function addMuranoInventario(db: Queryable, dataDir: string, source
       budgetUsd: 3,
       timeoutMinutes: 30,
       maxDiffLines: 400,
+      testFiles: ['**/*.spec.ts'],
     },
     review: { effort: 'low', budgetUsd: 1.5, timeoutMinutes: 20 },
     qa: {

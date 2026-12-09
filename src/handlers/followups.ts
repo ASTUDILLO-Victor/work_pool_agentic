@@ -43,10 +43,18 @@ export function contractOf(item: WorkItem): string[] {
   return Array.isArray(item.envelope.contract) ? (item.envelope.contract as string[]) : [];
 }
 
+/** Baseline test files a person reopened for this item (WP-ADR-022). */
+export function reopenedOf(item: WorkItem): string[] {
+  return Array.isArray(item.envelope.reopened) ? (item.envelope.reopened as string[]) : [];
+}
+
 function child(parent: WorkItem, now: Date, type: WorkItemEnvelope['type'], pool: string, fields: Partial<WorkItemEnvelope>): WorkItemEnvelope {
   const contract = contractOf(parent);
+  const reopened = reopenedOf(parent);
   return {
     ...(contract.length > 0 ? { contract } : {}),
+    // Reopened baseline test files stay reopened down the chain, so reviewer and rework see them (WP-ADR-022).
+    ...(reopened.length > 0 ? { reopened } : {}),
     id: newItemId(now),
     type,
     pool,

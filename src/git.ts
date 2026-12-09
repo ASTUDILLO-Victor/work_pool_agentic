@@ -83,6 +83,15 @@ export function commitAll(cwd: string, message: string): string {
   return headSha(cwd);
 }
 
+/** Content of a file at a commit, or null when the file does not exist there. */
+export function fileAt(cwd: string, commit: string, file: string): string | null {
+  try {
+    return git(cwd, 'show', `${commit}:${file}`);
+  } catch {
+    return null;
+  }
+}
+
 export function diffText(repo: string, base: string, head: string): string {
   return git(repo, 'diff', '--no-color', `${base}..${head}`);
 }

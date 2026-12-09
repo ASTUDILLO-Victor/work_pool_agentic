@@ -31,6 +31,21 @@ export const actorOf = (ctx: HandlerContext): Actor => ({ kind: 'system', id: ct
 export const commandLine = (check: Check): string => [check.command, ...check.args].join(' ');
 
 /**
+ * What an agent may run from the item's checks: each command exactly, and the ones that accept paths
+ * also followed by paths (WP-ADR-023). Claude Code rules and the guard get the same list.
+ */
+export function checkPermissions(checks: Check[]): { commands: string[]; pathCommands: string[]; allowedTools: string[] } {
+  const commands = checks.map(commandLine);
+  const pathCommands = checks.filter((check) => check.acceptsPaths).map(commandLine);
+  const allowedTools = [
+    'Read', 'Glob', 'Grep',
+    ...commands.flatMap((c) => [`Bash(${c})`, `PowerShell(${c})`]),
+    ...pathCommands.flatMap((c) => [`Bash(${c} *)`, `PowerShell(${c} *)`]),
+  ];
+  return { commands, pathCommands, allowedTools };
+}
+
+/**
  * Keeps the given leases alive while `work` runs. If a heartbeat is rejected a lease is lost: the
  * result must not be recorded, so this throws after `work` ends.
  */

@@ -12,6 +12,8 @@ export interface GuardPolicy {
   writeDeny: string[];
   /** Exact command lines the agent may run, such as "node --test". */
   commands: string[];
+  /** Commands of `commands` that may also be followed by paths inside the worktree (WP-ADR-023). */
+  pathCommands?: string[];
   /** Tools allowed without inspection: the structured result tool and harmless bookkeeping. */
   extraTools: string[];
   logPath: string;
@@ -98,6 +100,22 @@ export function normalizeCommand(command: string): string {
   return command.trim().replace(/\s+/g, ' ');
 }
 
+const PATH_ARGUMENT = /^[\w./\\-]+$/;
+
+/**
+ * A listed check followed by paths: each one relative, inside the worktree and not a secret file.
+ * Options are refused (no `--config` or the like), so the run is the same check over fewer tests.
+ */
+function pathArguments(policy: GuardPolicy, command: string, args: string[]): Decision {
+  for (const arg of args) {
+    if (arg.startsWith('-') || !PATH_ARGUMENT.test(arg)) return deny('path-argument', `"${arg}" is not a plain relative path; options are not allowed after the command`, command);
+    const relative = insideRoot(policy.root, resolveReal(path.join(policy.root, arg)));
+    if (relative === null) return deny('outside-root', `"${arg}" is outside the worktree`, command);
+    if (relative !== '' && matchesAny(relative, SECRET_FILES)) return deny('secret-file', `"${arg}" may hold secrets`, command);
+  }
+  return allow('listed-command-with-paths', command);
+}
+
 export function decide(policy: GuardPolicy, call: ToolCall): Decision {
   const tool = call.tool_name ?? '';
   if (policy.extraTools.includes(tool)) return allow('extra-tool');
@@ -132,8 +150,10 @@ export function decide(policy: GuardPolicy, call: ToolCall): Decision {
     const command = normalizeCommand(raw);
     for (const forbidden of FORBIDDEN_COMMANDS) if (forbidden.re.test(command)) return deny(forbidden.rule, `"${command}" is never allowed to an agent`, command);
     if (COMPOUND.test(command)) return deny('compound-command', `"${command}" chains or redirects commands; run one allowed command at a time`, command);
-    if (!policy.commands.map(normalizeCommand).includes(command)) return deny('command-not-listed', `"${command}" is not one of the allowed commands: ${policy.commands.join(', ') || 'none'}`, command);
-    return allow('listed-command', command);
+    if (policy.commands.map(normalizeCommand).includes(command)) return allow('listed-command', command);
+    const prefix = (policy.pathCommands ?? []).map(normalizeCommand).find((c) => command.startsWith(`${c} `));
+    if (prefix) return pathArguments(policy, command, command.slice(prefix.length + 1).split(' '));
+    return deny('command-not-listed', `"${command}" is not one of the allowed commands: ${policy.commands.join(', ') || 'none'}`, command);
   }
 
   return deny('tool-not-allowed', `the tool ${tool || '(unnamed)'} is not allowed in this run`);

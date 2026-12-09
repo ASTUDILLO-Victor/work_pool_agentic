@@ -22,6 +22,8 @@ export interface DevEvidence {
   /** Lines added plus removed; checked against the team's limit when the project sets one. */
   diffLines?: number;
   maxDiffLines?: number;
+  /** Existing test files that lost assertions or gained skipped tests (see test-integrity.ts). */
+  weakenedTests?: string[];
 }
 
 export interface DevJudgement {
@@ -49,6 +51,7 @@ export function deriveDevVerdict(evidence: DevEvidence): DevJudgement {
   if (evidence.maxDiffLines !== undefined && (evidence.diffLines ?? 0) > evidence.maxDiffLines) {
     reasons.push(`the change has ${evidence.diffLines} lines added or removed, over the project limit of ${evidence.maxDiffLines}`);
   }
+  for (const weakened of evidence.weakenedTests ?? []) reasons.push(`a test was weakened: ${weakened}`);
   for (const check of evidence.checks.filter((c) => !c.passed)) {
     reasons.push(`check "${check.command}" ${check.timedOut ? 'timed out' : `exited with ${check.exitCode}`}`);
   }
