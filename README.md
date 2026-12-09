@@ -42,7 +42,10 @@ npm run harness -- status <id>              # la cadena completa, con veredictos
 npm run harness -- inbox                    # aprobaciones pendientes
 npm run harness -- approve <id>             # imprime el merge; lo ejecuta la persona
 npm run harness -- reject <id> --note "..."
+npm run harness -- project refresh <id>     # después del merge: el ambiente de QA restaura al nuevo head
 ```
+
+Después de mergear un cambio que altera las pruebas que fallan en la rama base, `project add` vuelve a registrar esa lista. Por ejemplo, un arreglo que hace pasar pruebas de la línea base.
 
 QA directo de una rama existente: `submit qa --project demo-app --branch <rama> --goal "<qué debe hacer el cambio>"`.
 
