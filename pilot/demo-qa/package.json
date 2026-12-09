@@ -1,0 +1,10 @@
+{
+  "name": "demo-qa",
+  "version": "1.0.0",
+  "private": true,
+  "description": "API test suite of demo-app, run by the harness against the QA environment",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

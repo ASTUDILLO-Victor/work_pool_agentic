@@ -1,0 +1,16 @@
+# Shared QA environment of demo-app. The harness deploys an exact commit with:
+#   APP_COMMIT=<sha> QA_PORT=<port> docker compose -p <environment> -f compose.qa.yaml up -d --build --wait
+services:
+  app:
+    build: .
+    environment:
+      APP_COMMIT: ${APP_COMMIT:?APP_COMMIT is required}
+      APP_ENV: qa
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:${QA_PORT:-58080}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
