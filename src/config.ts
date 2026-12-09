@@ -21,6 +21,8 @@ export interface HarnessConfig {
   pgPort: number;
   databaseUrl: string;
   dataDir: string;
+  /** Docker Compose project of the state database; another one lets a second instance run (WP-ADR-025). */
+  composeProject: string;
 }
 
 export class ConfigError extends Error {
@@ -60,6 +62,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HarnessConfig 
     pgPort,
     databaseUrl: buildDatabaseUrl(password, pgPort, PG_DATABASE),
     dataDir: path.resolve(get('HARNESS_DATA_DIR') as string),
+    composeProject: get('HARNESS_COMPOSE_PROJECT') ?? 'harness',
   };
 }
 

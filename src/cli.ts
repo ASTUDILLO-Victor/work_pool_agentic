@@ -3,8 +3,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { decideApproval, decider, inbox, mergeBase } from './approvals.ts';
-import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
+import { decideApproval, decider, inbox, mergeBase, staleReason } from './approvals.ts';
+import { composeBase, createBackup, restoreBackup, verifyBackup } from './backup.ts';
+import { defaultEnvFileContent, envFilePath, loadConfig, type HarnessConfig } from './config.ts';
 import { migrate } from './db/migrate.ts';
 import { createPool, type Pool } from './db/pool.ts';
 import { formatReport, runDoctor } from './doctor.ts';
@@ -56,6 +57,13 @@ Person
                              --delegated-to records that an agent decided on the person's behalf;
                              it needs --note.
 
+Move and backup (WP-ADR-025)
+  backup <folder>            Dump the database and copy the data directory into a new folder there.
+                             Refused while a worker holds a lease.
+  backup verify <backup>     Recompute the hashes of a backup against its manifest.
+  restore <backup>           Restore into the database and data directory of the current env file
+                             (HARNESS_ENV_FILE), both empty; relocate paths; then verify everything.
+
 Integrity
   events verify              Recompute the hash chain of the event ledger.
   evidence verify <item id>  Recompute the hashes of a QA evidence package.
@@ -81,7 +89,7 @@ function init(): number {
 }
 
 function compose(config: HarnessConfig, args: string[]): number {
-  const result = spawnSync('docker', ['compose', '--env-file', config.envFile, '-f', path.join(REPO_ROOT, 'compose.yaml'), ...args], { stdio: 'inherit', windowsHide: true });
+  const result = spawnSync('docker', [...composeBase(config), ...args], { stdio: 'inherit', windowsHide: true });
   if (result.error) throw result.error;
   return result.status ?? 1;
 }
@@ -236,6 +244,43 @@ async function decide(pool: Pool, args: string[], decision: 'approved' | 'reject
   return 0;
 }
 
+async function restore(config: HarnessConfig, backupDir: string): Promise<number> {
+  const result = await restoreBackup(config, () => createPool(config.databaseUrl), path.resolve(backupDir), new Date(), person(), (message) => console.log(message));
+  console.log(`Relocated rows: ${Object.entries(result.relocated).map(([table, n]) => `${table} ${n}`).join(', ')}. Migrations applied: ${result.migrations.length}.`);
+  // The restore is only done when the restored copy proves itself.
+  return withPool(config, async (pool) => {
+    const problems: string[] = [];
+    const chain = await verifyChain(pool);
+    const expected = result.manifest.events;
+    const { rows } = await pool.query<{ hash: string }>('SELECT hash FROM events WHERE seq = $1', [expected.lastSeq]);
+    if (!chain.ok) problems.push(`event chain broken at ${chain.brokenAt}: ${chain.reason}`);
+    if (rows[0]?.hash !== expected.lastHash) problems.push(`event ${expected.lastSeq} does not carry the hash recorded in the backup`);
+    console.log(`Events: chain ${chain.ok ? 'intact' : 'BROKEN'}, ${chain.events} events (${expected.count} in the backup plus the restore).`);
+
+    const evidenceRoot = path.join(config.dataDir, 'evidence');
+    const evidenceDirs = fs.existsSync(evidenceRoot) ? fs.readdirSync(evidenceRoot) : [];
+    const badEvidence = evidenceDirs.filter((dir) => verifyEvidence(path.join(evidenceRoot, dir)).length > 0);
+    problems.push(...badEvidence.map((dir) => `evidence of ${dir} does not match its manifest`));
+    console.log(`Evidence: ${evidenceDirs.length - badEvidence.length} of ${evidenceDirs.length} packages match their manifest.`);
+
+    const pending = await inbox(pool);
+    const stale = pending.flatMap((item) => {
+      const subject = item.envelope.subject as Subject | undefined;
+      const reason = subject ? staleReason(subject) : null;
+      return reason ? [`${item.id}: ${reason}`] : [];
+    });
+    problems.push(...stale);
+    console.log(`Pending approvals: ${pending.length - stale.length} of ${pending.length} still match their reviewed commit and diff at the new paths.`);
+
+    if (problems.length > 0) {
+      console.error(`The restored copy has problems:\n- ${problems.join('\n- ')}`);
+      return 1;
+    }
+    console.log('Restore verified.');
+    return 0;
+  });
+}
+
 async function worker(config: HarnessConfig, args: string[]): Promise<number> {
   const mode = args.includes('--once') ? 'once' : args.includes('--until-idle') ? 'until-idle' : 'forever';
   const controller = new AbortController();
@@ -335,6 +380,24 @@ async function main(argv: string[]): Promise<number> {
       return withPool(config, (pool) => decide(pool, argv.slice(1), 'approved'));
     case 'reject':
       return withPool(config, (pool) => decide(pool, argv.slice(1), 'rejected'));
+    case 'backup':
+      if (sub === 'verify' && rest[0]) {
+        const problems = verifyBackup(path.resolve(rest[0]));
+        console.log(problems.length === 0 ? 'Backup intact.' : `Backup NOT intact:\n- ${problems.join('\n- ')}`);
+        return problems.length === 0 ? 0 : 1;
+      }
+      if (sub) {
+        return withPool(config, async (pool) => {
+          const { dir, manifest } = await createBackup(pool, config, sub, new Date(), person());
+          const bytes = Object.values(manifest.files).reduce((total, file) => total + file.bytes, 0);
+          console.log(`Backup written to ${dir}: ${Object.keys(manifest.files).length} files, ${(bytes / 1024 ** 2).toFixed(1)} MB, ${manifest.events.count} events.`);
+          return 0;
+        });
+      }
+      break;
+    case 'restore':
+      if (sub) return restore(config, sub);
+      break;
     case 'events':
       if (sub === 'verify') {
         return withPool(config, async (pool) => {
