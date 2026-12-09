@@ -1,0 +1,209 @@
+// Read-only check of this machine. States and exit codes follow the doctor of AmbienteErpIA
+// (.claude/tooling/doctor.mjs): it never installs or changes anything.
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { envFilePath, loadConfig, readEnvFile, REQUIRED_KEYS } from './config.ts';
+import { pendingMigrations } from './db/migrate.ts';
+import { createPool } from './db/pool.ts';
+
+export type CheckState = 'OK' | 'FALTA' | 'DESACTUALIZADO' | 'BLOQUEADO' | 'OPCIONAL' | 'ACCION-HUMANA';
+
+export interface CheckResult {
+  id: string;
+  label: string;
+  state: CheckState;
+  detail: string;
+  fix?: string;
+}
+
+export interface MachineResources {
+  cpus: number;
+  totalMemoryGb: number;
+  freeMemoryGb: number;
+  dataDirFreeDiskGb: number | null;
+}
+
+const MIN_NODE = [22, 18] as const;
+const MIN_FREE_DISK_GB = 10;
+
+/** 0 = all good; 1 = something automatable is missing; 2 = only human actions pending; 3 = Node itself is not usable. */
+export function exitCodeFor(results: CheckResult[]): number {
+  if (results.some((r) => r.id === 'node' && r.state !== 'OK')) return 3;
+  if (results.some((r) => r.state === 'FALTA' || r.state === 'DESACTUALIZADO')) return 1;
+  if (results.some((r) => r.state === 'ACCION-HUMANA' || r.state === 'BLOQUEADO')) return 2;
+  return 0;
+}
+
+interface CommandOutcome {
+  state: 'ok' | 'missing' | 'blocked' | 'failed';
+  stdout: string;
+  stderr: string;
+}
+
+/** Runs a command without a shell. Distinguishes "not installed" from "installed but cannot run" (endpoint protection). */
+function probe(command: string, args: string[], timeoutMs = 30_000): CommandOutcome {
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
+  const stdout = (result.stdout ?? '').trim();
+  const stderr = (result.stderr ?? '').trim();
+  if (result.error) {
+    const code = (result.error as NodeJS.ErrnoException).code;
+    return { state: code === 'ENOENT' ? 'missing' : 'blocked', stdout, stderr: stderr || String(code) };
+  }
+  return { state: result.status === 0 ? 'ok' : 'failed', stdout, stderr };
+}
+
+function firstLine(text: string): string {
+  return text.split(/\r?\n/)[0] ?? '';
+}
+
+function commandCheck(id: string, label: string, command: string, args: string[], fix: string): CheckResult {
+  const outcome = probe(command, args);
+  if (outcome.state === 'ok') return { id, label, state: 'OK', detail: firstLine(outcome.stdout) };
+  if (outcome.state === 'missing') return { id, label, state: 'FALTA', detail: `${command} is not on PATH`, fix };
+  if (outcome.state === 'blocked') {
+    return { id, label, state: 'BLOQUEADO', detail: `installed but cannot run (${outcome.stderr})`, fix: 'Ask IT to allow the executable under endpoint protection.' };
+  }
+  return { id, label, state: 'FALTA', detail: firstLine(outcome.stderr || outcome.stdout), fix };
+}
+
+function checkNode(): CheckResult {
+  const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
+  const ok = major > MIN_NODE[0] || (major === MIN_NODE[0] && minor >= MIN_NODE[1]);
+  return ok
+    ? { id: 'node', label: 'Node', state: 'OK', detail: process.version }
+    : { id: 'node', label: 'Node', state: 'FALTA', detail: `${process.version} < ${MIN_NODE.join('.')} (needed to run TypeScript directly)`, fix: 'Install Node 22.18 or later (24 LTS recommended).' };
+}
+
+function checkDockerDaemon(): CheckResult {
+  const outcome = probe('docker', ['info', '--format', '{{.ServerVersion}}']);
+  if (outcome.state === 'ok' && outcome.stdout) return { id: 'docker-daemon', label: 'Docker service', state: 'OK', detail: `server ${outcome.stdout}` };
+  if (outcome.state === 'missing') return { id: 'docker-daemon', label: 'Docker service', state: 'FALTA', detail: 'docker is not on PATH', fix: 'Install Docker Desktop.' };
+  return { id: 'docker-daemon', label: 'Docker service', state: 'ACCION-HUMANA', detail: 'the Docker service is not running', fix: 'Start Docker Desktop.' };
+}
+
+function checkClaudeAuth(): CheckResult {
+  const outcome = probe('claude', ['auth', 'status', '--json']);
+  if (outcome.state !== 'ok' && outcome.state !== 'failed') {
+    return { id: 'claude-auth', label: 'Claude Code session', state: 'FALTA', detail: 'claude is not available', fix: 'Install Claude Code.' };
+  }
+  try {
+    const status = JSON.parse(outcome.stdout) as { loggedIn?: boolean; authMethod?: string; subscriptionType?: string };
+    // Only non-personal fields are reported: never the email or the organization.
+    if (status.loggedIn) {
+      return { id: 'claude-auth', label: 'Claude Code session', state: 'OK', detail: `${status.authMethod ?? 'unknown method'}, ${status.subscriptionType ?? 'no subscription type'}` };
+    }
+  } catch {
+    // Falls through to the human action below.
+  }
+  return { id: 'claude-auth', label: 'Claude Code session', state: 'ACCION-HUMANA', detail: 'not signed in', fix: 'Run: claude auth login' };
+}
+
+export function checkEnvFile(file = envFilePath()): CheckResult {
+  const values = readEnvFile(file);
+  if (!values) return { id: 'env-file', label: 'Env file', state: 'FALTA', detail: `${file} does not exist`, fix: 'Run: npm run harness -- init' };
+  const missing = REQUIRED_KEYS.filter((key) => !values[key]);
+  if (missing.length > 0) return { id: 'env-file', label: 'Env file', state: 'FALTA', detail: `${file} lacks ${missing.join(', ')}`, fix: 'Add the missing keys or recreate the file with init.' };
+  // The detail names the file only: values are never printed.
+  return { id: 'env-file', label: 'Env file', state: 'OK', detail: file };
+}
+
+async function checkDatabase(): Promise<CheckResult[]> {
+  let config;
+  try {
+    config = loadConfig();
+  } catch (error) {
+    return [{ id: 'postgres', label: 'PostgreSQL', state: 'FALTA', detail: (error as Error).message, fix: 'Run: npm run harness -- init' }];
+  }
+  const pool = createPool(config.databaseUrl, 1);
+  try {
+    const version = await pool.query<{ version: string }>("SELECT current_setting('server_version') AS version");
+    const pending = await pendingMigrations(pool);
+    return [
+      { id: 'postgres', label: 'PostgreSQL', state: 'OK', detail: `server ${version.rows[0]?.version} on port ${config.pgPort}` },
+      pending.length === 0
+        ? { id: 'migrations', label: 'Migrations', state: 'OK', detail: 'all applied' }
+        : { id: 'migrations', label: 'Migrations', state: 'FALTA', detail: `pending: ${pending.join(', ')}`, fix: 'Run: npm run harness -- db migrate' },
+    ];
+  } catch (error) {
+    return [{ id: 'postgres', label: 'PostgreSQL', state: 'FALTA', detail: (error as Error).message, fix: 'Run: npm run harness -- db up' }];
+  } finally {
+    await pool.end();
+  }
+}
+
+function checkDataDir(): CheckResult {
+  let dataDir: string;
+  try {
+    dataDir = loadConfig().dataDir;
+  } catch (error) {
+    return { id: 'data-dir', label: 'Data directory', state: 'FALTA', detail: (error as Error).message, fix: 'Run: npm run harness -- init' };
+  }
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const probeFile = path.join(dataDir, `.doctor-${process.pid}`);
+    fs.writeFileSync(probeFile, 'ok');
+    fs.rmSync(probeFile);
+    return { id: 'data-dir', label: 'Data directory', state: 'OK', detail: dataDir };
+  } catch (error) {
+    return { id: 'data-dir', label: 'Data directory', state: 'FALTA', detail: `${dataDir} is not writable: ${(error as Error).message}` };
+  }
+}
+
+const toGb = (bytes: number): number => Math.round((bytes / 1024 ** 3) * 10) / 10;
+
+export function machineResources(dataDir: string | null): MachineResources {
+  let dataDirFreeDiskGb: number | null = null;
+  if (dataDir && fs.existsSync(dataDir)) {
+    const stats = fs.statfsSync(dataDir);
+    dataDirFreeDiskGb = toGb(stats.bavail * stats.bsize);
+  }
+  return {
+    cpus: os.availableParallelism(),
+    totalMemoryGb: toGb(os.totalmem()),
+    freeMemoryGb: toGb(os.freemem()),
+    dataDirFreeDiskGb,
+  };
+}
+
+function checkResources(resources: MachineResources): CheckResult {
+  const detail = `${resources.cpus} logical CPUs, ${resources.totalMemoryGb} GB RAM (${resources.freeMemoryGb} GB free), ` +
+    `${resources.dataDirFreeDiskGb ?? '?'} GB free disk on the data directory`;
+  if (resources.dataDirFreeDiskGb !== null && resources.dataDirFreeDiskGb < MIN_FREE_DISK_GB) {
+    return { id: 'resources', label: 'Resources', state: 'ACCION-HUMANA', detail, fix: `Free disk space: less than ${MIN_FREE_DISK_GB} GB available.` };
+  }
+  return { id: 'resources', label: 'Resources', state: 'OK', detail };
+}
+
+export async function runDoctor(): Promise<{ results: CheckResult[]; resources: MachineResources; exitCode: number }> {
+  const results: CheckResult[] = [
+    checkNode(),
+    commandCheck('git', 'git', 'git', ['--version'], 'Install Git for Windows.'),
+    commandCheck('docker-client', 'Docker client', 'docker', ['--version'], 'Install Docker Desktop.'),
+    checkDockerDaemon(),
+    commandCheck('claude', 'Claude Code', 'claude', ['--version'], 'Install Claude Code.'),
+    checkClaudeAuth(),
+    checkEnvFile(),
+    ...(await checkDatabase()),
+    checkDataDir(),
+  ];
+  let dataDir: string | null = null;
+  try {
+    dataDir = loadConfig().dataDir;
+  } catch {
+    dataDir = null;
+  }
+  const resources = machineResources(dataDir);
+  results.push(checkResources(resources));
+  return { results, resources, exitCode: exitCodeFor(results) };
+}
+
+export function formatReport(results: CheckResult[]): string {
+  const width = Math.max(...results.map((r) => r.label.length));
+  const lines = results.map((r) => {
+    const line = `${r.state.padEnd(13)} ${r.label.padEnd(width)}  ${r.detail}`;
+    return r.fix && r.state !== 'OK' ? `${line}\n${' '.repeat(14 + width)}  -> ${r.fix}` : line;
+  });
+  return lines.join('\n');
+}
