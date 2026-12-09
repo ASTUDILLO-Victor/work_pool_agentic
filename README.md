@@ -48,6 +48,23 @@ QA directo de una rama existente: `submit qa --project demo-app --branch <rama> 
 
 Integridad: `events verify` recalcula la cadena de eventos y `evidence verify <id>` recalcula la evidencia de un item de QA.
 
+Aprobación delegada (WP-ADR-024): `approve <id> --delegated-to <agente> --note "..."` registra que decidió un agente en nombre de la persona. Sin esa opción, decide la persona.
+
+## Respaldo y mudanza (WP-ADR-025)
+
+```
+npm run harness -- backup <carpeta>            # base + directorio de datos, con manifiesto SHA-256
+npm run harness -- backup verify <respaldo>    # recalcula los hashes del respaldo
+
+# en el destino: un env file propio, con base y carpeta de datos vacías
+HARNESS_ENV_FILE=<env del destino> npm run harness -- restore <respaldo>
+```
+
+- `backup` deja afuera los worktrees, `experiments` y `node_modules`, y se niega mientras un worker tiene un lease.
+- `restore` levanta la base del destino, restaura el volcado, copia los datos y reubica sus rutas (también hacia rutas POSIX). Recién da la restauración por buena si la cadena de eventos, toda la evidencia y cada aprobación pendiente se verifican en la copia.
+- Los eventos y las decisiones nunca se reescriben.
+- Para una segunda instancia en la misma máquina, el env file del destino lleva otro `HARNESS_PG_PORT`, otro `HARNESS_DATA_DIR` y `HARNESS_COMPOSE_PROJECT`.
+
 ## Proyecto real: Murano V3 `inventario` (piloto 2)
 
 ```
@@ -102,6 +119,7 @@ src/provider/                    Claude Code sin interfaz y proveedor falso
 src/secrets.ts                   lectura y redacción de secretos de proyecto
 src/murano.ts                    alta de mv3-inventario
 src/scope.ts                     reapertura de archivos de la línea base por item
+src/backup.ts                    respaldo, restauración y reubicación de rutas
 profiles/mv3-inventario/         Dockerfile y Compose de QA del Harness para inventario
 pilot/                           plantillas de demo-app, demo-qa y la suite de humo de inventario
 spike/                           mediciones y sondas
