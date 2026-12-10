@@ -153,9 +153,19 @@ export function isChangeName(name: string): boolean {
   return CHANGE_NAME.test(name) && name.length <= MAX_CHANGE_NAME;
 }
 
-/** A kebab-case change name from the request's first words; "-2", "-3"... when the name is taken. */
+const NAME_STOPWORDS = new Set([
+  'a', 'al', 'con', 'de', 'del', 'el', 'en', 'es', 'la', 'las', 'lo', 'los', 'no', 'o', 'para', 'por', 'que', 'se', 'si', 'su', 'un', 'una', 'y',
+  'an', 'and', 'for', 'in', 'is', 'it', 'not', 'of', 'on', 'or', 'the', 'to', 'with',
+]);
+const MAX_NAME_WORDS = 5;
+
+/**
+ * A kebab-case change name from the request's first meaningful words: file paths and small words are
+ * left out, and a word appears once. "-2", "-3"... when the name is taken.
+ */
 export function changeNameFrom(request: string, taken: (name: string) => boolean): string {
-  const words = plain(request).replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+  const tokens = plain(request).split(/\s+/).filter((token) => !/[/\\]|\.\w/.test(token));
+  const words = [...new Set(tokens.join(' ').replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter((w) => w && !NAME_STOPWORDS.has(w)))].slice(0, MAX_NAME_WORDS);
   let base = '';
   for (const word of words) {
     const next = base ? `${base}-${word}` : word;

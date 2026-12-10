@@ -120,7 +120,12 @@ describe('the plan', () => {
   });
 
   test('change names are kebab-case, without accents, short, and never reuse a taken one', () => {
-    assert.equal(changeNameFrom('Rechazar fechas inválidas en fechasHelper', () => false), 'rechazar-fechas-invalidas-en-fechashelper');
+    assert.equal(changeNameFrom('Rechazar fechas inválidas en fechasHelper', () => false), 'rechazar-fechas-invalidas-fechashelper');
+    // The request of pilot 5: paths, small words and repeated words left out.
+    assert.equal(
+      changeNameFrom('Los helpers de src/helpers/fechasHelper.ts no distinguen una fecha inválida: getDiasDifByFechasHelper devuelve 0', () => false),
+      'helpers-distinguen-fecha-invalida',
+    );
     const long = changeNameFrom('Agregar validación de rangos de fechas para los reportes mensuales de inventario consolidado', () => false);
     assert.ok(long.length <= 50 && isChangeName(long), long);
     const taken = new Set(['fix-dates', 'fix-dates-2']);
