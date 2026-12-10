@@ -53,6 +53,19 @@ Integridad: `events verify` recalcula la cadena de eventos y `evidence verify <i
 
 Aprobación delegada (WP-ADR-024): `approve <id> --delegated-to <agente> --note "..."` registra que decidió un agente en nombre de la persona. Sin esa opción, decide la persona.
 
+## Operación continua y avisos (WP-ADR-026 y 027)
+
+```
+npm run harness -- worker start     # en segundo plano; log en <datos>/logs/worker-<fecha>.log
+npm run harness -- worker status    # vivo o detenido, item actual, procesados, avisos leídos
+npm run harness -- worker stop      # termina el item en curso y se detiene
+npm run harness -- notify test      # aviso de prueba por los canales configurados
+```
+
+- Con el worker corriendo, alcanza con `submit`: el worker toma el item en segundos. Te avisa cuando algo llega a la bandeja, cuando un item termina en `INFRA_FAILURE` o `BLOCKED` y cuando un ambiente queda en cuarentena.
+- **Canales:** `<datos>/notifications.log` siempre. `HARNESS_NOTIFY=windows` en `harness.env` suma el aviso del escritorio de Windows.
+- **Arrancar con la sesión de Windows** (opcional, fuera del código): un acceso directo en `shell:startup` que ejecute `npm run harness -- worker start` desde esta carpeta.
+
 ## Respaldo y mudanza (WP-ADR-025)
 
 ```
@@ -123,6 +136,7 @@ src/secrets.ts                   lectura y redacción de secretos de proyecto
 src/murano.ts                    alta de mv3-inventario
 src/scope.ts                     reapertura de archivos de la línea base por item
 src/backup.ts                    respaldo, restauración y reubicación de rutas
+src/workers.ts, src/notify.ts    registro de workers y avisos desde el registro de eventos
 profiles/mv3-inventario/         Dockerfile y Compose de QA del Harness para inventario
 pilot/                           plantillas de demo-app, demo-qa y la suite de humo de inventario
 spike/                           mediciones y sondas
