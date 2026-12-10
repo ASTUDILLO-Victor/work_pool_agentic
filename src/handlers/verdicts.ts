@@ -77,6 +77,40 @@ export function deriveReviewVerdict(runStatus: RunStatus, envelope: ResultEnvelo
 
 export const isPassing = (verdict: Verdict | null): boolean => verdict === 'PASSED' || verdict === 'PASSED_WITH_WARNINGS';
 
+export interface SpecEvidence {
+  runStatus: RunStatus;
+  envelope: ResultEnvelope | null;
+  /** Files the agent wrote outside the change folder and the plan, or harness files it altered. */
+  outOfScope: string[];
+  missingFiles: string[];
+  validation: { passed: boolean; issues: string[] };
+  planProblems: string[];
+}
+
+/**
+ * WP-ADR-028. A spec passes when the harness verified it: the change has its files, OpenSpec validates
+ * it strictly, the agent wrote nothing else, and the plan covers every task and scenario within scope.
+ */
+export function deriveSpecVerdict(evidence: SpecEvidence): DevJudgement {
+  if (INFRA_STATUSES.includes(evidence.runStatus)) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: [`the agent run ended with ${evidence.runStatus}`] };
+  if (evidence.runStatus !== 'ok') return { verdict: 'FAILED', status: 'failed', reasons: [`the agent run ended with ${evidence.runStatus}`] };
+  if (!evidence.envelope) return { verdict: 'FAILED', status: 'failed', reasons: ['the agent returned no valid result envelope'] };
+  if (evidence.envelope.status === 'blocked') return { verdict: 'BLOCKED', status: 'blocked', reasons: ['the agent declared itself blocked', ...evidence.envelope.limits] };
+
+  const reasons: string[] = [];
+  if (evidence.outOfScope.length > 0) reasons.push(`files written outside the change and the plan: ${evidence.outOfScope.join(', ')}`);
+  for (const file of evidence.missingFiles) reasons.push(`the change lacks ${file}`);
+  if (!evidence.validation.passed) reasons.push(`openspec validate --strict failed: ${evidence.validation.issues.join(' | ') || 'no detail'}`);
+  for (const problem of evidence.planProblems) reasons.push(`plan: ${problem}`);
+  if (evidence.envelope.validation === 'fail') reasons.push('the agent reported that its own validation failed');
+  if (reasons.length > 0) return { verdict: 'FAILED', status: 'failed', reasons };
+
+  if (evidence.envelope.validation === 'not_verifiable' || evidence.envelope.status === 'partial') {
+    return { verdict: 'PASSED_WITH_WARNINGS', status: 'completed', reasons: [`the agent reported ${evidence.envelope.status}/${evidence.envelope.validation}`] };
+  }
+  return { verdict: 'PASSED', status: 'completed', reasons: [] };
+}
+
 export interface QaEvidence {
   deployOk: boolean;
   ready: boolean;

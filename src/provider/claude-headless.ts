@@ -203,7 +203,7 @@ export class ClaudeHeadlessProvider implements Provider {
   async run(request: RunRequest): Promise<RunOutcome> {
     fs.mkdirSync(request.rawDir, { recursive: true });
     const base = path.join(request.rawDir, request.runId.replace(/[^\w.-]/g, '_'));
-    const env = childEnvironment();
+    const env = { ...childEnvironment(), ...request.env };
 
     let settingsPath: string | undefined;
     let guardLog: string | undefined;

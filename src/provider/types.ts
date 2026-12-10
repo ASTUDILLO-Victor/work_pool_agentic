@@ -37,6 +37,8 @@ export interface RunRequest {
   appendSystemPrompt?: string;
   /** When present, every tool call goes through the policy guard. */
   guard?: RunGuard;
+  /** Variables the harness adds for this run's commands, such as a tool's telemetry opt-out. Never secrets. */
+  env?: Record<string, string>;
 }
 
 export type RunStatus = 'ok' | 'error' | 'timeout' | 'budget_exceeded' | 'usage_limit' | 'no_json';

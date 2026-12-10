@@ -7,6 +7,7 @@ import path from 'node:path';
 import { envFilePath, loadConfig, readEnvFile, REQUIRED_KEYS } from './config.ts';
 import { pendingMigrations } from './db/migrate.ts';
 import { createPool, type Queryable } from './db/pool.ts';
+import { locateOpenSpec, openSpecVersion } from './spec/openspec.ts';
 import { listWorkers, workerState } from './workers.ts';
 
 export type CheckState = 'OK' | 'FALTA' | 'DESACTUALIZADO' | 'BLOQUEADO' | 'OPCIONAL' | 'ACCION-HUMANA';
@@ -126,6 +127,17 @@ async function checkWorker(pool: Queryable): Promise<CheckResult> {
   return { id: 'worker', label: 'Worker', state: 'OPCIONAL', detail: 'no worker running', fix: 'Run: npm run harness -- worker start' };
 }
 
+/** Only spec items need the OpenSpec CLI (WP-ADR-028); everything else runs without it. */
+async function checkOpenSpec(): Promise<CheckResult> {
+  const fix = 'Run: npm install -g @fission-ai/openspec (or set HARNESS_OPENSPEC_BIN in the env file)';
+  const bin = await locateOpenSpec();
+  if (!bin) return { id: 'openspec', label: 'OpenSpec CLI', state: 'OPCIONAL', detail: 'not found; needed only by spec items', fix };
+  const version = await openSpecVersion(bin);
+  return version
+    ? { id: 'openspec', label: 'OpenSpec CLI', state: 'OK', detail: `${version} (${bin})` }
+    : { id: 'openspec', label: 'OpenSpec CLI', state: 'FALTA', detail: `${bin} does not run`, fix };
+}
+
 async function checkDatabase(): Promise<CheckResult[]> {
   let config;
   try {
@@ -202,6 +214,7 @@ export async function runDoctor(): Promise<{ results: CheckResult[]; resources: 
     checkDockerDaemon(),
     commandCheck('claude', 'Claude Code', 'claude', ['--version'], 'Install Claude Code.'),
     checkClaudeAuth(),
+    await checkOpenSpec(),
     checkEnvFile(),
     checkNpmTokenFile(),
     ...(await checkDatabase()),

@@ -92,6 +92,21 @@ export function fileAt(cwd: string, commit: string, file: string): string | null
   }
 }
 
+/** Whether a file or folder exists at a ref. */
+export function existsAt(cwd: string, ref: string, target: string): boolean {
+  try {
+    git(cwd, 'cat-file', '-e', `${ref}:${target}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Files under a folder at a commit, relative to the repository root. */
+export function filesAt(cwd: string, commit: string, folder: string): string[] {
+  return lines(git(cwd, 'ls-tree', '-r', '--name-only', commit, '--', folder));
+}
+
 export function diffText(repo: string, base: string, head: string): string {
   return git(repo, 'diff', '--no-color', `${base}..${head}`);
 }

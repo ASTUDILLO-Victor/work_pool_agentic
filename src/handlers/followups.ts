@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import type { Queryable } from '../db/pool.ts';
 import type { Project } from '../projects.ts';
 import type { WorkItem, WorkItemEnvelope } from '../queue.ts';
+import type { SpecPlan } from '../spec/plan.ts';
 
 /** What gets reviewed, tested and approved: one commit of the project, compared with its base. */
 export interface Subject {
@@ -48,13 +49,31 @@ export function reopenedOf(item: WorkItem): string[] {
   return Array.isArray(item.envelope.reopened) ? (item.envelope.reopened as string[]) : [];
 }
 
+/** The part of an approved specification a dev item implements (WP-ADR-028). */
+export interface SpecTask {
+  /** The approval of the specification: the plan and the scenarios live in its envelope. */
+  approval_id: string;
+  change: string;
+  index: number;
+  total: number;
+  tasks: string[];
+  scenarios: Array<{ name: string; text: string }>;
+}
+
+export function specTaskOf(item: WorkItem): SpecTask | null {
+  return (item.envelope.spec_task as SpecTask | undefined) ?? null;
+}
+
 function child(parent: WorkItem, now: Date, type: WorkItemEnvelope['type'], pool: string, fields: Partial<WorkItemEnvelope>): WorkItemEnvelope {
   const contract = contractOf(parent);
   const reopened = reopenedOf(parent);
+  const specTask = specTaskOf(parent);
   return {
     ...(contract.length > 0 ? { contract } : {}),
     // Reopened baseline test files stay reopened down the chain, so reviewer and rework see them (WP-ADR-022).
     ...(reopened.length > 0 ? { reopened } : {}),
+    // The acceptance scenarios travel with the change to its review, rework, QA and approval (WP-ADR-028).
+    ...(specTask ? { spec_task: specTask } : {}),
     id: newItemId(now),
     type,
     pool,
@@ -114,4 +133,124 @@ export function approvalItem(parent: WorkItem, subject: Subject | null, note: st
     subject,
     note,
   });
+}
+
+// Specifications (WP-ADR-028): spec -> approval -> dev item 1 -> ... -> approval -> dev item 2 -> ...
+
+/** Where a new attempt at a specification starts: the last approved commit, or what the failed attempt started from. */
+export interface SpecBase {
+  ref: string | null;
+  sha: string | null;
+}
+
+export interface SpecScenario {
+  name: string;
+  text: string;
+}
+
+const SPEC_RUN = { requires: ['provider:anthropic', 'git'], deliverable: { kind: 'spec' } };
+
+/** Consecutive spec attempts up to this item since a person last decided: retries without a person stop at MAX_REWORK_CYCLES. */
+export async function specAttempts(db: Queryable, itemId: string): Promise<number> {
+  const { rows } = await db.query<{ type: string }>(
+    `WITH RECURSIVE up AS (
+       SELECT id, parent_id, type, 0 AS depth FROM work_items WHERE id = $1
+       UNION ALL
+       SELECT w.id, w.parent_id, w.type, up.depth + 1 FROM work_items w JOIN up ON w.id = up.parent_id
+     ) SELECT type FROM up ORDER BY depth`,
+    [itemId],
+  );
+  let attempts = 0;
+  for (const row of rows) {
+    if (row.type !== 'spec') break;
+    attempts++;
+  }
+  return attempts;
+}
+
+/** Another attempt at a specification the harness rejected, with the literal findings. */
+export function specRetryItem(parent: WorkItem, findings: string[], now: Date): WorkItemEnvelope {
+  const e = parent.envelope;
+  return child(parent, now, 'spec', 'spec', {
+    ...SPEC_RUN,
+    inputs: [{ kind: 'work_item', id: parent.id }],
+    change: e.change,
+    request: e.request,
+    ...(typeof e.base_ref === 'string' ? { base_ref: e.base_ref } : {}),
+    ...(typeof e.base_sha === 'string' ? { base_sha: e.base_sha } : {}),
+    ...(e.previous_plan ? { previous_plan: e.previous_plan } : {}),
+    // A person's request for changes still applies to the retry; the harness findings are replaced.
+    ...(Array.isArray(e.revision_notes) ? { revision_notes: e.revision_notes } : {}),
+    prior_findings: findings,
+  });
+}
+
+/** The person decides on the specification, bound to its commit when there is one. */
+export function specApprovalItem(
+  parent: WorkItem,
+  subject: Subject | null,
+  note: string,
+  fields: { plan: SpecPlan | null; scenarios: SpecScenario[]; raised: string[]; base: SpecBase },
+  now: Date,
+): WorkItemEnvelope {
+  return child(parent, now, 'approval', 'human', {
+    inputs: subject ? [{ kind: 'commit', ...subject }] : [{ kind: 'work_item', id: parent.id }],
+    subject,
+    note,
+    approves: 'spec',
+    change: parent.envelope.change,
+    request: parent.envelope.request,
+    plan: fields.plan,
+    scenarios: fields.scenarios,
+    raised: fields.raised,
+    spec_base: fields.base,
+  });
+}
+
+/** A person asked for changes to a specification: a new attempt from where it was, with their note. */
+export function specRevisionItem(approval: WorkItem, note: string, now: Date): WorkItemEnvelope {
+  const base = approval.envelope.spec_base as SpecBase | undefined;
+  return child(approval, now, 'spec', 'spec', {
+    ...SPEC_RUN,
+    inputs: [{ kind: 'work_item', id: approval.id }],
+    change: approval.envelope.change,
+    request: approval.envelope.request,
+    ...(base?.ref ? { base_ref: base.ref } : {}),
+    ...(base?.sha ? { base_sha: base.sha } : {}),
+    ...(approval.envelope.plan ? { previous_plan: approval.envelope.plan } : {}),
+    revision_notes: [note],
+  });
+}
+
+/**
+ * Dev item `index` of an approved specification. It starts from `from`: the spec commit for the first
+ * item, the approved commit of the previous item for the next ones. Never writes the specification.
+ */
+export function specTaskItem(approval: WorkItem, project: Project, index: number, from: string, now: Date): WorkItemEnvelope {
+  const plan = approval.envelope.plan as SpecPlan;
+  const planned = plan.items[index]!;
+  const subject = approval.envelope.subject as Subject;
+  const change = String(approval.envelope.change);
+  const scenarios = (approval.envelope.scenarios as SpecScenario[]).filter((s) => planned.scenarios.includes(s.name));
+  const dev = project.profile.dev;
+  return {
+    id: newItemId(now),
+    type: 'dev',
+    pool: 'dev',
+    project_id: project.id,
+    risk: planned.risk,
+    priority: 'P1',
+    idempotency_key: `${approval.id}:item:${index + 1}`,
+    goal: planned.goal,
+    inputs: [{ kind: 'spec', ref: change, commit: subject.commit, sha256: subject.diff_sha256 }],
+    // The closed zones of the profile stay closed, and the approved specification is not the item's to change.
+    scope: { allow: planned.allow, deny: [...dev.scopeDeny, 'openspec/**'] },
+    requires: ['provider:anthropic', 'git'],
+    deliverable: { kind: 'patch' },
+    budget: { minutes_max: dev.timeoutMinutes, on_exceed: 'abort', usd_max: dev.budgetUsd },
+    checks: dev.checks,
+    parent_id: approval.id,
+    base_ref: from,
+    spec_task: { approval_id: approval.id, change, index, total: plan.items.length, tasks: planned.tasks, scenarios } satisfies SpecTask,
+  };
 }

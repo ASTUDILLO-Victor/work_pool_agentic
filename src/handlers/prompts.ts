@@ -1,8 +1,9 @@
 // Prompts the harness sends. They state the task and its limits; the project context goes in the
 // system prompt (see projects.ts), and the result format in the JSON schema.
 import type { WorkItem } from '../queue.ts';
+import { PLAN_FILE } from '../spec/plan.ts';
 import { commandLine } from './context.ts';
-import { reopenedOf } from './followups.ts';
+import { reopenedOf, specTaskOf } from './followups.ts';
 
 const ENVELOPE_RULE =
   'When you finish, return the result envelope defined by the JSON schema. ' +
@@ -39,6 +40,20 @@ function pathCommandLines(pathCommands: string[]): string[] {
   return [`${pathCommands.map((c) => `\`${c}\``).join(', ')} may also be followed by relative paths of test files or folders, separated by spaces, to run only those tests. No other option may be added.`];
 }
 
+/** The approved specification a dev item implements and the scenarios it must satisfy (WP-ADR-028). */
+function specLines(item: WorkItem, forReviewer: boolean): string[] {
+  const task = specTaskOf(item);
+  if (!task) return [];
+  return [
+    `This change implements ${task.tasks.length > 1 ? 'tasks' : 'task'} ${task.tasks.join(', ')} of the OpenSpec change "${task.change}" ` +
+      `(item ${task.index + 1} of ${task.total}), approved by a person. Its specification is in openspec/changes/${task.change}/: ` +
+      'read proposal.md, design.md if present, and tasks.md for the intent.' +
+      (forReviewer ? '' : ' Never edit files under openspec/; later items implement the other tasks.'),
+    'Acceptance scenarios this change must satisfy, quoted from the specification:',
+    ...task.scenarios.map((scenario) => scenario.text),
+  ];
+}
+
 function contractLines(item: WorkItem): string[] {
   const contract = Array.isArray(item.envelope.contract) ? (item.envelope.contract as string[]) : [];
   if (contract.length === 0) return [];
@@ -65,6 +80,7 @@ export function devPrompt(item: WorkItem): string {
     ...(findings.length > 0
       ? ['A previous attempt was rejected. Address each of these findings, quoted as they were reported:', ...findings.map((f) => `- ${f}`)]
       : []),
+    ...specLines(item, false),
     ...contractLines(item),
     ...reopenedLines(item, false),
     ...baselineLines(item),
@@ -80,6 +96,7 @@ export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[
     `Goal of the change: ${item.envelope.goal}`,
     `Allowed scope: ${item.envelope.scope.allow.join(', ')}.`,
     `The harness already ran these checks on the reviewed commit and they passed: ${checksPassed.map((c) => `\`${c}\``).join(', ') || 'none'}.`,
+    ...specLines(item, true),
     ...contractLines(item),
     ...reopenedLines(item, true),
     ...baselineLines(item),
@@ -92,9 +109,54 @@ export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[
     truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff,
     '```',
     'Judge three things: (1) the change does what the goal asks; (2) it changes nothing the goal does not need; ' +
-      '(3) it has no defects, missing cases or missing tests that the goal implies.',
-    'Set validation to "pass" only if all three hold. Otherwise set it to "fail" and add one finding per problem, ' +
+      '(3) it has no defects, missing cases or missing tests that the goal implies.' +
+      (specTaskOf(item) ? ' Also (4): every acceptance scenario above holds and is covered by a test; a scenario that does not is a finding.' : ''),
+    `Set validation to "pass" only if all ${specTaskOf(item) ? 'four' : 'three'} hold. Otherwise set it to "fail" and add one finding per problem, ` +
       'with its location and what must change.',
+    ENVELOPE_RULE,
+  ].join('\n');
+}
+
+export interface SpecPromptContext {
+  change: string;
+  validateCommand: string;
+  scopeAllow: string[];
+  scopeDeny: string[];
+  maxDiffLines?: number;
+}
+
+/** The spec agent turns a one-line request into an OpenSpec change and a plan of dev items (WP-ADR-028). */
+export function specPrompt(item: WorkItem, context: SpecPromptContext): string {
+  const { change } = context;
+  const dir = `openspec/changes/${change}`;
+  const notes = Array.isArray(item.envelope.revision_notes) ? (item.envelope.revision_notes as string[]) : [];
+  const findings = Array.isArray(item.envelope.prior_findings) ? (item.envelope.prior_findings as string[]) : [];
+  const previousPlan = item.envelope.previous_plan;
+  return [
+    'You write a specification, not code. A person asked for this change to the repository in your current directory:',
+    `Request: ${String(item.envelope.request ?? item.envelope.goal)}`,
+    `Write it as the OpenSpec change "${change}" in ${dir}/ (the folder and its .openspec.yaml already exist), with the spec-driven schema:`,
+    '- proposal.md: "## Why", "## What Changes", "## Capabilities" (with "### New Capabilities" or "### Modified Capabilities", one "- `<capability>`: <what it covers>" line each) and "## Impact".',
+    '- specs/<capability>/spec.md for each capability: "## ADDED Requirements" (or MODIFIED or REMOVED), each "### Requirement: <name>" stated in one sentence with SHALL, ' +
+      'followed by at least one "#### Scenario: <name>" with "- **WHEN** ...", "- **THEN** ..." and "- **AND** ..." lines that use concrete values: real inputs and the exact expected result, never placeholders.',
+    '- design.md only when there is a decision worth recording.',
+    '- tasks.md: "## 1. <group>" headings and "- [ ] 1.1 <task>" lines.',
+    'Read the code before writing: every requirement describes what the code must do, grounded in the files that exist. Scenario names must be unique across the change. ' +
+      'Write the specification in the language of the request; keep the OpenSpec keywords (SHALL, WHEN, THEN, AND) in English.',
+    `Then write ${PLAN_FILE} in the repository root: how the change splits into dev items, in this exact JSON shape:`,
+    '{ "items": [ { "tasks": ["1.1", "1.2"], "goal": "<one line>", "allow": ["<file>", "<folder>/**"], "risk": "R1", "scenarios": ["<scenario name>"] } ] }',
+    'Rules for the plan:',
+    `- Items run one after another; a person reviews, tests and approves each one before the next starts. Each item is a change a reviewer can judge on its own${context.maxDiffLines ? ` (the project rejects changes over ${context.maxDiffLines} lines added or removed)` : ''}. At most 6 items; one is fine for a small change.`,
+    '- Every task of tasks.md goes in exactly one item, and every scenario in at least one item; tests go in the item that changes the code they test.',
+    `- "allow" lists only what that item must change: files, or folders written as <folder>/**. Everything must fall inside ${context.scopeAllow.join(', ')}${context.scopeDeny.length ? ` and never inside ${context.scopeDeny.join(', ')}` : ''}.`,
+    '- "risk": R0 changes no behavior; R1 is a local, reversible change in one module; R2 crosses modules or touches a contract or shared configuration; ' +
+      'R3 touches authentication, permissions, secrets, personal or payment data, an irreversible migration or production. The harness raises an item to R3 when its text mentions those; it never lowers one.',
+    ...(previousPlan ? ['The plan of the previous version, for reference:', JSON.stringify(previousPlan)] : []),
+    ...(notes.length > 0 ? ['A person reviewed the previous version of this specification and asked for these changes:', ...notes.map((n) => `- ${n}`)] : []),
+    ...(findings.length > 0 ? ['The harness rejected the previous attempt. Address each finding, quoted as reported:', ...findings.map((f) => `- ${f}`)] : []),
+    `Validation: the harness runs \`${context.validateCommand}\` itself and rejects the specification unless it passes. Run it yourself, exactly as written, until it does.`,
+    `You may write only inside ${dir}/ and ${PLAN_FILE}. Do not change code, run any other command or change git state.`,
+    'If the request is ambiguous or contradicts the code, set status to "blocked" and state in limits what a person must decide.',
     ENVELOPE_RULE,
   ].join('\n');
 }

@@ -12,14 +12,15 @@ import { migrate } from './db/migrate.ts';
 import { createPool, type Pool } from './db/pool.ts';
 import { formatReport, runDoctor } from './doctor.ts';
 import { verifyChain, type Actor } from './events.ts';
-import { branchExists, diffText, headSha, sha256 } from './git.ts';
+import { branchExists, diffText, existsAt, fileAt, filesAt, headSha, sha256 } from './git.ts';
 import type { HandlerContext } from './handlers/context.ts';
-import { newItemId, type Subject } from './handlers/followups.ts';
+import { newItemId, specTaskOf, type Subject } from './handlers/followups.ts';
+import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/plan.ts';
 import { expireLeases } from './leases.ts';
 import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
 import { initPilot } from './pilot.ts';
 import { reopenFiles } from './scope.ts';
-import { requireProject } from './projects.ts';
+import { DEFAULT_SPEC_SETTINGS, requireProject } from './projects.ts';
 import { refreshBaseline } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
@@ -45,13 +46,18 @@ Setup
                              default branch. Fast; it does not reinstall nor re-record failing tests.
 
 Work
+  submit spec --project <id> --request "<one sentence>" [--change <kebab-name>]
+                             An agent turns the request into an OpenSpec change and a plan of dev items,
+                             each with its scope and risk. You approve it in the inbox; then the items
+                             run one after another, each approved by you before the next (WP-ADR-028).
+  spec show <id>             The specification and plan of a spec item, its approval or any item built on it.
   submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b] [--reopen a,b]
                              Queue a change for an agent. Checks and scope default to the project profile.
                              --reopen opens test files that fail on the base branch: their tests must
                              pass and their assertions may not drop. Forbidden zones never open.
   submit qa --project <id> --branch <name> --goal "<what the change is meant to do>"
                              Queue QA for the head of an existing branch. The goal guides any rework.
-  worker [--once | --until-idle] [--pools dev,review,qa] [--log-file <path>]
+  worker [--once | --until-idle] [--pools spec,dev,review,qa] [--log-file <path>]
                              Process items. Without a mode it keeps polling until Ctrl+C.
   worker start               Run the worker in the background, logging to <data>/logs (WP-ADR-026).
   worker stop                Ask running workers to stop after their current item.
@@ -62,9 +68,9 @@ Work
 Person
   inbox                      Approvals waiting for you.
   approve <id> [--note "<text>"] [--delegated-to <agent>]
-  reject <id> --note "<text>" [--delegated-to <agent>]
+  reject <id> --note "<text>" [--delegated-to <agent>] [--revise]
                              --delegated-to records that an agent decided on the person's behalf;
-                             it needs --note.
+                             it needs --note. --revise, on a spec: ask for a new version with the note.
 
 Move and backup (WP-ADR-025)
   backup <folder>            Dump the database and copy the data directory into a new folder there.
@@ -151,6 +157,92 @@ async function submitDev(pool: Pool, args: string[]): Promise<number> {
   return 0;
 }
 
+async function submitSpec(pool: Pool, args: string[]): Promise<number> {
+  const projectId = option(args, '--project');
+  const request = option(args, '--request');
+  if (!projectId || !request?.trim()) throw new Error('submit spec needs --project and --request.');
+  const project = await requireProject(pool, projectId);
+  const { repo, defaultBranch } = project.profile;
+  const taken = (name: string): boolean => existsAt(repo, defaultBranch, `openspec/changes/${name}`);
+  const explicit = option(args, '--change');
+  if (explicit !== undefined && !isChangeName(explicit)) throw new Error('--change must be kebab-case (lowercase letters, digits and hyphens), at most 50 characters.');
+  if (explicit !== undefined && taken(explicit)) throw new Error(`The change ${explicit} already exists on ${defaultBranch}.`);
+  const change = explicit ?? changeNameFrom(request, taken);
+  const settings = project.profile.spec ?? DEFAULT_SPEC_SETTINGS;
+  const now = new Date();
+  const id = newItemId(now);
+  await submit(pool, {
+    id,
+    type: 'spec',
+    pool: 'spec',
+    project_id: projectId,
+    // Writing a specification changes no behavior; each dev item carries the risk of its own change.
+    risk: 'R0',
+    priority: 'P1',
+    idempotency_key: `${projectId}:spec:${id}`,
+    goal: request.trim(),
+    inputs: [{ kind: 'request', text: request.trim() }, { kind: 'branch', ref: defaultBranch, sha: headSha(repo, defaultBranch) }],
+    scope: { allow: [`openspec/changes/${change}/**`, PLAN_FILE] },
+    requires: ['provider:anthropic', 'git'],
+    deliverable: { kind: 'spec' },
+    budget: { minutes_max: settings.timeoutMinutes, on_exceed: 'abort', usd_max: settings.budgetUsd },
+    change,
+    request: request.trim(),
+  }, now, person());
+  console.log(`Queued ${id} (spec "${change}") for ${projectId}. The inbox gets it when the specification is ready.`);
+  return 0;
+}
+
+/** The approval of the specification an item belongs to: the item itself, its spec's approval, or the one its dev item names. */
+async function specApprovalOf(pool: Pool, item: WorkItem): Promise<{ approval: WorkItem | null; spec: WorkItem | null }> {
+  if (item.type === 'approval' && item.envelope.approves === 'spec') return { approval: item, spec: item.parentId ? await getWorkItem(pool, item.parentId) : null };
+  const task = specTaskOf(item);
+  if (task) return specApprovalOf(pool, (await getWorkItem(pool, task.approval_id))!);
+  if (item.type === 'spec') {
+    const { rows } = await pool.query<{ id: string }>("SELECT id FROM work_items WHERE parent_id = $1 AND type = 'approval'", [item.id]);
+    return { approval: rows[0] ? await getWorkItem(pool, rows[0].id) : null, spec: item };
+  }
+  throw new Error(`${item.id} is not part of a specification.`);
+}
+
+async function specShow(pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id) throw new Error('spec show needs an item id.');
+  const item = await getWorkItem(pool, id);
+  if (!item) throw new Error(`No item ${id}.`);
+  const { approval, spec } = await specApprovalOf(pool, item);
+  const subject = (approval?.envelope.subject ?? null) as Subject | null;
+  const change = String(approval?.envelope.change ?? spec?.envelope.change ?? '');
+  console.log(`Request: ${String((approval ?? spec)?.envelope.request ?? '')}`);
+  if (!approval) {
+    console.log(`The specification "${change}" is not ready yet (${spec?.status ?? 'unknown'}${spec?.verdict ? ` ${spec.verdict}` : ''}). See: npm run harness -- status ${id}`);
+    return 0;
+  }
+  console.log(`Approval: ${approval.id} (${approval.status}${approval.verdict ? ` ${approval.verdict}` : ''})`);
+  if (!subject) {
+    console.log(`No specification to show: ${String(approval.envelope.note ?? '')}`);
+    return 0;
+  }
+  const folder = `openspec/changes/${change}`;
+  console.log(`Change: ${folder} at ${subject.commit.slice(0, 12)} on ${subject.branch}\n`);
+  const files = filesAt(subject.repo, subject.commit, folder).filter((file) => file.endsWith('.md'));
+  const order = (file: string): number => ['proposal.md', 'design.md', 'tasks.md'].findIndex((name) => file.endsWith(`/${name}`)) + 1 || 4;
+  for (const file of files.sort((a, b) => order(a) - order(b) || a.localeCompare(b))) {
+    console.log(`===== ${file.slice(folder.length + 1)}\n${fileAt(subject.repo, subject.commit, file) ?? ''}\n`);
+  }
+  const plan = approval.envelope.plan as SpecPlan | null;
+  if (plan) {
+    console.log('===== Plan: dev items, one after another');
+    plan.items.forEach((planned, index) => {
+      console.log(`${index + 1}. [${planned.risk}] ${planned.goal}`);
+      console.log(`   tasks ${planned.tasks.join(', ')}; may change ${planned.allow.join(', ')}`);
+      console.log(`   scenarios: ${planned.scenarios.join(' | ')}`);
+    });
+    for (const raised of (approval.envelope.raised as string[] | undefined) ?? []) console.log(`Risk ${raised}.`);
+  }
+  return 0;
+}
+
 async function submitQa(pool: Pool, args: string[]): Promise<number> {
   const projectId = option(args, '--project');
   const branch = option(args, '--branch');
@@ -233,9 +325,19 @@ async function showInbox(pool: Pool): Promise<number> {
   }
   for (const item of items) {
     const subject = item.envelope.subject as Subject | null;
+    const plan = (item.envelope.plan ?? null) as SpecPlan | null;
+    const task = specTaskOf(item);
     console.log(`${item.id}  ${item.projectId}  ${item.createdAt.toISOString().slice(0, 19)}`);
     console.log(`  goal: ${item.envelope.goal}`);
-    if (subject) console.log(`  change: ${subject.branch} at ${subject.commit.slice(0, 12)} (base ${subject.base.slice(0, 12)})`);
+    if (item.envelope.approves === 'spec') {
+      console.log(`  spec: ${String(item.envelope.change)}${plan ? `, ${plan.items.length} item(s) to run one after another` : ''}`);
+      plan?.items.forEach((planned, index) => console.log(`    ${index + 1}. [${planned.risk}] ${planned.goal} (may change ${planned.allow.join(', ')})`));
+      if (subject) console.log(`  read it: npm run harness -- spec show ${item.id}`);
+      console.log(`  ${subject ? 'approve to start item 1; ' : ''}reject with --revise --note "<changes>" for a new version`);
+    } else {
+      if (task) console.log(`  spec: ${task.change}, item ${task.index + 1} of ${task.total}${task.index + 1 < task.total ? '; approving it starts the next item' : ''}`);
+      if (subject) console.log(`  change: ${subject.branch} at ${subject.commit.slice(0, 12)} (base ${subject.base.slice(0, 12)})`);
+    }
     console.log(`  note: ${String(item.envelope.note ?? '')}\n`);
   }
   console.log('Decide with: npm run harness -- approve <id>   or   reject <id> --note "<why>"');
@@ -247,9 +349,11 @@ async function decide(pool: Pool, args: string[], decision: 'approved' | 'reject
   const note = option(args, '--note');
   if (!id) throw new Error(`${decision === 'approved' ? 'approve' : 'reject'} needs an item id.`);
   if (decision === 'rejected' && !note) throw new Error('reject needs --note with the reason.');
-  const result = await decideApproval(pool, id, decision, decider(option(args, '--delegated-to'), note, os.userInfo().username), note, new Date());
+  const result = await decideApproval(pool, id, decision, decider(option(args, '--delegated-to'), note, os.userInfo().username), note, new Date(), { revise: args.includes('--revise') });
   console.log(`${id}: ${decision}${result.subjectHash ? ` (subject ${result.subjectHash.slice(0, 12)})` : ''}.`);
   if (result.mergeCommand) console.log(`The harness does not merge. To merge, run:\n  ${result.mergeCommand}`);
+  for (const queued of result.queued) console.log(`Queued ${queued.id}: ${queued.description}`);
+  for (const notice of result.notices) console.log(notice);
   return 0;
 }
 
@@ -467,8 +571,12 @@ async function main(argv: string[]): Promise<number> {
       }
       break;
     case 'submit':
+      if (sub === 'spec') return withPool(config, (pool) => submitSpec(pool, rest));
       if (sub === 'dev') return withPool(config, (pool) => submitDev(pool, rest));
       if (sub === 'qa') return withPool(config, (pool) => submitQa(pool, rest));
+      break;
+    case 'spec':
+      if (sub === 'show') return withPool(config, (pool) => specShow(pool, rest));
       break;
     case 'worker':
       if (sub === 'start') return withPool(config, (pool) => workerStart(config, pool, rest));

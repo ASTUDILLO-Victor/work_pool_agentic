@@ -37,8 +37,13 @@ export interface ProjectProfile {
   /** testFiles: globs of the test files whose assertions an agent may never reduce (WP-ADR-022). */
   dev: AgentSettings & { checks: Check[]; scopeAllow: string[]; scopeDeny: string[]; risk: Risk; maxDiffLines?: number; testFiles?: string[] };
   review: AgentSettings;
+  /** The agent that turns a request into an OpenSpec change (WP-ADR-028). Default DEFAULT_SPEC_SETTINGS. */
+  spec?: AgentSettings;
   qa?: QaProfile;
 }
+
+/** Writing a specification is read-heavy and worth thinking about; it runs no code. */
+export const DEFAULT_SPEC_SETTINGS: AgentSettings = { effort: 'high', budgetUsd: 3, timeoutMinutes: 20 };
 
 export interface Project {
   id: string;
