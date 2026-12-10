@@ -23,6 +23,8 @@ export interface HarnessConfig {
   dataDir: string;
   /** Docker Compose project of the state database; another one lets a second instance run (WP-ADR-025). */
   composeProject: string;
+  /** Notification channels besides the file, comma separated, such as "windows" (WP-ADR-027). */
+  notify: string | undefined;
 }
 
 export class ConfigError extends Error {
@@ -63,6 +65,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HarnessConfig 
     databaseUrl: buildDatabaseUrl(password, pgPort, PG_DATABASE),
     dataDir: path.resolve(get('HARNESS_DATA_DIR') as string),
     composeProject: get('HARNESS_COMPOSE_PROJECT') ?? 'harness',
+    notify: get('HARNESS_NOTIFY'),
   };
 }
 

@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { envFilePath, loadConfig, readEnvFile, REQUIRED_KEYS } from './config.ts';
 import { pendingMigrations } from './db/migrate.ts';
-import { createPool } from './db/pool.ts';
+import { createPool, type Queryable } from './db/pool.ts';
+import { listWorkers, workerState } from './workers.ts';
 
 export type CheckState = 'OK' | 'FALTA' | 'DESACTUALIZADO' | 'BLOQUEADO' | 'OPCIONAL' | 'ACCION-HUMANA';
 
@@ -117,6 +118,14 @@ export function checkNpmTokenFile(file = envFilePath()): CheckResult {
   return { id: 'npm-token', label: 'npm token', state: 'OK', detail: `file present (${tokenFile})` };
 }
 
+/** A worker is optional (items can be processed with --until-idle); running unattended needs one alive. */
+async function checkWorker(pool: Queryable): Promise<CheckResult> {
+  const now = new Date();
+  const alive = (await listWorkers(pool)).filter((w) => workerState(w, now) === 'alive');
+  if (alive.length > 0) return { id: 'worker', label: 'Worker', state: 'OK', detail: alive.map((w) => `${w.workerId} pid ${w.pid}${w.currentItem ? `, on ${w.currentItem}` : ', idle'}`).join('; ') };
+  return { id: 'worker', label: 'Worker', state: 'OPCIONAL', detail: 'no worker running', fix: 'Run: npm run harness -- worker start' };
+}
+
 async function checkDatabase(): Promise<CheckResult[]> {
   let config;
   try {
@@ -133,6 +142,7 @@ async function checkDatabase(): Promise<CheckResult[]> {
       pending.length === 0
         ? { id: 'migrations', label: 'Migrations', state: 'OK', detail: 'all applied' }
         : { id: 'migrations', label: 'Migrations', state: 'FALTA', detail: `pending: ${pending.join(', ')}`, fix: 'Run: npm run harness -- db migrate' },
+      ...(pending.length === 0 ? [await checkWorker(pool)] : []),
     ];
   } catch (error) {
     return [{ id: 'postgres', label: 'PostgreSQL', state: 'FALTA', detail: (error as Error).message, fix: 'Run: npm run harness -- db up' }];

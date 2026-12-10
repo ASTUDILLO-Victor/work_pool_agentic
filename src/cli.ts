@@ -1,11 +1,13 @@
 // Command line of the harness. Run with: npm run harness -- <command>
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { decideApproval, decider, inbox, mergeBase, staleReason } from './approvals.ts';
 import { composeBase, createBackup, restoreBackup, verifyBackup } from './backup.ts';
-import { defaultEnvFileContent, envFilePath, loadConfig, type HarnessConfig } from './config.ts';
+import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
+import { notifiersFor } from './notify.ts';
+import { listWorkers, requestStop, workerState } from './workers.ts';
 import { migrate } from './db/migrate.ts';
 import { createPool, type Pool } from './db/pool.ts';
 import { formatReport, runDoctor } from './doctor.ts';
@@ -49,8 +51,12 @@ Work
                              pass and their assertions may not drop. Forbidden zones never open.
   submit qa --project <id> --branch <name> --goal "<what the change is meant to do>"
                              Queue QA for the head of an existing branch. The goal guides any rework.
-  worker [--once | --until-idle] [--pools dev,review,qa]
+  worker [--once | --until-idle] [--pools dev,review,qa] [--log-file <path>]
                              Process items. Without a mode it keeps polling until Ctrl+C.
+  worker start               Run the worker in the background, logging to <data>/logs (WP-ADR-026).
+  worker stop                Ask running workers to stop after their current item.
+  worker status              Workers alive or stopped, what they are doing, and the notifications.
+  notify test                Send a test notification through HARNESS_NOTIFY (WP-ADR-027).
   status [<item id>]         Latest items, or the whole chain an item belongs to.
 
 Person
@@ -284,30 +290,110 @@ async function restore(config: HarnessConfig, backupDir: string): Promise<number
   });
 }
 
+const defaultWorkerId = (): string => process.env.HARNESS_WORKER_ID ?? `${os.hostname().toLowerCase()}-worker`;
+
 async function worker(config: HarnessConfig, args: string[]): Promise<number> {
   const mode = args.includes('--once') ? 'once' : args.includes('--until-idle') ? 'until-idle' : 'forever';
+  const logFile = option(args, '--log-file');
   const controller = new AbortController();
-  process.once('SIGINT', () => {
-    console.log('Stopping after the current item...');
-    controller.abort();
-  });
+  // Ctrl+C, Ctrl+Break and a polite kill all mean: finish the current item, then stop.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
+    process.once(signal, () => {
+      console.log('Stopping after the current item...');
+      controller.abort();
+    });
+  }
+  const log = (message: string): void => {
+    const line = `${new Date().toISOString().slice(0, 19).replace('T', ' ')}  ${message}`;
+    console.log(line);
+    if (logFile) fs.appendFileSync(logFile, `${line}\n`);
+  };
+  if (logFile) fs.mkdirSync(path.dirname(logFile), { recursive: true });
   return withPool(config, async (pool) => {
     const ctx: HandlerContext = {
       db: pool,
       provider: new ClaudeHeadlessProvider(),
-      workerId: process.env.HARNESS_WORKER_ID ?? `${os.hostname().toLowerCase()}-worker`,
+      workerId: defaultWorkerId(),
       dataDir: config.dataDir,
       model: 'opus',
       ttlSeconds: 180,
       heartbeatMs: 30_000,
       now: () => new Date(),
-      log: (message) => console.log(`${new Date().toISOString().slice(11, 19)}  ${message}`),
+      log,
       qa: { deploy: new ComposeDeployAdapter(), suite: new NodeTestSuiteAdapter() },
     };
-    const result = await runWorker(ctx, { pools: list(option(args, '--pools')) ?? WORKER_POOLS, capabilities: WORKER_CAPABILITIES, mode, pollMs: 5000, signal: controller.signal });
-    console.log(`Worker ${ctx.workerId} processed ${result.processed} item(s).`);
+    // Notifications are part of running unattended; the bounded modes stay quiet as before.
+    const notifiers = mode === 'forever' ? notifiersFor(config.notify, config.dataDir) : undefined;
+    log(`worker ${ctx.workerId} started (pid ${process.pid}, ${mode}${notifiers ? `, notifications: ${notifiers.map((n) => n.name).join(', ')}` : ''})`);
+    const result = await runWorker(ctx, { pools: list(option(args, '--pools')) ?? WORKER_POOLS, capabilities: WORKER_CAPABILITIES, mode, pollMs: 5000, signal: controller.signal, ...(notifiers ? { notifiers } : {}) });
+    log(`Worker ${ctx.workerId} processed ${result.processed} item(s).`);
     return 0;
   }, 8);
+}
+
+/** Starts the worker detached from this terminal, then waits until it reports itself alive. */
+async function workerStart(config: HarnessConfig, pool: Pool, args: string[]): Promise<number> {
+  const running = (await listWorkers(pool)).filter((w) => ['alive', 'stopping'].includes(workerState(w, new Date())));
+  if (running.length > 0) {
+    console.log(`Already running: ${running.map((w) => `${w.workerId} (pid ${w.pid}, ${workerState(w, new Date())})`).join(', ')}. Stop it first with: worker stop`);
+    return 1;
+  }
+  const logFile = path.join(config.dataDir, 'logs', `worker-${new Date().toISOString().slice(0, 10)}.log`);
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  const pools = option(args, '--pools');
+  const child = spawn(process.execPath, [path.join(REPO_ROOT, 'src', 'cli.ts'), 'worker', '--log-file', logFile, ...(pools ? ['--pools', pools] : [])], {
+    cwd: REPO_ROOT,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.unref();
+  for (let waited = 0; waited < 20_000; waited += 500) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const me = (await listWorkers(pool)).find((w) => w.pid === child.pid && workerState(w, new Date()) === 'alive');
+    if (me) {
+      console.log(`Worker ${me.workerId} running in the background (pid ${me.pid}). Log: ${logFile}`);
+      console.log('Stop it with: npm run harness -- worker stop');
+      return 0;
+    }
+  }
+  console.log(`The worker did not report itself alive within 20 s. Look at ${logFile}.`);
+  return 1;
+}
+
+async function workerStop(pool: Pool): Promise<number> {
+  const asked = await requestStop(pool, new Date());
+  console.log(asked.length > 0 ? `Asked to stop after the current item: ${asked.join(', ')}.` : 'No running worker to stop.');
+  return 0;
+}
+
+async function workerStatus(config: HarnessConfig, pool: Pool): Promise<number> {
+  const now = new Date();
+  const workers = await listWorkers(pool);
+  if (workers.length === 0) console.log('No worker has run yet. Start one with: npm run harness -- worker start');
+  for (const w of workers) {
+    const seen = Math.round((now.getTime() - w.lastSeenAt.getTime()) / 1000);
+    console.log(`${w.workerId.padEnd(28)} ${workerState(w, now).padEnd(9)} pid ${String(w.pid).padEnd(7)} processed ${String(w.processed).padEnd(4)} seen ${seen}s ago${w.currentItem ? `  working on ${w.currentItem}` : ''}`);
+  }
+  const cursor = await pool.query<{ last_seq: string; updated_at: Date }>("SELECT last_seq, updated_at FROM notifier_cursor WHERE id = 'default'");
+  const head = await pool.query<{ seq: string | null }>('SELECT max(seq) AS seq FROM events');
+  if (cursor.rows[0]) console.log(`Notifications: read up to event ${cursor.rows[0].last_seq} of ${head.rows[0]?.seq ?? 0} (channels: file${config.notify ? `, ${config.notify}` : ''}).`);
+  return 0;
+}
+
+async function notifyTest(config: HarnessConfig): Promise<number> {
+  const notifiers = notifiersFor(config.notify, config.dataDir);
+  let failed = false;
+  for (const notifier of notifiers) {
+    try {
+      await notifier.send({ kind: 'test', title: 'Test notification', body: 'If you can read this, the harness can reach you.' });
+      console.log(`${notifier.name}: sent`);
+    } catch (error) {
+      failed = true;
+      console.log(`${notifier.name}: FAILED: ${(error as Error).message}`);
+    }
+  }
+  return failed ? 1 : 0;
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -385,7 +471,13 @@ async function main(argv: string[]): Promise<number> {
       if (sub === 'qa') return withPool(config, (pool) => submitQa(pool, rest));
       break;
     case 'worker':
+      if (sub === 'start') return withPool(config, (pool) => workerStart(config, pool, rest));
+      if (sub === 'stop') return withPool(config, workerStop);
+      if (sub === 'status') return withPool(config, (pool) => workerStatus(config, pool));
       return worker(config, argv.slice(1));
+    case 'notify':
+      if (sub === 'test') return notifyTest(config);
+      break;
     case 'status':
       return withPool(config, (pool) => status(pool, argv.slice(1)));
     case 'inbox':

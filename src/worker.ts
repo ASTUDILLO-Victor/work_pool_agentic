@@ -1,8 +1,13 @@
 // The worker: claims items from its pools and dispatches them by type (WORK-POOL-AGENT.md section 5).
 // One instance per worker id, enforced with an advisory lock held for the whole run; because of that
 // lock, any lease still held by this worker id belongs to a dead previous instance and is recovered.
+// In forever mode it is meant to run unattended (WP-ADR-026): it records that it is alive, stops when
+// asked, survives errors outside an item and sends the notifications of the ledger (WP-ADR-027).
+import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { deliverPending, type Notifier } from './notify.ts';
 import { claimNext, completeItem, recoverWorkItem, type WorkItem } from './queue.ts';
+import { markStopped, registerWorker, setCurrentItem, stopRequested, touchWorker } from './workers.ts';
 import { expireLeases, expireLeasesOfHolder, recoverLease, type Lease } from './leases.ts';
 import { setResourceStatus } from './qa/resources.ts';
 import { actorOf, type HandlerContext } from './handlers/context.ts';
@@ -23,6 +28,23 @@ export interface WorkerOptions {
   mode: 'once' | 'until-idle' | 'forever';
   pollMs: number;
   signal?: AbortSignal;
+  /** Notifications of the ledger are sent on every turn of the loop when present. */
+  notifiers?: Notifier[];
+  /** Longest wait between retries after an error outside an item, in forever mode. */
+  maxBackoffMs?: number;
+}
+
+async function notify(ctx: HandlerContext, notifiers: Notifier[] | undefined): Promise<void> {
+  if (!notifiers?.length) return;
+  const { failures } = await deliverPending(ctx.db, notifiers, ctx.now());
+  for (const failure of failures) ctx.log(`notification not delivered: ${failure}`);
+}
+
+/** Straight to the notifiers, not through the ledger: used when the database itself may be the problem. */
+async function alert(ctx: HandlerContext, notifiers: Notifier[] | undefined, body: string): Promise<void> {
+  for (const notifier of notifiers ?? []) {
+    await notifier.send({ kind: 'worker', title: `Worker ${ctx.workerId} has a problem`, body }).catch(() => undefined);
+  }
 }
 
 /** Recovers what a previous, dead instance of this worker left: its items go back to the queue and its environments to quarantine. */
@@ -66,24 +88,56 @@ export async function runWorker(ctx: HandlerContext, options: WorkerOptions): Pr
     const { rows } = await lockClient.query<{ ok: boolean }>('SELECT pg_try_advisory_lock(hashtext($1)) AS ok', [lockKey]);
     if (!rows[0]?.ok) throw new Error(`Another instance of worker ${ctx.workerId} is running.`);
 
-    const recovered = await recoverOwnLeases(ctx);
-    for (const note of recovered) ctx.log(note);
+    await registerWorker(ctx.db, { workerId: ctx.workerId, host: os.hostname(), pid: process.pid }, ctx.now());
+    // Alive even in the middle of a long item; a failed beat is harmless, the next one retries.
+    const beat = setInterval(() => void touchWorker(ctx.db, ctx.workerId, ctx.now()).catch(() => undefined), ctx.heartbeatMs);
 
-    let processed = 0;
-    while (!options.signal?.aborted) {
-      await expireLeases(ctx.db, ctx.now(), actorOf(ctx));
-      const claimed = await claimNext(ctx.db, { workerId: ctx.workerId, capabilities: options.capabilities, pools: options.pools, ttlSeconds: ctx.ttlSeconds, now: ctx.now() });
-      if (!claimed) {
-        if (options.mode !== 'forever') break;
-        await sleep(options.pollMs, undefined, { signal: options.signal }).catch(() => undefined);
-        continue;
+    try {
+      const recovered = await recoverOwnLeases(ctx);
+      for (const note of recovered) ctx.log(note);
+
+      let processed = 0;
+      let errorStreak = 0;
+      while (!options.signal?.aborted) {
+        try {
+          if (await stopRequested(ctx.db, ctx.workerId)) {
+            ctx.log('stop requested: stopping');
+            break;
+          }
+          await expireLeases(ctx.db, ctx.now(), actorOf(ctx));
+          await notify(ctx, options.notifiers);
+          const claimed = await claimNext(ctx.db, { workerId: ctx.workerId, capabilities: options.capabilities, pools: options.pools, ttlSeconds: ctx.ttlSeconds, now: ctx.now() });
+          if (errorStreak > 0) ctx.log(`recovered after ${errorStreak} error(s)`);
+          errorStreak = 0;
+          if (!claimed) {
+            if (options.mode !== 'forever') break;
+            await sleep(options.pollMs, undefined, { signal: options.signal }).catch(() => undefined);
+            continue;
+          }
+          ctx.log(`${claimed.item.id}: claimed ${claimed.item.type} (attempt ${claimed.item.attempts})`);
+          await setCurrentItem(ctx.db, ctx.workerId, claimed.item.id, ctx.now());
+          await processItem(ctx, claimed.item, claimed.lease);
+          processed++;
+          await setCurrentItem(ctx.db, ctx.workerId, null, ctx.now(), true);
+          await notify(ctx, options.notifiers);
+          if (options.mode === 'once') break;
+        } catch (error) {
+          // Outside an item (processItem handles its own): the database or the network. In forever
+          // mode the worker waits and tries again instead of dying; the other modes stop as before.
+          if (options.mode !== 'forever') throw error;
+          errorStreak++;
+          const message = (error as Error).message;
+          ctx.log(`error outside an item (${errorStreak} in a row): ${message}`);
+          if (errorStreak === 1) await alert(ctx, options.notifiers, message);
+          const wait = Math.min(options.pollMs * 2 ** (errorStreak - 1), options.maxBackoffMs ?? 60_000);
+          await sleep(wait, undefined, { signal: options.signal }).catch(() => undefined);
+        }
       }
-      ctx.log(`${claimed.item.id}: claimed ${claimed.item.type} (attempt ${claimed.item.attempts})`);
-      await processItem(ctx, claimed.item, claimed.lease);
-      processed++;
-      if (options.mode === 'once') break;
+      return { processed, recovered };
+    } finally {
+      clearInterval(beat);
+      await markStopped(ctx.db, ctx.workerId, ctx.now()).catch(() => undefined);
     }
-    return { processed, recovered };
   } finally {
     await lockClient.query('SELECT pg_advisory_unlock(hashtext($1))', [lockKey]).catch(() => undefined);
     lockClient.release();
