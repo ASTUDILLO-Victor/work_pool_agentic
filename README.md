@@ -5,6 +5,8 @@ Work Pool de agentes, versión local. El diseño está en `../WORK-POOL-AGENT.md
 ## El circuito
 
 ```
+submit spec ─► spec   (opcional) un agente convierte un pedido en un cambio de OpenSpec y un plan de items;
+                      lo apruebas y cada item entra al circuito, uno detrás del otro (WP-ADR-028)
 submit dev ─► dev     un agente (Opus) cambia el código en su propio worktree; el Harness corre los checks,
                       compara los archivos con el alcance y hace commit en la rama del item
           ─► review   otro agente, con contexto limpio y sin poder escribir, juzga el diff;
@@ -52,6 +54,36 @@ QA directo de una rama existente: `submit qa --project demo-app --branch <rama> 
 Integridad: `events verify` recalcula la cadena de eventos y `evidence verify <id>` recalcula la evidencia de un item de QA.
 
 Aprobación delegada (WP-ADR-024): `approve <id> --delegated-to <agente> --note "..."` registra que decidió un agente en nombre de la persona. Sin esa opción, decide la persona.
+
+## Del pedido a la spec (WP-ADR-028)
+
+```
+npm run harness -- submit spec --project mv3-inventario --request "<el pedido en una frase>"
+npm run harness -- spec show <id>                    # la spec y su plan, cuando llega a la bandeja
+npm run harness -- approve <id>                      # arranca el item 1
+npm run harness -- reject <id> --revise --note "..." # pide otra versión con tu nota
+```
+
+**Qué hace el agente:**
+- Lee el repositorio y escribe un cambio de OpenSpec en `openspec/changes/<cambio>/`.
+- Escribe un plan que divide el cambio en hasta 6 items de desarrollo, cada uno con sus tareas, objetivo, archivos, riesgo y escenarios.
+- Solo puede escribir el cambio y el plan, y solo puede correr `openspec validate --strict`.
+
+**Qué verifica el Harness antes de que la veas:**
+- la validación estricta;
+- que cada tarea esté en un item y cada escenario en al menos uno;
+- que el alcance quede dentro del perfil y fuera de las zonas cerradas;
+- el piso de riesgo: un item que menciona token, migración, permisos u otros términos del §3.4 sube a R3.
+
+Después saca el plan del repositorio y hace commit de la spec en `wp/<id>`. La aprobación queda atada a ese commit.
+
+**La secuencia:**
+1. Al aprobar la spec arranca el item 1, desde el commit de la spec. El agente de desarrollo lee la spec, no puede tocarla, y recibe literalmente los escenarios que debe cumplir. El revisor los usa como cuarto criterio.
+2. Cada item pasa por el circuito de siempre y termina en tu bandeja. Al aprobar el item k arranca el k+1, desde el commit aprobado del k.
+3. El merge del último item trae la spec y todo el código.
+4. Rechazar un item frena los siguientes.
+
+**Requisitos:** la CLI de OpenSpec (`npm install -g @fission-ai/openspec`), o `HARNESS_OPENSPEC_BIN` en `harness.env`. Corre sin telemetría.
 
 ## Operación continua y avisos (WP-ADR-026 y 027)
 
@@ -127,7 +159,8 @@ npm run harness -- submit dev --project mv3-inventario --risk R0 --allow <archiv
 src/queue.ts, src/leases.ts      work items y leases con fencing
 src/events.ts                    registro de eventos encadenado por hash
 src/guard/                       guardia de política (decisión pura + hook)
-src/handlers/                    dev, review, qa; veredictos y traspasos
+src/handlers/                    spec, dev, review, qa; veredictos y traspasos
+src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue y suite, recursos, evidencia
 src/approvals.ts                 aprobación atada al hash
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
