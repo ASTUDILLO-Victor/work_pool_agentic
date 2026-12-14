@@ -55,6 +55,29 @@ Integridad: `events verify` recalcula la cadena de eventos y `evidence verify <i
 
 Aprobación delegada (WP-ADR-024): `approve <id> --delegated-to <agente> --note "..."` registra que decidió un agente en nombre de la persona. Sin esa opción, decide la persona.
 
+## Suite de QA en k0lmena (WP-ADR-029)
+
+```
+npm run harness -- pilot init --suite k0lmena --k0lmenia C:\QA-Workstation\herramientas\k0lmenIA
+npm run harness -- pilot init      # vuelve a la suite node:test
+```
+
+La primera vez crea `demo-qa-k0lmena` en la carpeta de datos. El motor se copia del commit HEAD del repositorio k0lmenIA, con `git show`, así que no se usan los cambios sin commitear ni se toca su índice. Las features de `pilot/demo-qa-k0lmena` son los mismos 7 casos de `demo-qa`. Queda la estructura que deja `k0lmenia init`: el motor en `herramientas/k0lmena` y las features en `api/features`.
+
+En cada QA, el Harness hace lo siguiente:
+
+1. Saca la suite al commit fijado en un worktree.
+2. Enlaza sus dependencias desde `<datos>/suites/k0lmena/<huella del lockfile>`. Se instalan una sola vez por lockfile, plataforma y versión mayor de Node, sin bajar navegadores.
+3. Corre la CLI de Cucumber de esa copia con el perfil del QA (`api`) y un formateador `message` extra.
+4. Lee el stream de mensajes. Cada escenario cuenta una vez, por su último intento:
+   - **pasa en un reintento:** es inestable y el veredicto no pasa de `PASSED_WITH_WARNINGS`;
+   - **tiene un paso sin definir, ambiguo o pendiente:** bloquea el QA (`BLOCKED`), porque ningún retrabajo del código arregla la suite;
+   - **las dependencias no se instalan:** es `INFRA_FAILURE`.
+
+El entorno de la corrida no hereda nada de lo que lee el motor: el Harness fija `API_BASEURL`, `BASEURL`, `APP_URL`, `TAGS`, `BROWSER`, `PARALLEL=0`, `EVIDENCE` y `CI`, y el resto sale del `.env` de la suite, si lo trae. La evidencia guarda `cucumber-messages.ndjson` con todos los intentos.
+
+El perfil `web` se acepta, pero no está probado: los navegadores no se instalan todavía.
+
 ## Del pedido a la spec (WP-ADR-028)
 
 ```
@@ -161,7 +184,7 @@ src/events.ts                    registro de eventos encadenado por hash
 src/guard/                       guardia de política (decisión pura + hook)
 src/handlers/                    spec, dev, review, qa; veredictos y traspasos
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
-src/qa/                          adaptadores de despliegue y suite, recursos, evidencia
+src/qa/                          adaptadores de despliegue y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso
@@ -171,7 +194,7 @@ src/scope.ts                     reapertura de archivos de la línea base por it
 src/backup.ts                    respaldo, restauración y reubicación de rutas
 src/workers.ts, src/notify.ts    registro de workers y avisos desde el registro de eventos
 profiles/mv3-inventario/         Dockerfile y Compose de QA del Harness para inventario
-pilot/                           plantillas de demo-app, demo-qa y la suite de humo de inventario
+pilot/                           plantillas de demo-app, demo-qa, las features k0lmena de demo-app y la suite de humo de inventario
 spike/                           mediciones y sondas
 test/                            pruebas
 ```
