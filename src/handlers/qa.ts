@@ -27,13 +27,15 @@ async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: 
 }
 
 async function recordTestRun(db: Queryable, actor: Actor, workItemId: string, suiteName: string, suiteRef: string, result: SuiteResult, startedAt: Date, finishedAt: Date): Promise<void> {
+  const blocked = result.blocked ?? [];
+  const flaky = result.flaky ?? [];
   await tx(db, async (client) => {
     await client.query(
       `INSERT INTO qa_test_runs (work_item_id, suite, suite_ref, exit_code, total, passed, failed, skipped, started_at, finished_at, details)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-      [workItemId, suiteName, suiteRef, result.exitCode, result.total, result.passed, result.failed, result.skipped, startedAt, finishedAt, { failures: result.failures }],
+      [workItemId, suiteName, suiteRef, result.exitCode, result.total, result.passed, result.failed, result.skipped, startedAt, finishedAt, { failures: result.failures, blocked, flaky, setupError: result.setupError ?? null }],
     );
-    emit(client, { type: 'qa.suite_ran', actor, occurredAt: finishedAt, workItemId, payload: { suite: suiteName, ref: suiteRef, total: result.total, passed: result.passed, failed: result.failed, skipped: result.skipped } });
+    emit(client, { type: 'qa.suite_ran', actor, occurredAt: finishedAt, workItemId, payload: { suite: suiteName, ref: suiteRef, total: result.total, passed: result.passed, failed: result.failed, skipped: result.skipped, blocked: blocked.length, flaky: flaky.length } });
   });
 }
 
@@ -46,6 +48,8 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
   const project = await requireProject(ctx.db, item.projectId);
   const qa = project.profile.qa;
   if (!qa) throw new Error(`Project ${item.projectId} has no QA profile.`);
+  const suiteAdapter = adapters.suites[qa.suite.kind];
+  if (!suiteAdapter) throw new Error(`This worker cannot run ${qa.suite.kind} suites.`);
   const subject = item.envelope.subject as Subject;
   const resource = await getResource(ctx.db, qa.environment.resourceId);
   if (!resource) throw new Error(`Resource ${qa.environment.resourceId} is not registered.`);
@@ -87,8 +91,8 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
         await status('READY');
         await status('TESTING');
         const suiteStarted = ctx.now();
-        suite = await adapters.suite.run(qa.suite, environment.url, path.join(workDir, 'suite'));
-        await recordTestRun(ctx.db, actor, item.id, adapters.suite.name, qa.suite.ref, suite, suiteStarted, ctx.now());
+        suite = await suiteAdapter.run(qa.suite, environment.url, path.join(workDir, 'suite'));
+        await recordTestRun(ctx.db, actor, item.id, suiteAdapter.name, qa.suite.ref, suite, suiteStarted, ctx.now());
         healthyAfter = await adapters.deploy.healthy(environment);
       }
       await status('COLLECTING');
@@ -106,7 +110,7 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
   const evidence = writeEvidence(path.join(ctx.dataDir, 'evidence', item.id), item.id, [
     { name: 'deployment.json', kind: 'deployment', content: JSON.stringify({ commit: subject.commit, adapter: adapters.deploy.name, ...deploy }, null, 2) },
     { name: 'version.json', kind: 'version', content: JSON.stringify(verification, null, 2) },
-    { name: 'junit.xml', kind: 'junit', content: finalSuite?.junitXml ?? '' },
+    ...(finalSuite?.reports ?? []),
     { name: 'suite-output.txt', kind: 'suite-output', content: finalSuite?.output ?? '' },
     { name: 'container-logs.txt', kind: 'logs', content: logs },
     { name: 'verdict.json', kind: 'verdict', content: JSON.stringify({ ...judgement, suiteRef: qa.suite.ref, healthyAfter }, null, 2) },

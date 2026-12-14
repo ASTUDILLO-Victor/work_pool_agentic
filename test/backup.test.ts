@@ -47,6 +47,8 @@ test('a backup skips worktrees, experiments and dependencies', () => {
   assert.equal(shouldCopy('evidence/WI-1/manifest.json'), true);
   assert.equal(shouldCopy('workspaces/WI-1/src/a.ts'), false);
   assert.equal(shouldCopy('experiments/pilot2-boot'), false);
+  // The marker of an installed suite engine must not travel without the installation it marks.
+  assert.equal(shouldCopy('suites/k0lmena/0123456789abcdef/.harness-installed'), false);
   assert.equal(shouldCopy('projects\\mv3\\node_modules\\jest\\package.json'), false);
 });
 

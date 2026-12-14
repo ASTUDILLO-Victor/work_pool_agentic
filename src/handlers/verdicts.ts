@@ -117,13 +117,15 @@ export interface QaEvidence {
   level: VerificationLevel;
   /** Lowest level that lets QA judge the change, by the item's risk. Default MACHINE_VERIFIED. */
   minimumLevel?: VerificationLevel;
-  suite: Pick<SuiteResult, 'exitCode' | 'total' | 'failed' | 'failures'> | null;
+  suite: Pick<SuiteResult, 'exitCode' | 'total' | 'failed' | 'failures' | 'blocked' | 'flaky' | 'setupError'> | null;
   healthyAfter: boolean | null;
 }
 
 /**
  * The decision matrix of section 7.3. The order matters: a product failure can only be claimed when
- * the right version was deployed and the environment stayed healthy through the tests.
+ * the right version was deployed and the environment stayed healthy through the tests. A test the
+ * suite cannot run as written blocks QA instead of failing it: no rework of the code can fix the
+ * suite. A test that passed only on a retry caps the verdict at PASSED_WITH_WARNINGS (section 7.4).
  */
 export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
   if (!evidence.deployOk) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the deployment of the candidate failed'] };
@@ -133,11 +135,16 @@ export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
     return { verdict: 'BLOCKED', status: 'blocked', reasons: [`the deployed version could only be verified as ${evidence.level}, and this change needs ${minimum}`] };
   }
   if (!evidence.suite) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the suite did not run'] };
+  if (evidence.suite.setupError) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: [`the suite could not be prepared: ${evidence.suite.setupError}`] };
   if (evidence.healthyAfter === false) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the environment was not healthy after the tests, so failures cannot be blamed on the product'] };
   if (evidence.suite.total === 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: ['the suite ran no test'] };
-  if (evidence.suite.failed > 0 || evidence.suite.exitCode !== 0) {
-    const reasons = evidence.suite.failures.map((f) => `QA test "${f.name}" failed: ${f.message}`);
-    return { verdict: 'FAILED', status: 'completed', reasons: reasons.length > 0 ? reasons : [`the suite exited with ${evidence.suite.exitCode}`] };
+  const blocked = (evidence.suite.blocked ?? []).map((t) => `QA test "${t.name}" cannot run as written: ${t.message}`);
+  if (evidence.suite.failed > 0) {
+    return { verdict: 'FAILED', status: 'completed', reasons: [...evidence.suite.failures.map((f) => `QA test "${f.name}" failed: ${f.message}`), ...blocked] };
   }
+  if (blocked.length > 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: blocked };
+  if (evidence.suite.exitCode !== 0) return { verdict: 'FAILED', status: 'completed', reasons: [`the suite exited with ${evidence.suite.exitCode}`] };
+  const flaky = evidence.suite.flaky ?? [];
+  if (flaky.length > 0) return { verdict: 'PASSED_WITH_WARNINGS', status: 'completed', reasons: flaky.map((name) => `QA test passed only on a retry, so it is flaky: ${name}`) };
   return { verdict: 'PASSED', status: 'completed', reasons: [] };
 }

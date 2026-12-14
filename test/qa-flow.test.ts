@@ -72,7 +72,7 @@ class FakeSuite implements SuiteAdapter {
     this.result = result;
   }
   async run(): Promise<SuiteResult> {
-    return { exitCode: 0, total: 3, passed: 3, failed: 0, skipped: 0, failures: [], junitXml: '<testsuites/>', output: 'all good', durationMs: 1, ...this.result };
+    return { exitCode: 0, total: 3, passed: 3, failed: 0, skipped: 0, failures: [], reports: [{ name: 'junit.xml', kind: 'junit', content: '<testsuites/>' }], output: 'all good', durationMs: 1, ...this.result };
   }
 }
 
@@ -107,7 +107,7 @@ async function runQa(deploy: DeployAdapter, suite: SuiteAdapter, id = 'QA-1'): P
   await submit(pool, qaEnvelope(id), new Date());
   const claimed = await claimQa();
   assert.ok(claimed);
-  await handleQa({ ...context(pool, new FakeProvider(), project.dataDir), qa: { deploy, suite } }, claimed.item, claimed.lease);
+  await handleQa({ ...context(pool, new FakeProvider(), project.dataDir), qa: { deploy, suites: { 'node-test': suite } } }, claimed.item, claimed.lease);
   const item = (await getWorkItem(pool, id))!;
   const children = (await listItems(pool, { rootId: id })).filter((i) => i.parentId === id);
   return { item, children };
@@ -184,7 +184,7 @@ describe('QA items', () => {
     const claimed = await claimQa();
     assert.ok(claimed);
     await assert.rejects(
-      handleQa({ ...context(pool, new FakeProvider(), project.dataDir), qa: { deploy: new FakeDeploy({ throwOnDeploy: true }), suite: new FakeSuite() } }, claimed.item, claimed.lease),
+      handleQa({ ...context(pool, new FakeProvider(), project.dataDir), qa: { deploy: new FakeDeploy({ throwOnDeploy: true }), suites: { 'node-test': new FakeSuite() } } }, claimed.item, claimed.lease),
       /docker exploded/,
     );
     assert.equal((await getResource(pool, RESOURCE))?.status, 'QUARANTINED');

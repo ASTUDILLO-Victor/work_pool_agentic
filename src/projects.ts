@@ -3,7 +3,7 @@
 import type { Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import type { Effort } from './provider/types.ts';
-import type { Environment, VerificationLevel } from './qa/adapters.ts';
+import type { Environment, SuiteProfile, VerificationLevel } from './qa/adapters.ts';
 import type { Check, Risk } from './queue.ts';
 
 export interface AgentSettings {
@@ -13,7 +13,7 @@ export interface AgentSettings {
 }
 
 export interface QaProfile {
-  suite: { kind: 'node-test'; repo: string; ref: string };
+  suite: SuiteProfile;
   environment: Omit<Environment, 'url'>;
   /** Lowest verification level that lets QA judge a change, per risk (QA.txt v1.1 section 5). Default MACHINE_VERIFIED. */
   minimumLevel?: Partial<Record<Risk, VerificationLevel>>;

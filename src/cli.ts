@@ -25,6 +25,7 @@ import { refreshBaseline } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
 import { verifyEvidence } from './qa/evidence.ts';
+import { K0lmenaSuiteAdapter } from './qa/suite-k0lmena.ts';
 import { NodeTestSuiteAdapter } from './qa/suite-node-test.ts';
 import { getWorkItem, listItems, RISKS, submit, type Risk, type WorkItem, type WorkItemEnvelope } from './queue.ts';
 import { runWorker, WORKER_CAPABILITIES, WORKER_POOLS } from './worker.ts';
@@ -37,7 +38,11 @@ Setup
                              2 = a human action is pending, 3 = Node is not usable.
   db up | db migrate | db down
                              Start PostgreSQL and migrate / migrate only / stop (the volume is kept).
-  pilot init                 Create the demo-app and demo-qa repositories and register them.
+  pilot init [--suite k0lmena --k0lmenia <path to the k0lmenIA repository>]
+                             Create the demo-app repository and its QA suite, and register them. The
+                             suite is node:test (demo-qa) or, with --suite k0lmena, the same cases on
+                             k0lmena (demo-qa-k0lmena), whose engine is copied from the HEAD commit of
+                             the k0lmenIA repository the first time. Run it again to switch suites.
   project add mv3-inventario --source <path to the inventario repository>
                              Clone it (or update the clone), install dependencies, record the failing
                              tests of its base branch and register it with its smoke QA environment.
@@ -424,7 +429,7 @@ async function worker(config: HarnessConfig, args: string[]): Promise<number> {
       heartbeatMs: 30_000,
       now: () => new Date(),
       log,
-      qa: { deploy: new ComposeDeployAdapter(), suite: new NodeTestSuiteAdapter() },
+      qa: { deploy: new ComposeDeployAdapter(), suites: { 'node-test': new NodeTestSuiteAdapter(), k0lmena: new K0lmenaSuiteAdapter(path.join(config.dataDir, 'suites', 'k0lmena')) } },
     };
     // Notifications are part of running unattended; the bounded modes stay quiet as before.
     const notifiers = mode === 'forever' ? notifiersFor(config.notify, config.dataDir) : undefined;
@@ -538,8 +543,11 @@ async function main(argv: string[]): Promise<number> {
       if (sub === 'init') {
         return withPool(config, async (pool) => {
           await migrate(pool);
-          const result = await initPilot(pool, config.dataDir, new Date(), person());
-          console.log(`${result.created ? 'Created' : 'Kept'} ${result.appRepo}\nQA suite: ${result.qaRepo} at ${result.profile.qa?.suite.ref.slice(0, 12)}\nProject demo-app and environment qa-demo-app registered.`);
+          const suite = option(rest, '--suite') ?? 'node-test';
+          if (suite !== 'node-test' && suite !== 'k0lmena') throw new Error('--suite is node-test or k0lmena.');
+          const k0lmenaSource = option(rest, '--k0lmenia');
+          const result = await initPilot(pool, config.dataDir, new Date(), person(), { suite, ...(k0lmenaSource ? { k0lmenaSource: path.resolve(k0lmenaSource) } : {}) });
+          console.log(`${result.created ? 'Created' : 'Kept'} ${result.appRepo}\nQA suite (${suite}): ${result.qaRepo} at ${result.profile.qa?.suite.ref.slice(0, 12)}\nProject demo-app and environment qa-demo-app registered.`);
           return 0;
         });
       }

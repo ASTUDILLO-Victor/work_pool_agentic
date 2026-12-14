@@ -1,5 +1,7 @@
 // The pilot project (WP-ADR-013): a disposable app and its QA suite, made into git repositories in
-// the data directory from the templates in pilot/, and registered with their QA environment.
+// the data directory from the templates in pilot/, and registered with their QA environment. The
+// suite is node:test, or k0lmena with the same cases (WP-ADR-029).
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { REPO_ROOT } from './config.ts';
@@ -7,7 +9,9 @@ import type { Queryable } from './db/pool.ts';
 import { SYSTEM, type Actor } from './events.ts';
 import { git, headSha } from './git.ts';
 import { upsertProject, type ProjectProfile } from './projects.ts';
+import type { SuiteProfile } from './qa/adapters.ts';
 import { upsertResource } from './qa/resources.ts';
+import { DEFAULT_K0LMENA_DIR } from './qa/suite-k0lmena.ts';
 
 export const PILOT_PROJECT = 'demo-app';
 export const PILOT_ENVIRONMENT = 'qa-demo-app';
@@ -27,6 +31,26 @@ function initRepository(template: string, target: string): void {
   git(target, 'commit', '-q', '-m', 'Initial version from the harness pilot template');
 }
 
+/**
+ * The k0lmena suite of the pilot: the engine files of `source` (a k0lmenIA repository) exactly as its
+ * HEAD commit has them, plus the features of pilot/demo-qa-k0lmena. Read with `git show`, so neither
+ * the working tree nor the index of the source repository is used or touched.
+ */
+function initK0lmenaSuite(source: string, target: string): void {
+  const commit = headSha(source);
+  const files = git(source, 'ls-tree', '-r', '--name-only', commit, '--', DEFAULT_K0LMENA_DIR).split(/\r?\n/).filter(Boolean);
+  if (!files.includes(`${DEFAULT_K0LMENA_DIR}/package-lock.json`)) throw new Error(`${source} has no ${DEFAULT_K0LMENA_DIR}/package-lock.json at ${commit.slice(0, 12)}.`);
+  for (const file of files) {
+    const content = execFileSync('git', ['show', `${commit}:${file}`], { cwd: source, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+    fs.mkdirSync(path.dirname(path.join(target, file)), { recursive: true });
+    fs.writeFileSync(path.join(target, file), content);
+  }
+  fs.cpSync(path.join(REPO_ROOT, 'pilot', 'demo-qa-k0lmena'), target, { recursive: true });
+  git(target, 'init', '-q', '-b', 'main');
+  git(target, 'add', '-A');
+  git(target, 'commit', '-q', '-m', `Suite of demo-app on k0lmena from k0lmenIA ${commit}`);
+}
+
 export interface PilotResult {
   created: boolean;
   appRepo: string;
@@ -34,13 +58,32 @@ export interface PilotResult {
   profile: ProjectProfile;
 }
 
+export interface PilotOptions {
+  /** Default node-test. k0lmena needs `k0lmenaSource` the first time, to create its suite repository. */
+  suite?: 'node-test' | 'k0lmena';
+  k0lmenaSource?: string;
+}
+
 /** Idempotent: existing repositories are kept as they are and the registration is refreshed. */
-export async function initPilot(db: Queryable, dataDir: string, now: Date, actor: Actor = SYSTEM): Promise<PilotResult> {
+export async function initPilot(db: Queryable, dataDir: string, now: Date, actor: Actor = SYSTEM, options: PilotOptions = {}): Promise<PilotResult> {
   const appRepo = path.join(dataDir, 'projects', 'demo-app');
-  const qaRepo = path.join(dataDir, 'projects', 'demo-qa');
   const created = !fs.existsSync(appRepo);
   if (created) initRepository(path.join(REPO_ROOT, 'pilot', 'demo-app'), appRepo);
-  if (!fs.existsSync(qaRepo)) initRepository(path.join(REPO_ROOT, 'pilot', 'demo-qa'), qaRepo);
+
+  let qaRepo: string;
+  let suite: SuiteProfile;
+  if (options.suite === 'k0lmena') {
+    qaRepo = path.join(dataDir, 'projects', 'demo-qa-k0lmena');
+    if (!fs.existsSync(qaRepo)) {
+      if (!options.k0lmenaSource) throw new Error('The k0lmena suite of the pilot does not exist yet: give the k0lmenIA repository to copy the engine from.');
+      initK0lmenaSuite(options.k0lmenaSource, qaRepo);
+    }
+    suite = { kind: 'k0lmena', repo: qaRepo, ref: headSha(qaRepo), profile: 'api' };
+  } else {
+    qaRepo = path.join(dataDir, 'projects', 'demo-qa');
+    if (!fs.existsSync(qaRepo)) initRepository(path.join(REPO_ROOT, 'pilot', 'demo-qa'), qaRepo);
+    suite = { kind: 'node-test', repo: qaRepo, ref: headSha(qaRepo) };
+  }
 
   const profile: ProjectProfile = {
     repo: appRepo,
@@ -49,7 +92,7 @@ export async function initPilot(db: Queryable, dataDir: string, now: Date, actor
     dev: { checks: [{ command: 'node', args: ['--test'] }], scopeAllow: ['src/**', 'test/**'], scopeDeny: [], risk: 'R1', effort: 'low', budgetUsd: 2, timeoutMinutes: 15 },
     review: { effort: 'low', budgetUsd: 1, timeoutMinutes: 10 },
     qa: {
-      suite: { kind: 'node-test', repo: qaRepo, ref: headSha(qaRepo) },
+      suite,
       environment: { resourceId: PILOT_ENVIRONMENT, composeFile: 'compose.qa.yaml', port: PILOT_QA_PORT, readyPath: '/health/ready', versionPath: '/version', readyTimeoutSeconds: 120 },
     },
   };

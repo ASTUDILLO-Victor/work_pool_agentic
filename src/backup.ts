@@ -18,8 +18,11 @@ export const BACKUP_FORMAT = 1;
 const MANIFEST = 'manifest.json';
 const DUMP = 'db.dump';
 
-/** Not copied: worktrees are rebuilt per item, dependencies are reinstalled, experiments are not harness state. */
-const SKIPPED_TOP_LEVEL = new Set(['workspaces', 'experiments']);
+/**
+ * Not copied: worktrees are rebuilt per item, dependencies are reinstalled (suites/ holds only the
+ * installed dependencies of suite engines), experiments are not harness state.
+ */
+const SKIPPED_TOP_LEVEL = new Set(['workspaces', 'experiments', 'suites']);
 
 export interface BackupManifest {
   format: number;

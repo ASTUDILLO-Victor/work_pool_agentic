@@ -1,5 +1,5 @@
-// Contracts of the QA adapters. The QA handler only knows these; Docker Compose and node:test are
-// the first implementations, a manual deployment or k0lmena come later behind the same contracts.
+// Contracts of the QA adapters. The QA handler only knows these; Docker Compose, node:test and
+// k0lmena are the implementations so far, a manual deployment comes later behind the same contracts.
 
 export interface Environment {
   resourceId: string;
@@ -61,6 +61,13 @@ export interface FailedTest {
   message: string;
 }
 
+/** A report the suite produced, kept in the evidence package as it came. */
+export interface SuiteReport {
+  name: string;
+  kind: string;
+  content: string;
+}
+
 export interface SuiteResult {
   exitCode: number | null;
   total: number;
@@ -68,17 +75,43 @@ export interface SuiteResult {
   failed: number;
   skipped: number;
   failures: FailedTest[];
-  junitXml: string;
+  /** Tests that could not run as written (undefined, ambiguous or pending steps): a defect of the suite, not of the product. */
+  blocked?: FailedTest[];
+  /** Tests that passed only on a retry (WORK-POOL-AGENT.md section 7.4). */
+  flaky?: string[];
+  reports: SuiteReport[];
   output: string;
   durationMs: number;
+  /** The suite could not be prepared (its dependencies did not install, for example): nothing was tested. */
+  setupError?: string;
 }
+
+/** A suite repository pinned at a commit: never its latest version. */
+export type SuiteProfile =
+  | { kind: 'node-test'; repo: string; ref: string }
+  | {
+      kind: 'k0lmena';
+      repo: string;
+      ref: string;
+      /** Where k0lmena lives in the suite repository. Default "herramientas/k0lmena", as `k0lmenia init` leaves it. */
+      dir?: string;
+      /** Cucumber profile of the suite's cucumber.js, such as "api" or "web". */
+      profile: string;
+      /** Cucumber tag expression; @bloqueado scenarios stay out whatever it says. */
+      tags?: string;
+      /** Browser of the web profile. Default "chromium": an empty value would run three. */
+      browser?: string;
+    };
+
+export type SuiteKind = SuiteProfile['kind'];
 
 export interface SuiteAdapter {
   readonly name: string;
-  run(suite: { repo: string; ref: string }, appUrl: string, workDir: string): Promise<SuiteResult>;
+  run(suite: SuiteProfile, appUrl: string, workDir: string): Promise<SuiteResult>;
 }
 
 export interface QaAdapters {
   deploy: DeployAdapter;
-  suite: SuiteAdapter;
+  /** One adapter per suite kind this worker can run. */
+  suites: Partial<Record<SuiteKind, SuiteAdapter>>;
 }

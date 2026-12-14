@@ -1,0 +1,265 @@
+// Suite adapter for k0lmena (WORK-POOL-AGENT.md section 5.4, WP-ADR-029). The suite repository
+// carries k0lmena as `k0lmenia init` leaves it (herramientas/k0lmena), with its features and steps,
+// pinned at a commit. The harness runs the Cucumber CLI of that copy with the profile the QA profile
+// names, and adds a `message` formatter: the Cucumber JSON keeps only the last attempt of a retried
+// scenario (json_formatter.js of Cucumber 13.3.0), so a pass on retry would look like a clean pass.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { addWorktree, removeWorktree } from '../git.ts';
+import { checkEnvironment, resolveCommand } from '../handlers/context.ts';
+import { runProcess } from '../process.ts';
+import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult } from './adapters.ts';
+
+export const DEFAULT_K0LMENA_DIR = 'herramientas/k0lmena';
+const MESSAGES = '.harness/cucumber-messages.ndjson';
+const INSTALLED = '.harness-installed';
+const CUCUMBER_BIN = ['@cucumber', 'cucumber', 'bin', 'cucumber.js'];
+
+// Cucumber's order, from best to worst (getWorstTestStepResult of @cucumber/messages), except that
+// UNKNOWN goes last: a step whose result is not known fails closed.
+const SEVERITY = ['PASSED', 'SKIPPED', 'PENDING', 'UNDEFINED', 'AMBIGUOUS', 'FAILED', 'UNKNOWN'];
+const BLOCKING = new Set(['PENDING', 'UNDEFINED', 'AMBIGUOUS']);
+
+interface StepResult {
+  status: string;
+  message?: string;
+  exception?: { message?: string };
+}
+
+interface Attempt {
+  testCaseId: string;
+  attempt: number;
+  finished: boolean;
+  status: string;
+  /** The step that decided the status, when it is not PASSED. */
+  step?: string;
+  result?: StepResult;
+}
+
+const stripAnsi = (text: string): string => text.replace(/\u001b\[[0-9;]*m/g, '');
+
+function describe(step: string, result: StepResult | undefined, status: string): string {
+  if (status === 'UNDEFINED') return `undefined step: ${step}`;
+  if (status === 'PENDING') return `pending step: ${step}`;
+  const raw = stripAnsi(result?.exception?.message ?? result?.message ?? status.toLowerCase());
+  // Stack frames say nothing about the product and carry local paths; "Expected" and "Received" come
+  // after a blank line in Playwright's expect messages, so a few lines are kept, not just the first.
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('at '))
+    .slice(0, 6);
+  return `${step}: ${lines.join(' ').replace(/^Error: /, '').slice(0, 500)}`;
+}
+
+export type CucumberCounts = Pick<SuiteResult, 'total' | 'passed' | 'failed' | 'skipped' | 'failures' | 'blocked' | 'flaky'>;
+
+/**
+ * Reads a Cucumber message stream (NDJSON). Each scenario counts once, by its last attempt; one that
+ * passed after a failed attempt is flaky. Undefined, ambiguous and pending steps block the scenario:
+ * the suite cannot check it as written, which says nothing about the product.
+ */
+export function parseCucumberMessages(ndjson: string): CucumberCounts {
+  const pickles = new Map<string, { name: string; steps: Map<string, string> }>();
+  const testSteps = new Map<string, string>();
+  const testCasePickle = new Map<string, string>();
+  const attempts = new Map<string, Attempt>();
+
+  for (const line of ndjson.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let message: Record<string, any>;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      continue; // A stream cut by a timeout ends with a partial line.
+    }
+    if (message.pickle) {
+      const steps = new Map<string, string>((message.pickle.steps ?? []).map((step: { id: string; text: string }) => [step.id, step.text]));
+      pickles.set(message.pickle.id, { name: message.pickle.name, steps });
+    } else if (message.testCase) {
+      const { id, pickleId } = message.testCase;
+      testCasePickle.set(id, pickleId);
+      const stepTexts = pickles.get(pickleId)?.steps;
+      for (const step of message.testCase.testSteps ?? []) {
+        testSteps.set(step.id, step.hookId ? 'a hook' : `step "${stepTexts?.get(step.pickleStepId) ?? step.pickleStepId}"`);
+      }
+    } else if (message.testCaseStarted) {
+      const { id, testCaseId, attempt } = message.testCaseStarted;
+      attempts.set(id, { testCaseId, attempt: attempt ?? 0, finished: false, status: 'PASSED' });
+    } else if (message.testStepFinished) {
+      const { testCaseStartedId, testStepId, testStepResult } = message.testStepFinished;
+      const current = attempts.get(testCaseStartedId);
+      if (current && SEVERITY.indexOf(testStepResult.status) > SEVERITY.indexOf(current.status)) {
+        current.status = testStepResult.status;
+        current.step = testSteps.get(testStepId) ?? 'a step';
+        current.result = testStepResult;
+      }
+    } else if (message.testCaseFinished) {
+      const current = attempts.get(message.testCaseFinished.testCaseStartedId);
+      if (current) current.finished = true;
+    }
+  }
+
+  const byCase = new Map<string, Attempt[]>();
+  for (const attempt of attempts.values()) byCase.set(attempt.testCaseId, [...(byCase.get(attempt.testCaseId) ?? []), attempt]);
+
+  // Scenario outlines give several scenarios the same name: number them so each one is identifiable.
+  const nameOf = (testCaseId: string) => pickles.get(testCasePickle.get(testCaseId) ?? '')?.name ?? testCaseId;
+  const nameCount = new Map<string, number>();
+  for (const testCaseId of byCase.keys()) nameCount.set(nameOf(testCaseId), (nameCount.get(nameOf(testCaseId)) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  const label = (testCaseId: string) => {
+    const name = nameOf(testCaseId);
+    if ((nameCount.get(name) ?? 0) < 2) return name;
+    const index = (seen.get(name) ?? 0) + 1;
+    seen.set(name, index);
+    return `${name} (example ${index})`;
+  };
+
+  const failures: FailedTest[] = [];
+  const blocked: FailedTest[] = [];
+  const flaky: string[] = [];
+  let skipped = 0;
+  for (const [testCaseId, caseAttempts] of byCase) {
+    const name = label(testCaseId);
+    caseAttempts.sort((a, b) => a.attempt - b.attempt);
+    const last = caseAttempts[caseAttempts.length - 1]!;
+    if (!last.finished) failures.push({ name, message: 'the scenario did not finish' });
+    else if (last.status === 'PASSED') {
+      const failedBefore = caseAttempts.slice(0, -1).find((attempt) => attempt.status !== 'PASSED');
+      if (failedBefore) flaky.push(`${name} (attempt ${failedBefore.attempt + 1} failed at ${describe(failedBefore.step ?? 'a step', failedBefore.result, failedBefore.status)})`);
+    } else if (last.status === 'SKIPPED') skipped++;
+    else if (BLOCKING.has(last.status)) blocked.push({ name, message: describe(last.step ?? 'a step', last.result, last.status) });
+    else failures.push({ name, message: describe(last.step ?? 'a step', last.result, last.status) });
+  }
+
+  const total = byCase.size;
+  return { total, passed: total - failures.length - blocked.length - skipped, failed: failures.length, skipped, failures, blocked, flaky };
+}
+
+/** Every variable the pinned engine reads, found in its own source (node_modules aside). */
+export function variablesRead(engine: string): Set<string> {
+  const names = new Set<string>();
+  const visit = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) visit(full);
+      else if (/\.(c|m)?[jt]s$/.test(entry.name)) {
+        for (const match of fs.readFileSync(full, 'utf8').matchAll(/process\.env(?:\.([A-Za-z_]\w*)|\[['"]([A-Za-z_]\w*)['"]\])/g)) names.add((match[1] ?? match[2])!);
+      }
+    }
+  };
+  visit(engine);
+  return names;
+}
+
+/**
+ * The run depends on the pinned suite and the QA profile only. Whatever the engine reads is dropped
+ * from the worker's environment (a TAGS left in a terminal once ran the wrong scenario for the team);
+ * what the harness does not set comes from the suite's own .env, which k0lmena loads.
+ */
+export function k0lmenaEnvironment(engine: string, repoRoot: string, suite: Extract<SuiteProfile, { kind: 'k0lmena' }>, appUrl: string): NodeJS.ProcessEnv {
+  const env = checkEnvironment();
+  for (const name of [...variablesRead(engine), 'CLAUDE_PLUGIN_ROOT', 'K0LMENIA_CODIGO']) delete env[name];
+  return {
+    ...env,
+    K0LMENIA_PROYECTO: repoRoot,
+    // The web steps read BASEURL and the API steps API_BASEURL: both point at the environment under test.
+    APP_URL: appUrl,
+    BASEURL: appUrl,
+    API_BASEURL: appUrl,
+    TAGS: suite.tags ?? '',
+    BROWSER: suite.browser ?? 'chromium',
+    PARALLEL: '0',
+    EVIDENCE: 'captura',
+    CI: '1',
+    FORCE_COLOR: '0',
+  };
+}
+
+const tail = (text: string, lines = 15) => text.trim().split(/\r?\n/).slice(-lines).join('\n');
+
+export class K0lmenaSuiteAdapter implements SuiteAdapter {
+  readonly name = 'k0lmena';
+  private readonly cacheDir: string;
+  private readonly timeoutMs: number;
+
+  /** `cacheDir` keeps one installation of the engine's dependencies per lockfile, platform and Node major version. */
+  constructor(cacheDir: string, timeoutMs = 20 * 60_000) {
+    this.cacheDir = cacheDir;
+    this.timeoutMs = timeoutMs;
+  }
+
+  async run(suite: SuiteProfile, appUrl: string, workDir: string): Promise<SuiteResult> {
+    if (suite.kind !== 'k0lmena') throw new Error(`The k0lmena adapter cannot run a ${suite.kind} suite.`);
+    removeWorktree(suite.repo, workDir);
+    addWorktree(suite.repo, workDir, { from: suite.ref });
+    const engine = path.join(workDir, suite.dir ?? DEFAULT_K0LMENA_DIR);
+    const link = path.join(engine, 'node_modules');
+    const empty = (setupError: string, output = ''): SuiteResult => ({ exitCode: null, total: 0, passed: 0, failed: 0, skipped: 0, failures: [], reports: [], output, durationMs: 0, setupError });
+    try {
+      const installed = await this.dependencies(engine);
+      if ('error' in installed) return empty(installed.error, installed.output);
+      // A junction, not a copy: the installation is hundreds of megabytes. It is unlinked before the
+      // worktree goes, because `git worktree remove` leaves it behind (it never follows it).
+      fs.symlinkSync(installed.modules, link, 'junction');
+      fs.mkdirSync(path.join(engine, path.dirname(MESSAGES)), { recursive: true });
+      const cli = path.join(link, ...CUCUMBER_BIN);
+      const result = await runProcess(process.execPath, [cli, '--profile', suite.profile, '--format', `message:${MESSAGES}`], {
+        cwd: engine,
+        timeoutMs: this.timeoutMs,
+        env: k0lmenaEnvironment(engine, workDir, suite, appUrl),
+      });
+      const messagesPath = path.join(engine, MESSAGES);
+      const messages = fs.existsSync(messagesPath) ? fs.readFileSync(messagesPath, 'utf8') : '';
+      return {
+        exitCode: result.timedOut ? null : result.exitCode,
+        ...parseCucumberMessages(messages),
+        reports: [{ name: 'cucumber-messages.ndjson', kind: 'cucumber-messages', content: messages }],
+        output: `${result.stdout}\n${result.stderr}`.trim(),
+        durationMs: result.durationMs,
+      };
+    } finally {
+      if (isLink(link)) fs.unlinkSync(link);
+      removeWorktree(suite.repo, workDir);
+    }
+  }
+
+  private async dependencies(engine: string): Promise<{ modules: string } | { error: string; output: string }> {
+    const lockfile = path.join(engine, 'package-lock.json');
+    if (!fs.existsSync(lockfile)) return { error: `the suite has no ${path.basename(engine)}/package-lock.json, so its dependencies cannot be pinned`, output: '' };
+    const platform = `${process.platform}-${process.arch}-node${process.versions.node.split('.')[0]}`;
+    const key = crypto.createHash('sha256').update(fs.readFileSync(lockfile)).update(platform).digest('hex').slice(0, 16);
+    const target = path.join(this.cacheDir, key);
+    const modules = path.join(target, 'node_modules');
+    // The marker alone is not enough: a copy of the cache without node_modules would still carry it.
+    if (fs.existsSync(path.join(target, INSTALLED)) && fs.existsSync(path.join(modules, ...CUCUMBER_BIN))) return { modules };
+
+    // Installed aside and renamed when complete, so a half installation is never used.
+    const staging = `${target}.installing-${process.pid}`;
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.mkdirSync(staging, { recursive: true });
+    for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(engine, file), path.join(staging, file));
+    const { file, args } = resolveCommand('npm', ['ci', '--no-audit', '--no-fund']);
+    // Browsers are a capability of the worker (section 5), not something each install downloads.
+    const result = await runProcess(file, args, { cwd: staging, timeoutMs: 30 * 60_000, env: { ...checkEnvironment(), PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' } });
+    if (result.exitCode !== 0) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      return { error: `npm ci of the k0lmena engine ${result.timedOut ? 'timed out' : `exited with ${result.exitCode}`}`, output: tail(`${result.stdout}\n${result.stderr}`) };
+    }
+    fs.writeFileSync(path.join(staging, INSTALLED), `${platform}\n${new Date().toISOString()}\n`);
+    fs.rmSync(target, { recursive: true, force: true });
+    fs.renameSync(staging, target);
+    return { modules };
+  }
+}
+
+function isLink(file: string): boolean {
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}

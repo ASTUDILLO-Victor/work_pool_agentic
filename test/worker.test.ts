@@ -45,7 +45,7 @@ const passingDeploy: DeployAdapter = {
 };
 const passingSuite: SuiteAdapter = {
   name: 'fake-suite',
-  run: async () => ({ exitCode: 0, total: 2, passed: 2, failed: 0, skipped: 0, failures: [], junitXml: '<testsuites/>', output: '', durationMs: 1 }),
+  run: async () => ({ exitCode: 0, total: 2, passed: 2, failed: 0, skipped: 0, failures: [], reports: [], output: '', durationMs: 1 }),
 };
 
 // Plays both agents: the developer when it may write, the reviewer when it may not.
@@ -55,7 +55,7 @@ const agents = () =>
     return { envelope: { ...VALID_ENVELOPE, validation: 'pass' } };
   });
 
-const workerContext = (provider = agents()): HandlerContext => ({ ...context(pool, provider, project.dataDir), qa: { deploy: passingDeploy, suite: passingSuite } });
+const workerContext = (provider = agents()): HandlerContext => ({ ...context(pool, provider, project.dataDir), qa: { deploy: passingDeploy, suites: { 'node-test': passingSuite } } });
 const untilIdle = { pools: WORKER_POOLS, capabilities: WORKER_CAPABILITIES, mode: 'until-idle' as const, pollMs: 10 };
 
 describe('worker', () => {
