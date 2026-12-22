@@ -9,8 +9,10 @@ import type { Queryable } from './db/pool.ts';
 import { SYSTEM, type Actor } from './events.ts';
 import { git, headSha } from './git.ts';
 import { checkEnvironment, jestFailures, resolveCommand, runSetup } from './handlers/context.ts';
+import { initK0lmenaSuite } from './pilot.ts';
 import { runProcess } from './process.ts';
 import { upsertProject, type ProjectProfile, type SetupCommand } from './projects.ts';
+import type { SuiteProfile } from './qa/adapters.ts';
 import { upsertResource } from './qa/resources.ts';
 import type { Check } from './queue.ts';
 
@@ -82,6 +84,28 @@ function initSuiteRepository(target: string): void {
   git(target, 'commit', '-q', '-m', 'Smoke suite of mv3-inventario from the harness template');
 }
 
+export interface MuranoOptions {
+  /** Default node-test. k0lmena needs `k0lmenaSource` the first time, to create its suite repository. */
+  suite?: 'node-test' | 'k0lmena';
+  k0lmenaSource?: string;
+}
+
+/** The QA suite of the profile, creating its repository the first time. */
+function inventarioSuite(dataDir: string, options: MuranoOptions): SuiteProfile {
+  if (options.suite !== 'k0lmena') {
+    const repo = path.join(dataDir, 'projects', `${MV3_INVENTARIO}-qa`);
+    initSuiteRepository(repo);
+    return { kind: 'node-test', repo, ref: headSha(repo) };
+  }
+  const repo = path.join(dataDir, 'projects', `${MV3_INVENTARIO}-qa-k0lmena`);
+  if (!fs.existsSync(repo)) {
+    if (!options.k0lmenaSource) throw new Error('The k0lmena suite of mv3-inventario does not exist yet: give the k0lmenIA repository to copy the engine from (--k0lmenia).');
+    initK0lmenaSuite(options.k0lmenaSource, repo, 'mv3-inventario-qa-k0lmena', MV3_INVENTARIO);
+  }
+  // Scenarios tagged @requiere-volcado need the team's schema; they stay out until the dump replaces the placeholder.
+  return { kind: 'k0lmena', repo, ref: headSha(repo), profile: 'api', tags: 'not @requiere-volcado' };
+}
+
 export interface MuranoResult {
   clone: string;
   baseSha: string;
@@ -94,7 +118,15 @@ export interface MuranoResult {
  * base branch up to date, installs dependencies, records the failing tests of the base branch and
  * registers the project and its QA environment. Only reads the source repository.
  */
-export async function addMuranoInventario(db: Queryable, dataDir: string, source: string, now: Date, log: (message: string) => void, actor: Actor = SYSTEM): Promise<MuranoResult> {
+export async function addMuranoInventario(
+  db: Queryable,
+  dataDir: string,
+  source: string,
+  now: Date,
+  log: (message: string) => void,
+  actor: Actor = SYSTEM,
+  options: MuranoOptions = {},
+): Promise<MuranoResult> {
   if (!fs.existsSync(path.join(source, '.git'))) throw new Error(`${source} is not a git repository.`);
   const clone = path.join(dataDir, 'projects', MV3_INVENTARIO);
   if (!fs.existsSync(clone)) {
@@ -112,8 +144,7 @@ export async function addMuranoInventario(db: Queryable, dataDir: string, source
   const baselineFailures = await jestBaseline(clone, path.join(dataDir, 'npm'));
   const baselineFiles = [...new Set(baselineFailures.map((failure) => failure.split(' > ')[0]!))];
 
-  const suiteRepo = path.join(dataDir, 'projects', `${MV3_INVENTARIO}-qa`);
-  initSuiteRepository(suiteRepo);
+  const suite = inventarioSuite(dataDir, options);
   const baseSha = headSha(clone, BASE_BRANCH);
 
   const profile: ProjectProfile = {
@@ -135,7 +166,7 @@ export async function addMuranoInventario(db: Queryable, dataDir: string, source
     },
     review: { effort: 'low', budgetUsd: 1.5, timeoutMinutes: 20 },
     qa: {
-      suite: { kind: 'node-test', repo: suiteRepo, ref: headSha(suiteRepo) },
+      suite,
       environment: {
         resourceId: ENVIRONMENT,
         composeFile: 'compose.qa.yaml',

@@ -43,10 +43,13 @@ Setup
                              suite is node:test (demo-qa) or, with --suite k0lmena, the same cases on
                              k0lmena (demo-qa-k0lmena), whose engine is copied from the HEAD commit of
                              the k0lmenIA repository the first time. Run it again to switch suites.
-  project add mv3-inventario --source <path to the inventario repository>
+  project add mv3-inventario --source <path to the inventario repository> [--suite k0lmena --k0lmenia <path>]
                              Clone it (or update the clone), install dependencies, record the failing
-                             tests of its base branch and register it with its smoke QA environment.
-                             The source repository is only read.
+                             tests of its base branch and register it with its QA environment, which
+                             has its own disposable database. The source repository is only read. The
+                             suite is node:test (mv3-inventario-qa) or, with --suite k0lmena, the
+                             scenarios of mv3-inventario-qa-k0lmena, whose engine is copied from the
+                             HEAD commit of the k0lmenIA repository the first time.
   project refresh <id>       After a merge: point the QA environment's baseline at the head of the
                              default branch. Fast; it does not reinstall nor re-record failing tests.
 
@@ -556,9 +559,15 @@ async function main(argv: string[]): Promise<number> {
       if (sub === 'add' && rest[0] === MV3_INVENTARIO) {
         const source = option(rest, '--source');
         if (!source) throw new Error('project add mv3-inventario needs --source <path to the inventario repository>.');
+        const suite = option(rest, '--suite') ?? 'node-test';
+        if (suite !== 'node-test' && suite !== 'k0lmena') throw new Error('--suite is node-test or k0lmena.');
+        const k0lmenaSource = option(rest, '--k0lmenia');
         return withPool(config, async (pool) => {
           await migrate(pool);
-          const result = await addMuranoInventario(pool, config.dataDir, path.resolve(source), new Date(), (message) => console.log(message), person());
+          const result = await addMuranoInventario(pool, config.dataDir, path.resolve(source), new Date(), (message) => console.log(message), person(), {
+            suite,
+            ...(k0lmenaSource ? { k0lmenaSource: path.resolve(k0lmenaSource) } : {}),
+          });
           console.log(`Registered ${MV3_INVENTARIO} at ${result.baseSha.slice(0, 12)} (${result.profile.defaultBranch}).`);
           console.log(`Failing tests on the base branch, kept as the baseline (${result.baselineFailures.length}):`);
           for (const failure of result.baselineFailures) console.log(`  - ${failure}`);

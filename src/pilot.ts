@@ -32,11 +32,11 @@ function initRepository(template: string, target: string): void {
 }
 
 /**
- * The k0lmena suite of the pilot: the engine files of `source` (a k0lmenIA repository) exactly as its
- * HEAD commit has them, plus the features of pilot/demo-qa-k0lmena. Read with `git show`, so neither
- * the working tree nor the index of the source repository is used or touched.
+ * A k0lmena suite repository: the engine files of `source` (a k0lmenIA repository) exactly as its
+ * HEAD commit has them, plus the features and steps of `template` (a folder under pilot/). Read with
+ * `git show`, so neither the working tree nor the index of the source repository is used or touched.
  */
-function initK0lmenaSuite(source: string, target: string): void {
+export function initK0lmenaSuite(source: string, target: string, template = 'demo-qa-k0lmena', subject = 'demo-app'): void {
   const commit = headSha(source);
   const files = git(source, 'ls-tree', '-r', '--name-only', commit, '--', DEFAULT_K0LMENA_DIR).split(/\r?\n/).filter(Boolean);
   if (!files.includes(`${DEFAULT_K0LMENA_DIR}/package-lock.json`)) throw new Error(`${source} has no ${DEFAULT_K0LMENA_DIR}/package-lock.json at ${commit.slice(0, 12)}.`);
@@ -45,10 +45,10 @@ function initK0lmenaSuite(source: string, target: string): void {
     fs.mkdirSync(path.dirname(path.join(target, file)), { recursive: true });
     fs.writeFileSync(path.join(target, file), content);
   }
-  fs.cpSync(path.join(REPO_ROOT, 'pilot', 'demo-qa-k0lmena'), target, { recursive: true });
+  fs.cpSync(path.join(REPO_ROOT, 'pilot', template), target, { recursive: true });
   git(target, 'init', '-q', '-b', 'main');
   git(target, 'add', '-A');
-  git(target, 'commit', '-q', '-m', `Suite of demo-app on k0lmena from k0lmenIA ${commit}`);
+  git(target, 'commit', '-q', '-m', `Suite of ${subject} on k0lmena from k0lmenIA ${commit}`);
 }
 
 export interface PilotResult {
