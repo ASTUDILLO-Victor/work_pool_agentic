@@ -152,7 +152,12 @@ npm run harness -- submit dev --project mv3-inventario --risk R0 --allow <archiv
   - **La base:** se arma con `profiles/mv3-inventario/db/`: `01-schema.sql`, `02-users.sql` (`qa_inv` escribe, `qa_inv_con` solo lee) y `03-seed.sql`. Vive en tmpfs y el ambiente se recrea en cada despliegue, así que cada QA parte de la semilla.
   - **El esquema provisorio:** `01-schema.sql` es un placeholder con `inv_vehiculo`. Se reemplaza, con el mismo nombre, por el volcado de estructura de un esquema de tenant: `mysqldump --no-data --routines --triggers --events <esquema>`, sin `--databases`.
   - **La sesión de QA:** un JWT firmado con el secreto descartable del compose. Redis trae sembradas las claves de conexión y de desencriptado para la IP del relé. Nunca pasa por `seguridad`.
-  - **La suite** `pilot/mv3-inventario-qa`: comprueba el contrato y el rechazo sin token (`smoke.test.js`), y la lectura de datos sembrados con la sesión de QA a través de los tres middlewares (`database.test.js`).
+  - **La suite:** con `project add ... --suite k0lmena --k0lmenia <ruta>`, el perfil usa `mv3-inventario-qa-k0lmena`. Es el motor de k0lmenIA más `pilot/mv3-inventario-qa-k0lmena`:
+    - `sesion-qa.steps.ts` firma el token y lo deja en `API_TOKEN`;
+    - `contrato.feature` cubre el contrato y el acceso;
+    - `vehiculos.feature` cubre los escenarios con base.
+
+    El perfil corre con `not @requiere-volcado`. Sin `--suite`, sigue la suite node:test `pilot/mv3-inventario-qa`, con `smoke.test.js` y `database.test.js`.
   - **El nivel alcanzado:** `ARTIFACT_VERIFIED`, suficiente hasta R2.
 - `--deny` suma a las zonas cerradas del perfil; nunca las reemplaza.
 - `--reopen <archivo>` reabre, para ese item, un archivo de pruebas que ya falla en `development` (WP-ADR-022). Sus pruebas pasan a ser obligatorias, y el Harness compara sus aserciones con la base: si hay menos, o más pruebas saltadas o enfocadas, la verificación es FAILED. Lo mismo vale para cualquier `*.spec.ts` existente que el agente modifique.
