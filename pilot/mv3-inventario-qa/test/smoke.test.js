@@ -1,6 +1,5 @@
-// Smoke contract of Murano V3 inventario (WP-ADR-020). It runs against a container that has no
-// database setting, so it only checks what needs none: the service is up, publishes its contract and
-// refuses every request without a valid token. It never logs in and never reaches the data layer.
+// Smoke contract of Murano V3 inventario (WP-ADR-020): the service is up, publishes its contract and
+// refuses every request without a valid token. What reaches the database is in database.test.js.
 import assert from 'node:assert/strict';
 import { before, describe, test } from 'node:test';
 

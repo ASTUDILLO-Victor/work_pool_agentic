@@ -29,6 +29,12 @@ async function getJson(url: string, timeoutMs = 3000): Promise<{ status: number;
   }
 }
 
+/** The `docker compose` arguments that deploy the environment. */
+export function upArguments(environment: Environment): string[] {
+  const fresh = environment.recreate ? ['--force-recreate', '--renew-anon-volumes'] : [];
+  return ['up', '-d', '--build', ...fresh, '--wait', '--wait-timeout', String(environment.readyTimeoutSeconds)];
+}
+
 export class ComposeDeployAdapter implements DeployAdapter {
   readonly name = 'docker-compose';
 
@@ -47,9 +53,11 @@ export class ComposeDeployAdapter implements DeployAdapter {
     removeWorktree(repo, workDir);
     addWorktree(repo, workDir, { from: commit });
     for (const [target, source] of Object.entries(environment.overlay ?? {})) {
-      fs.copyFileSync(path.join(REPO_ROOT, source), path.join(workDir, target));
+      const destination = path.join(workDir, target);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.copyFileSync(path.join(REPO_ROOT, source), destination);
     }
-    const result = await this.compose(environment, workDir, ['up', '-d', '--build', '--wait', '--wait-timeout', String(environment.readyTimeoutSeconds)], commit);
+    const result = await this.compose(environment, workDir, upArguments(environment), commit);
     removeWorktree(repo, workDir);
     return { ok: result.exitCode === 0 && !result.timedOut, durationMs: result.durationMs, outputTail: result.output.slice(-3000) };
   }

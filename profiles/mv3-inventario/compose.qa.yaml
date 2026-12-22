@@ -1,10 +1,63 @@
-# QA environment of Murano V3 inventario run by the harness (WP-ADR-020): smoke only, WITHOUT any
-# database setting. The local Murano stack writes to the shared remote MySQL, so this container gets
-# no BD_* variable at all: a request that reaches the data layer cannot connect anywhere.
-#   APP_COMMIT=<sha> QA_PORT=<port> NPM_TOKEN=<from the harness> docker compose -p qa-mv3-inventario -f compose.qa.yaml up -d --build --wait
+# QA environment of Murano V3 inventario run by the harness, with its OWN disposable database
+# (WP-ADR-030, which replaces the smoke-only environment of WP-ADR-020).
+#
+#   APP_COMMIT=<sha> QA_PORT=<port> NPM_TOKEN=<from the harness> \
+#     docker compose -p qa-mv3-inventario -f compose.qa.yaml up -d --build --wait --force-recreate --renew-anon-volumes
+#
+# Isolation: app, mysql and redis live only on the "internal" network, which has no egress. The
+# service cannot reach the team's shared MySQL, or anything else, whatever a variable says. The only
+# way in is "edge", a TCP relay on both networks that publishes the port on 127.0.0.1.
+#
+# Fresh state: MySQL keeps its data in tmpfs and the harness recreates every container on each
+# deployment, so every QA run starts from the files in .harness-db (schema, users, seed).
+#
+# The QA session. Murano resolves the tenant database per request from Redis, with a key built from
+# the token claims and the caller's IP (src/middlewares/conexionMdw.ts and desencriptacionMdw.ts).
+# The caller is always the relay at 172.31.203.10, so the keys below are fixed:
+#   token  HS256 signed with JWT_PUBLIC_KEY (Murano uses it as a shared secret), claims
+#          { codUsuario: 1, codEmpresa: 1, hashUsuario: "harness-qa", keyAutorizacion: "QA" }
+#   redis  harness-qa:172.31.203.10:cnx:QA:cod_usuario:1          -> connection of the tenant database
+#          harness-qa:172.31.203.10:desencript:QA_1:cod_usuario:1 -> decryption key (DESENCRIPTAR is off)
+# Every value here is a throwaway: none of them is valid outside this environment.
 services:
+  mysql:
+    build:
+      context: .harness-db
+    command: ["--skip-log-bin", "--innodb-buffer-pool-size=256M"]
+    environment:
+      MYSQL_ROOT_PASSWORD: harness-qa-root-not-a-secret
+      MYSQL_DATABASE: qa_inventario
+    tmpfs:
+      - /var/lib/mysql
+    networks:
+      - internal
+    healthcheck:
+      # Over TCP: while the init scripts run, the entrypoint's temporary server has no networking.
+      test: ["CMD", "mysqladmin", "ping", "--host=127.0.0.1", "--user=root", "--password=harness-qa-root-not-a-secret", "--silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 150
+
   redis:
-    image: redis:alpine
+    image: redis:alpine@sha256:3811787313eba226a2ef38658c6ccb91cd5e110edc89c37767de373120a0e5a0
+    init: true
+    networks:
+      - internal
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        redis-server --save '' --appendonly no &
+        server=$$!
+        trap 'kill $$server' TERM INT
+        until redis-cli ping > /dev/null 2>&1; do sleep 0.2; done
+        redis-cli SET 'harness-qa:172.31.203.10:cnx:QA:cod_usuario:1' '{"cnxIp":"mysql","cnxPuerto":3306,"cnxNombreBD":"qa_inventario","cnxUsuario":"qa_inv","cnxClave":"harness-qa-db-not-a-secret","cnxTipoBD":"mysql"}' > /dev/null
+        redis-cli SET 'harness-qa:172.31.203.10:desencript:QA_1:cod_usuario:1' '{"private":"unused","public":"unused"}' > /dev/null
+        wait $$server
+    healthcheck:
+      test: ["CMD-SHELL", "[ \"$$(redis-cli EXISTS 'harness-qa:172.31.203.10:cnx:QA:cod_usuario:1' 'harness-qa:172.31.203.10:desencript:QA_1:cod_usuario:1')\" = 2 ]"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
 
   app:
     build:
@@ -15,23 +68,71 @@ services:
       secrets:
         - npm_token
     depends_on:
-      - redis
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
     environment:
       MS_IP: 0.0.0.0
       MS_PUERTO: "5003"
       REDIS_IP: redis
       REDIS_PUERTO: "6379"
+      # Only read by conexionOrm to name the default connection; the tenant comes from Redis.
+      BD_IP: mysql
+      BD_PUERTO: "3306"
+      BD_TIPO: mysql
+      BD_NOMBRE: qa_central
       # Errors would otherwise be shipped to Elasticsearch.
       GRABAR_LOG: "false"
-      # A throwaway key: no token issued anywhere can be valid here.
-      JWT_PUBLIC_KEY: harness-qa-smoke-key-not-a-secret
-    ports:
-      - "127.0.0.1:${QA_PORT:-58103}:5003"
+      DESENCRIPTAR: "false"
+      JWT_PUBLIC_KEY: harness-qa-db-key-not-a-secret
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5003/openapi.json').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 5s
       timeout: 5s
       retries: 30
+
+  edge:
+    # The image the app is built from, already on this machine (see .harness.Dockerfile).
+    image: node:22.23.4@sha256:63538dfe497cc29dfafdda25ada09b46db68a3f4cc205abf1f5d6bf0913f3384
+    init: true
+    depends_on:
+      app:
+        condition: service_healthy
+    command:
+      - node
+      - -e
+      - |
+        const net = require('node:net');
+        net.createServer((client) => {
+          const upstream = net.connect(5003, 'app');
+          client.pipe(upstream).pipe(client);
+          client.on('error', () => upstream.destroy());
+          upstream.on('error', () => client.destroy());
+        }).listen(5003);
+    networks:
+      internal:
+        ipv4_address: 172.31.203.10
+      edge: {}
+    ports:
+      - "127.0.0.1:${QA_PORT:-58103}:5003"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5003/openapi.json').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+networks:
+  internal:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.203.0/24
+          # Dynamic addresses come from the upper half, so none can take the relay's fixed one.
+          ip_range: 172.31.203.128/25
+  edge: {}
 
 secrets:
   npm_token:

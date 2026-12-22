@@ -23,6 +23,11 @@ export interface Environment {
   buildSecrets?: string[];
   /** Limit for build plus start. Default 10 minutes. */
   deployTimeoutMinutes?: number;
+  /**
+   * Recreate every container and its anonymous volumes on each deployment, so an environment with
+   * state (a database) starts from its seed every time instead of from the previous run (WP-ADR-030).
+   */
+  recreate?: boolean;
 }
 
 export type VerificationLevel = 'MACHINE_VERIFIED' | 'ARTIFACT_VERIFIED' | 'OPERATOR_ATTESTED' | 'UNVERIFIED';

@@ -1,6 +1,7 @@
 // Pilot 2: Murano V3 inventario. The harness works on its OWN clone of the developer's repository
 // (WP-ADR-019): the working copy in Desktop\AmbienteErpIA is only read, never written, and nothing
-// goes to GitLab. QA is a smoke run without any database setting (WP-ADR-020).
+// goes to GitLab. QA runs against the environment's own disposable MySQL and Redis, on a network
+// without egress (WP-ADR-030, which replaced the smoke-only environment of WP-ADR-020).
 import fs from 'node:fs';
 import path from 'node:path';
 import { REPO_ROOT } from './config.ts';
@@ -44,6 +45,17 @@ const SETUP: SetupCommand[] = [
 const TYPECHECK: Check = { command: 'node', args: ['node_modules/typescript/bin/tsc', '--noEmit'] };
 const JEST: Check = { command: 'node', args: ['node_modules/jest/bin/jest.js', '--no-coverage'], kind: 'jest-baseline', acceptsPaths: true };
 const FORBIDDEN_ZONES = ['src/middlewares/**', 'src/globals/**', 'src/connections/**'];
+
+// Harness files copied into the build checkout of the QA environment. .harness-db is the build
+// context of its MySQL image: the init scripts run in name order (schema, users, seed).
+const QA_OVERLAY: Record<string, string> = {
+  'compose.qa.yaml': 'profiles/mv3-inventario/compose.qa.yaml',
+  '.harness.Dockerfile': 'profiles/mv3-inventario/Dockerfile',
+  '.harness-db/Dockerfile': 'profiles/mv3-inventario/db/Dockerfile',
+  '.harness-db/01-schema.sql': 'profiles/mv3-inventario/db/01-schema.sql',
+  '.harness-db/02-users.sql': 'profiles/mv3-inventario/db/02-users.sql',
+  '.harness-db/03-seed.sql': 'profiles/mv3-inventario/db/03-seed.sql',
+};
 
 function ensureNpmrc(dataDir: string): void {
   const file = path.join(dataDir, 'npm', 'npmrc');
@@ -133,9 +145,10 @@ export async function addMuranoInventario(db: Queryable, dataDir: string, source
         readyTimeoutSeconds: 300,
         verification: 'image-label',
         service: 'app',
-        overlay: { 'compose.qa.yaml': 'profiles/mv3-inventario/compose.qa.yaml', '.harness.Dockerfile': 'profiles/mv3-inventario/Dockerfile' },
+        overlay: QA_OVERLAY,
         buildSecrets: ['NPM_TOKEN'],
         deployTimeoutMinutes: 30,
+        recreate: true,
       },
       // No version endpoint in this service: the image label is the strongest proof available, enough up to R2.
       minimumLevel: { R0: 'ARTIFACT_VERIFIED', R1: 'ARTIFACT_VERIFIED', R2: 'ARTIFACT_VERIFIED', R3: 'MACHINE_VERIFIED' },
