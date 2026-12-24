@@ -11,16 +11,17 @@ import { markStopped, registerWorker, setCurrentItem, stopRequested, touchWorker
 import { expireLeases, expireLeasesOfHolder, recoverLease, type Lease } from './leases.ts';
 import { setResourceStatus } from './qa/resources.ts';
 import { actorOf, type HandlerContext } from './handlers/context.ts';
+import { handleDelivery } from './handlers/delivery.ts';
 import { handleDev } from './handlers/dev.ts';
 import { handleQa } from './handlers/qa.ts';
 import { handleReview } from './handlers/review.ts';
 import { handleSpec } from './handlers/spec.ts';
 
 export const WORKER_CAPABILITIES = ['provider:anthropic', 'git', 'docker'];
-export const WORKER_POOLS = ['spec', 'dev', 'review', 'qa'];
+export const WORKER_POOLS = ['spec', 'dev', 'review', 'qa', 'delivery'];
 
 type Handler = (ctx: HandlerContext, item: WorkItem, lease: Lease) => Promise<void>;
-const HANDLERS: Partial<Record<WorkItem['type'], Handler>> = { spec: handleSpec, dev: handleDev, rework: handleDev, review: handleReview, qa: handleQa };
+const HANDLERS: Partial<Record<WorkItem['type'], Handler>> = { spec: handleSpec, dev: handleDev, rework: handleDev, review: handleReview, qa: handleQa, delivery: handleDelivery };
 
 export interface WorkerOptions {
   pools: string[];

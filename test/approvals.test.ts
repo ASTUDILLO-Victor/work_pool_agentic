@@ -74,7 +74,7 @@ describe('approvals', () => {
     assert.equal((await verifyChain(pool)).ok, true);
   });
 
-  test('on a base branch that mirrors a team branch, approving prints no local merge (WP-ADR-032)', async () => {
+  test('on a base branch that mirrors a team branch, approving queues a delivery instead of a local merge (WP-ADR-032)', async () => {
     project.cleanup();
     project = await makeProject(pool, 'demo', { upstream: { source: 'C:/team/inventario', ref: 'refs/remotes/origin/development' } });
     const subject = changeOnBranch('wp/M');
@@ -83,7 +83,7 @@ describe('approvals', () => {
     const result = await decideApproval(pool, 'AP-1', 'approved', person, undefined, new Date());
     assert.equal(result.item.verdict, 'PASSED');
     assert.equal(result.mergeCommand, null);
-    assert.ok(result.notices.some((notice) => /Nothing is merged locally: the base branch mirrors refs\/remotes\/origin\/development/.test(notice)));
+    assert.equal((await getWorkItem(pool, result.queued[0]?.id ?? ''))?.type, 'delivery');
     assert.equal(git(project.repo, 'rev-parse', 'main'), subject.base);
   });
 

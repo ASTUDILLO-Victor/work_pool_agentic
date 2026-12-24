@@ -64,16 +64,58 @@ export function specTaskOf(item: WorkItem): SpecTask | null {
   return (item.envelope.spec_task as SpecTask | undefined) ?? null;
 }
 
+/** What a delivery item replays (WP-ADR-032): the commits of an approved chain that the base branch lacks. */
+export interface DeliveryRequest {
+  /** The approval of the change. */
+  approval_id: string;
+  /** Approved head of the chain. */
+  commit: string;
+  /** Where the chain started: what is reachable from here is not part of the change. */
+  chain_base: string;
+  /** Head of the base branch when the delivery was queued; the handler replays on the head it finds. */
+  queued_on: string;
+}
+
+export function deliveryRequestOf(item: WorkItem): DeliveryRequest | null {
+  return (item.envelope.delivers as DeliveryRequest | undefined) ?? null;
+}
+
+/**
+ * A change on its way to the team (WP-ADR-032): replayed onto the mirrored base branch as `branch`,
+ * which a person pushes to `push_url` as a draft merge request into `target`.
+ */
+export interface Delivery {
+  approval_id: string;
+  branch: string;
+  target: string;
+  /** Head of the base branch the change was replayed on. */
+  base: string;
+  /** Where the person pushes; never carries credentials. */
+  push_url: string;
+  title: string;
+  /** Each commit of the chain and the commit it became on the base. */
+  replayed: Array<{ from: string; to: string }>;
+  /** Head of the team's branch at delivery time, when the mirror was already behind it. */
+  upstream_ahead: string | null;
+}
+
+export function deliveryOf(item: WorkItem): Delivery | null {
+  return (item.envelope.delivery as Delivery | undefined) ?? null;
+}
+
 function child(parent: WorkItem, now: Date, type: WorkItemEnvelope['type'], pool: string, fields: Partial<WorkItemEnvelope>): WorkItemEnvelope {
   const contract = contractOf(parent);
   const reopened = reopenedOf(parent);
   const specTask = specTaskOf(parent);
+  const delivery = deliveryOf(parent);
   return {
     ...(contract.length > 0 ? { contract } : {}),
     // Reopened baseline test files stay reopened down the chain, so reviewer and rework see them (WP-ADR-022).
     ...(reopened.length > 0 ? { reopened } : {}),
     // The acceptance scenarios travel with the change to its review, rework, QA and approval (WP-ADR-028).
     ...(specTask ? { spec_task: specTask } : {}),
+    // A delivery reaches its QA and its push approval, never a rework: a rework is a new change, delivered again once approved.
+    ...(delivery && (type === 'qa' || type === 'approval') ? { delivery } : {}),
     id: newItemId(now),
     type,
     pool,
@@ -126,6 +168,18 @@ export function qaItem(parent: WorkItem, project: Project, subject: Subject, now
     subject,
     // QA does not run them, but a QA failure hands them to its rework, which cannot be admitted without checks.
     checks: parent.envelope.checks,
+  });
+}
+
+/** Delivery of an approved change of a project whose base branch mirrors a team's branch (WP-ADR-032). */
+export function deliveryItem(approval: WorkItem, request: DeliveryRequest, now: Date): WorkItemEnvelope {
+  return child(approval, now, 'delivery', 'delivery', {
+    // Once per approved change and base: a newer base allows another delivery of the same change.
+    idempotency_key: `${approval.id}:delivery:${request.queued_on}`,
+    inputs: [{ kind: 'approval', id: approval.id, commit: request.commit }],
+    requires: ['git'],
+    deliverable: { kind: 'delivery' },
+    delivers: request,
   });
 }
 

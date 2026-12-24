@@ -3,7 +3,7 @@ import type { Pool, Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import { acquireLease, recoverLease, LeaseStateError, StaleFencingTokenError, type Lease } from './leases.ts';
 
-export const WORK_ITEM_TYPES = ['spec', 'dev', 'review', 'qa', 'deploy_request', 'approval', 'rework', 'maintenance'] as const;
+export const WORK_ITEM_TYPES = ['spec', 'dev', 'review', 'qa', 'deploy_request', 'approval', 'rework', 'maintenance', 'delivery'] as const;
 export type WorkItemType = (typeof WORK_ITEM_TYPES)[number];
 export const RISKS = ['R0', 'R1', 'R2', 'R3'] as const;
 export type Risk = (typeof RISKS)[number];

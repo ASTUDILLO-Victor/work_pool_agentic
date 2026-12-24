@@ -1,10 +1,13 @@
 // Approvals bound to a hash (WORK-POOL-AGENT.md section 9, M8): a decision covers exactly the
 // commit and diff that were reviewed and tested. If the branch moved or the diff changed since,
 // the approval is refused as stale. Merging stays a human action (A5): the harness only prints it.
+// On a project whose base branch mirrors a team's branch, approving a change queues its delivery,
+// and approving the delivery (A4) gives the person the push to run (WP-ADR-032).
 import type { Pool, Queryable } from './db/pool.ts';
+import { planDelivery, pushCommand, type PushCommand } from './delivery.ts';
 import { canonicalJson, emit, tx, type Actor } from './events.ts';
 import { branchExists, diffText, git, headSha, sha256 } from './git.ts';
-import { specRevisionItem, specTaskItem, specTaskOf, type Subject } from './handlers/followups.ts';
+import { deliveryOf, specRevisionItem, specTaskItem, specTaskOf, type Subject } from './handlers/followups.ts';
 import { requireProject } from './projects.ts';
 import { closeHumanItem, getWorkItem, submit, type WorkItem, type WorkItemEnvelope } from './queue.ts';
 import type { SpecPlan } from './spec/plan.ts';
@@ -47,7 +50,9 @@ export interface DecisionResult {
   item: WorkItem;
   subjectHash: string | null;
   mergeCommand: string | null;
-  /** Items the decision queued: the next item of an approved specification, or a revision of it (WP-ADR-028). */
+  /** For an approved delivery: the push the person runs with their own credentials (WP-ADR-032). */
+  push: PushCommand | null;
+  /** Items the decision queued: the next item of an approved specification or a revision of it (WP-ADR-028), a delivery (WP-ADR-032). */
   queued: Array<{ id: string; description: string }>;
   notices: string[];
 }
@@ -61,6 +66,8 @@ const approvesSpec = (item: WorkItem): boolean => item.envelope.approves === 'sp
  */
 async function followUpOf(db: Queryable, item: WorkItem, decision: 'approved' | 'rejected', subject: Subject | null, note: string | undefined, revise: boolean, now: Date): Promise<{ envelope: WorkItemEnvelope | null; description: string; notice: string | null }> {
   const none = (notice: string | null = null) => ({ envelope: null, description: '', notice });
+  // A push approval carries the spec task of its change, but the specification already moved on when the change was approved.
+  if (deliveryOf(item)) return none();
   const task = specTaskOf(item);
   if (decision === 'rejected') {
     if (task && task.index + 1 < task.total) return none(`Items ${task.index + 2} to ${task.total} of the spec "${task.change}" were not queued.`);
@@ -109,7 +116,7 @@ export async function decideApproval(
   }
   const subjectHash = subject ? sha256(canonicalJson({ subject, policy: APPROVAL_POLICY_VERSION })) : null;
 
-  const { closed, queued, notices } = await tx(db, async (client) => {
+  const { closed, queued, notices, project } = await tx(db, async (client) => {
     await client.query(
       'INSERT INTO approvals (work_item_id, decision, subject, subject_hash, decided_by, decided_at, note) VALUES ($1, $2, $3, $4, $5, $6, $7)',
       [itemId, decision, subject ?? {}, subjectHash ?? '', actor.id, now, note ?? null],
@@ -119,23 +126,35 @@ export async function decideApproval(
     // In the same transaction: a decision and what it starts are recorded together or not at all.
     const followUp = await followUpOf(client, item, decision, subject, note, revise, now);
     if (followUp.envelope) await submit(client, followUp.envelope, now, actor);
-    return {
-      closed: done,
-      queued: followUp.envelope ? [{ id: followUp.envelope.id, description: followUp.description }] : [],
-      notices: followUp.notice ? [followUp.notice] : [],
-    };
+    const queued = followUp.envelope ? [{ id: followUp.envelope.id, description: followUp.description }] : [];
+    const notices = followUp.notice ? [followUp.notice] : [];
+
+    // A base branch that mirrors a team's branch never takes a local merge: the change is delivered (WP-ADR-032).
+    const project = await requireProject(client, item.projectId);
+    if (decision === 'approved' && subject && project.profile.upstream && !deliveryOf(item)) {
+      const plan = await planDelivery(client, item, project, now);
+      if ('problem' in plan) {
+        notices.push(`Nothing is merged locally (WP-ADR-032) and nothing is delivered now: ${plan.problem}.`);
+      } else {
+        await submit(client, plan.envelope, now, actor);
+        const target = project.profile.defaultBranch;
+        queued.push({ id: plan.envelope.id, description: `delivery to ${target}: the change is replayed on ${target} and checked${project.profile.qa ? ' and tested' : ''} again; then you approve the push` });
+      }
+    }
+    return { closed: done, queued, notices, project };
   });
 
-  // Forward slashes: git accepts them on Windows, and the line then works in bash, PowerShell and cmd alike.
-  // A specification is not merged on its own: it reaches the default branch with the items built on it.
-  // A base branch that mirrors a team's branch never takes a local merge (WP-ADR-032).
   let mergeCommand: string | null = null;
-  if (decision === 'approved' && subject && !approvesSpec(item)) {
-    const upstream = (await requireProject(db, item.projectId)).profile.upstream;
-    if (upstream) notices.push(`Nothing is merged locally: the base branch mirrors ${upstream.ref} of ${upstream.source}. The change reaches the team as a delivery branch that a person pushes (WP-ADR-032).`);
-    else mergeCommand = `git -C "${subject.repo.replace(/\\/g, '/')}" merge --no-ff ${subject.branch}`;
+  let push: PushCommand | null = null;
+  const delivery = deliveryOf(item);
+  if (decision === 'approved' && subject && delivery) {
+    push = pushCommand(subject.repo, delivery, subject.commit, String(item.envelope.note ?? ''));
+  } else if (decision === 'approved' && subject && !approvesSpec(item) && !project.profile.upstream) {
+    // Forward slashes: git accepts them on Windows, and the line then works in bash, PowerShell and cmd alike.
+    // A specification is not merged on its own: it reaches the default branch with the items built on it.
+    mergeCommand = `git -C "${subject.repo.replace(/\\/g, '/')}" merge --no-ff ${subject.branch}`;
   }
-  return { item: closed, subjectHash, mergeCommand, queued, notices };
+  return { item: closed, subjectHash, mergeCommand, push, queued, notices };
 }
 
 /** Base for a change submitted straight to QA: where its branch left the default branch. */

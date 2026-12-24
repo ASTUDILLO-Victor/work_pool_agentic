@@ -42,7 +42,7 @@ npm run harness -- submit dev --project demo-app --goal "Agregar GET /api/word-c
 npm run harness -- worker --until-idle      # procesa hasta que solo queda la persona
 npm run harness -- status <id>              # la cadena completa, con veredictos y motivos
 npm run harness -- inbox                    # aprobaciones pendientes
-npm run harness -- approve <id>             # imprime el merge; lo ejecuta la persona
+npm run harness -- approve <id>             # imprime el merge; lo ejecuta la persona (con espejo: entrega, WP-ADR-032)
 npm run harness -- reject <id> --note "..."
 npm run harness -- project refresh <id>     # después del merge: el ambiente de QA restaura al nuevo head
 ```
@@ -146,7 +146,7 @@ npm run harness -- project add mv3-inventario --source <ruta a la copia de inven
 npm run harness -- submit dev --project mv3-inventario --risk R0 --allow <archivos> --goal "..."
 ```
 
-- `project add` clona la copia del desarrollador en el directorio de datos (o actualiza `development` con `pull --ff-only`) y solo la lee (WP-ADR-019). Instala con `npm ci`, registra las pruebas que ya fallan en `development` y da de alta el ambiente `qa-mv3-inventario`. Repetirlo refresca el clon y la línea base.
+- `project add` mantiene un clon propio en el directorio de datos y solo lee la copia del desarrollador (WP-ADR-019). La rama `development` del clon es un espejo de la de GitLab (WP-ADR-032): por ahora se lee de `refs/remotes/origin/development` de esa copia, sin hacer fetch en ella, y solo avanza por fast-forward. `--reset-base` reemplaza una rama con commits locales y deja su head anterior en una etiqueta. Después instala con `npm ci`, registra las pruebas que ya fallan en `development` y da de alta el ambiente `qa-mv3-inventario`. Repetirlo refresca el espejo y la línea base.
 - **Checks:** `tsc --noEmit` y Jest contra la línea base. Un cambio pasa si no agrega fallas nuevas. Los archivos de las pruebas que ya fallan quedan cerrados a escritura, igual que `src/middlewares`, `src/globals` y `src/connections`. Un diff de más de 400 líneas es FAILED.
 - **QA con base propia (WP-ADR-030, reemplaza al QA de humo de WP-ADR-020):** `profiles/mv3-inventario/compose.qa.yaml` levanta la app junto con MySQL 8.0 y Redis propios, en una red sin salida. El puerto lo publica un relé TCP con IP fija.
   - **La base:** se arma con `profiles/mv3-inventario/db/`: `01-schema.sql`, `02-users.sql` (`qa_inv` escribe, `qa_inv_con` solo lee) y `03-seed.sql`. Vive en tmpfs y el ambiente se recrea en cada despliegue, así que cada QA parte de la semilla.
@@ -162,6 +162,25 @@ npm run harness -- submit dev --project mv3-inventario --risk R0 --allow <archiv
 - `--deny` suma a las zonas cerradas del perfil; nunca las reemplaza.
 - `--reopen <archivo>` reabre, para ese item, un archivo de pruebas que ya falla en `development` (WP-ADR-022). Sus pruebas pasan a ser obligatorias, y el Harness compara sus aserciones con la base: si hay menos, o más pruebas saltadas o enfocadas, la verificación es FAILED. Lo mismo vale para cualquier `*.spec.ts` existente que el agente modifique.
 - El check de Jest acepta rutas (WP-ADR-023): el agente y el revisor pueden correr `node node_modules/jest/bin/jest.js --no-coverage <ruta>` sobre archivos o carpetas del worktree, nunca con opciones.
+
+### Entrega al equipo (WP-ADR-032)
+
+En un proyecto con espejo, aprobar un cambio no imprime un merge: encola su entrega.
+
+```
+npm run harness -- approve <id>                 # encola la entrega del cambio
+npm run harness -- worker --until-idle          # la entrega, su QA y la aprobación del push
+npm run harness -- approve <id del push>        # A4: imprime el push; lo ejecuta la persona
+npm run harness -- delivery verify <id del push>
+npm run harness -- deliver <id>                 # un cambio aprobado antes de WP-ADR-032, o sobre una base nueva
+```
+
+- **La entrega** (item `delivery`, sin modelo) crea `harness/<id>` desde el head del espejo y reaplica los commits de la cadena aprobada que la base no tiene, sin `openspec/`, con su mensaje y su autor. Corre los checks del perfil, con la línea base de esa base, y pasa a QA.
+- **Un conflicto o un check que falla** genera un retrabajo en el pool `dev` sobre la base nueva, con el diff aprobado entre los hallazgos. Un cambio que la base ya tiene no se entrega.
+- **La excepción son los cambios que dependen de otros:** si la cadena se armó sobre cambios aprobados que la base todavía no tiene (por ejemplo, merges locales de antes de WP-ADR-032), la entrega queda `BLOCKED` con la lista de esos cambios y no genera retrabajo. Cuando se mergean en GitLab, se refresca el espejo con `project add` y se vuelve a correr `deliver <id>`.
+- **Una spec** se entrega entera con su último item.
+- **La aprobación del push** queda atada al SHA de `harness/<id>`. El comando sube ese SHA exacto con push options de GitLab: crea un MR en borrador hacia `development`, con título y descripción. El Harness no tiene ninguna credencial de escritura: el push lo hace la persona.
+- **`delivery verify`** lee la rama en el origen del espejo y registra si coincide con lo aprobado (`delivery.verified`) o si hay otra cosa (`delivery.flagged`). Mientras el origen sea la copia del desarrollador, la rama aparece recién cuando esa copia hace fetch. El Harness nunca hace fetch ahí.
 
 ## Seguridad de las corridas
 
@@ -192,7 +211,8 @@ npm run harness -- submit dev --project mv3-inventario --risk R0 --allow <archiv
 src/queue.ts, src/leases.ts      work items y leases con fencing
 src/events.ts                    registro de eventos encadenado por hash
 src/guard/                       guardia de política (decisión pura + hook)
-src/handlers/                    spec, dev, review, qa; veredictos y traspasos
+src/handlers/                    spec, dev, review, qa, delivery; veredictos y traspasos
+src/upstream.ts, src/delivery.ts espejo de la rama del equipo y entrega con push manual (WP-ADR-032)
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash

@@ -5,12 +5,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const IDENTITY = ['-c', 'user.name=harness', '-c', 'user.email=harness@localhost', '-c', 'core.autocrlf=false'];
+
 export function git(cwd: string, ...args: string[]): string {
-  return execFileSync(
-    'git',
-    ['-c', 'user.name=harness', '-c', 'user.email=harness@localhost', '-c', 'core.autocrlf=false', ...args],
-    { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 },
-  ).trimEnd();
+  return execFileSync('git', [...IDENTITY, ...args], { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trimEnd();
+}
+
+/**
+ * The same, as raw bytes in and out: for patches, whose last line and file encodings must survive
+ * untouched (git() trims its output and decodes it as UTF-8).
+ */
+export function gitBytes(cwd: string, args: string[], input?: Buffer): Buffer {
+  return execFileSync('git', [...IDENTITY, ...args], { cwd, windowsHide: true, input, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 });
 }
 
 const lines = (output: string): string[] => (output ? output.split(/\r?\n/).filter(Boolean) : []);

@@ -14,7 +14,8 @@ import { formatReport, runDoctor } from './doctor.ts';
 import { verifyChain, type Actor } from './events.ts';
 import { branchExists, diffText, existsAt, fileAt, filesAt, headSha, sha256 } from './git.ts';
 import type { HandlerContext } from './handlers/context.ts';
-import { newItemId, specTaskOf, type Subject } from './handlers/followups.ts';
+import { deliveryOf, newItemId, specTaskOf, type Subject } from './handlers/followups.ts';
+import { queueDelivery, verifyDelivery } from './delivery.ts';
 import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/plan.ts';
 import { expireLeases } from './leases.ts';
 import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
@@ -69,7 +70,7 @@ Work
                              pass and their assertions may not drop. Forbidden zones never open.
   submit qa --project <id> --branch <name> --goal "<what the change is meant to do>"
                              Queue QA for the head of an existing branch. The goal guides any rework.
-  worker [--once | --until-idle] [--pools spec,dev,review,qa] [--log-file <path>]
+  worker [--once | --until-idle] [--pools spec,dev,review,qa,delivery] [--log-file <path>]
                              Process items. Without a mode it keeps polling until Ctrl+C.
   worker start               Run the worker in the background, logging to <data>/logs (WP-ADR-026).
   worker stop                Ask running workers to stop after their current item.
@@ -83,6 +84,13 @@ Person
   reject <id> --note "<text>" [--delegated-to <agent>] [--revise]
                              --delegated-to records that an agent decided on the person's behalf;
                              it needs --note. --revise, on a spec: ask for a new version with the note.
+                             On a project that mirrors a team's branch (WP-ADR-032), approving a change
+                             queues its delivery: replayed on the base as harness/<id>, checked and
+                             tested again. Approving the delivery prints the push for you to run.
+  deliver <approval id>      Deliver a change approved earlier (before WP-ADR-032, or on a newer base).
+  delivery verify <approval id>
+                             Check that the pushed branch holds exactly the approved commit, as the
+                             upstream source shows it, and record the result.
 
 Move and backup (WP-ADR-025)
   backup <folder>            Dump the database and copy the data directory into a new folder there.
@@ -339,6 +347,7 @@ async function showInbox(pool: Pool): Promise<number> {
     const subject = item.envelope.subject as Subject | null;
     const plan = (item.envelope.plan ?? null) as SpecPlan | null;
     const task = specTaskOf(item);
+    const delivery = deliveryOf(item);
     console.log(`${item.id}  ${item.projectId}  ${item.createdAt.toISOString().slice(0, 19)}`);
     console.log(`  goal: ${item.envelope.goal}`);
     if (item.envelope.approves === 'spec') {
@@ -346,6 +355,10 @@ async function showInbox(pool: Pool): Promise<number> {
       plan?.items.forEach((planned, index) => console.log(`    ${index + 1}. [${planned.risk}] ${planned.goal} (may change ${planned.allow.join(', ')})`));
       if (subject) console.log(`  read it: npm run harness -- spec show ${item.id}`);
       console.log(`  ${subject ? 'approve to start item 1; ' : ''}reject with --revise --note "<changes>" for a new version`);
+    } else if (delivery && subject) {
+      console.log(`  delivery (A4): ${subject.branch} at ${subject.commit.slice(0, 12)}, ${delivery.replayed.length} commit(s) of ${delivery.approval_id} replayed on ${delivery.target} at ${delivery.base.slice(0, 12)}`);
+      console.log(`  approving prints the push to ${delivery.push_url}, as a draft merge request into ${delivery.target}`);
+      if (delivery.upstream_ahead) console.log(`  the team's branch was already at ${delivery.upstream_ahead.slice(0, 12)} when this was built`);
     } else {
       if (task) console.log(`  spec: ${task.change}, item ${task.index + 1} of ${task.total}${task.index + 1 < task.total ? '; approving it starts the next item' : ''}`);
       if (subject) console.log(`  change: ${subject.branch} at ${subject.commit.slice(0, 12)} (base ${subject.base.slice(0, 12)})`);
@@ -364,9 +377,46 @@ async function decide(pool: Pool, args: string[], decision: 'approved' | 'reject
   const result = await decideApproval(pool, id, decision, decider(option(args, '--delegated-to'), note, os.userInfo().username), note, new Date(), { revise: args.includes('--revise') });
   console.log(`${id}: ${decision}${result.subjectHash ? ` (subject ${result.subjectHash.slice(0, 12)})` : ''}.`);
   if (result.mergeCommand) console.log(`The harness does not merge. To merge, run:\n  ${result.mergeCommand}`);
+  if (result.push) {
+    console.log(`The harness does not push. To deliver it as a draft merge request, run with your own credentials:\n  ${result.push.line}`);
+    console.log(`Then check it: npm run harness -- delivery verify ${id}`);
+  }
   for (const queued of result.queued) console.log(`Queued ${queued.id}: ${queued.description}`);
   for (const notice of result.notices) console.log(notice);
   return 0;
+}
+
+async function deliver(pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id) throw new Error('deliver needs the id of an approved change.');
+  const queued = await queueDelivery(pool, id, new Date(), person());
+  if (!queued.created) console.log(`${id} already has a delivery on ${queued.target} at ${queued.base.slice(0, 12)}: ${queued.id} (${queued.status}). Another one needs a newer base: refresh the mirror first.`);
+  else console.log(`Queued ${queued.id}: delivery of ${id} on ${queued.target} at ${queued.base.slice(0, 12)}. Run: npm run harness -- worker --until-idle`);
+  return 0;
+}
+
+async function deliveryVerify(pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id) throw new Error('delivery verify needs the id of a push approval.');
+  const check = await verifyDelivery(pool, id, new Date(), person());
+  const where = `${check.ref} of ${check.source}`;
+  switch (check.outcome) {
+    case 'pushed':
+      console.log(`${check.branch} holds the approved commit ${check.expected.slice(0, 12)} (${where}). Recorded.`);
+      return 0;
+    case 'absent':
+      console.log(`${check.branch} is not in ${where} yet.`);
+      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(check.source)) console.log('That copy shows the team server as of its last fetch, and the harness never fetches there: fetch in it, then verify again.');
+      return 1;
+    case 'mismatch':
+      console.log(`FLAGGED: ${check.branch} holds ${check.found!.slice(0, 12)}, not the approved ${check.expected.slice(0, 12)} (${where}). Recorded.`);
+      return 1;
+    case 'unapproved':
+      console.log(`FLAGGED: ${check.branch} was pushed but its push approval ${id} is not approved (${where}). Recorded.`);
+      return 1;
+    default:
+      return 1;
+  }
 }
 
 async function restore(config: HarnessConfig, backupDir: string): Promise<number> {
@@ -618,6 +668,11 @@ async function main(argv: string[]): Promise<number> {
       return withPool(config, (pool) => decide(pool, argv.slice(1), 'approved'));
     case 'reject':
       return withPool(config, (pool) => decide(pool, argv.slice(1), 'rejected'));
+    case 'deliver':
+      return withPool(config, (pool) => deliver(pool, argv.slice(1)));
+    case 'delivery':
+      if (sub === 'verify') return withPool(config, (pool) => deliveryVerify(pool, rest));
+      break;
     case 'backup':
       if (sub === 'verify' && rest[0]) {
         const problems = verifyBackup(path.resolve(rest[0]));

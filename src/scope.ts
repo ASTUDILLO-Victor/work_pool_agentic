@@ -15,6 +15,14 @@ export interface ReopenedScope {
 
 const failuresOf = (check: Check, file: string): string[] => (check.baseline ?? []).filter((failure) => failure.startsWith(`${file} > `));
 
+/** The checks with the baseline failures of these test files removed: their tests must pass. */
+export function withoutBaselineOf(checks: Check[], files: string[]): Check[] {
+  if (files.length === 0) return checks;
+  return checks.map((check) =>
+    check.kind === 'jest-baseline' ? { ...check, baseline: (check.baseline ?? []).filter((failure) => !files.some((file) => failure.startsWith(`${file} > `))) } : check,
+  );
+}
+
 /**
  * Only files with failing tests in the profile's baseline can be reopened, and only their exact entry in
  * the deny list is lifted: a forbidden zone that also covers the file keeps it closed.
@@ -33,8 +41,5 @@ export function reopenFiles(dev: ProjectProfile['dev'], allow: string[], files: 
     if (matchesAny(file, deny)) throw new ReopenError(`${file} is inside a forbidden zone (${deny.filter((p) => matchesAny(file, [p])).join(', ')}) and cannot be reopened.`);
   }
   const extraAllow = reopened.filter((file) => !matchesAny(file, allow));
-  const checks = dev.checks.map((check) =>
-    check.kind === 'jest-baseline' ? { ...check, baseline: (check.baseline ?? []).filter((failure) => !reopened.some((file) => failure.startsWith(`${file} > `))) } : check,
-  );
-  return { scope: { allow: [...allow, ...extraAllow], deny }, checks, reopened };
+  return { scope: { allow: [...allow, ...extraAllow], deny }, checks: withoutBaselineOf(dev.checks, reopened), reopened };
 }
