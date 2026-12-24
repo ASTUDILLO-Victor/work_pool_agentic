@@ -7,8 +7,35 @@ import path from 'node:path';
 
 const IDENTITY = ['-c', 'user.name=harness', '-c', 'user.email=harness@localhost', '-c', 'core.autocrlf=false'];
 
+/**
+ * Git does not wait for a lock another process holds: it fails at once. Several workers share each
+ * repository (worktrees, branches, packed refs, a background gc), so that failure is expected and
+ * transient. A command that fails on a lock changed nothing, so it can run again.
+ */
+export function isLockContention(stderr: string): boolean {
+  return /\.lock'?: File exists|Another git process seems to be running/i.test(stderr);
+}
+
+const LOCK_ATTEMPTS = 6;
+const sleepSync = (ms: number): void => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+
+/** Runs a git command again, after 0.25 s, 0.5 s, ... up to about 8 s in all, while another process holds one of its locks. */
+function retryOnLock<T>(run: () => T): T {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return run();
+    } catch (error) {
+      const stderr = `${String((error as { stderr?: unknown }).stderr ?? '')}\n${(error as Error).message}`;
+      if (attempt >= LOCK_ATTEMPTS || !isLockContention(stderr)) throw error;
+      sleepSync(250 * 2 ** (attempt - 1));
+    }
+  }
+}
+
 export function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', [...IDENTITY, ...args], { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trimEnd();
+  return retryOnLock(() => execFileSync('git', [...IDENTITY, ...args], { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 })).trimEnd();
 }
 
 /**
@@ -16,7 +43,7 @@ export function git(cwd: string, ...args: string[]): string {
  * untouched (git() trims its output and decodes it as UTF-8).
  */
 export function gitBytes(cwd: string, args: string[], input?: Buffer): Buffer {
-  return execFileSync('git', [...IDENTITY, ...args], { cwd, windowsHide: true, input, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 });
+  return retryOnLock(() => execFileSync('git', [...IDENTITY, ...args], { cwd, windowsHide: true, input, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 }));
 }
 
 const lines = (output: string): string[] => (output ? output.split(/\r?\n/).filter(Boolean) : []);

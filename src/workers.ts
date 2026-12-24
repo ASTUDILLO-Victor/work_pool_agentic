@@ -3,6 +3,15 @@
 // this table only makes that instance visible and stoppable.
 import type { Queryable } from './db/pool.ts';
 
+/**
+ * The ids `worker start` launches (WP-ADR-035): the base id alone, or base-1 ... base-N. A restart
+ * reuses the same ids, so each one recovers what its own previous instance left.
+ */
+export function workerIds(base: string, count: number): string[] {
+  if (!Number.isInteger(count) || count < 1 || count > 8) throw new Error('--count is a whole number from 1 to 8.');
+  return count === 1 ? [base] : Array.from({ length: count }, (_, index) => `${base}-${index + 1}`);
+}
+
 /** Seen within this window and not stopped: alive. Three missed heartbeats of 30 s. */
 export const ALIVE_WINDOW_MS = 90_000;
 

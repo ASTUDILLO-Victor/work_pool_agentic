@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import pg from 'pg';
 import type { Queryable } from './db/pool.ts';
 
 export interface Notification {
@@ -147,8 +148,27 @@ const CURSOR = 'default';
  * cursor stays before that event and it is sent again on the next call. An optional channel that
  * fails is reported but does not hold the cursor: a desktop that blocks toasts must not freeze the
  * record.
+ *
+ * With several workers, one delivers at a time: the others find the lock taken and leave the events to
+ * it, so nothing is sent twice. The lock is held by a session, and released when it ends.
  */
 export async function deliverPending(db: Queryable, notifiers: Notifier[], now: Date, pageSize = 200): Promise<{ sent: number; failures: string[] }> {
+  if (!(db instanceof pg.Pool)) return deliverFrom(db, notifiers, now, pageSize);
+  const client = await db.connect();
+  try {
+    const { rows } = await client.query<{ ok: boolean }>("SELECT pg_try_advisory_lock(hashtext('harness:notifier')) AS ok");
+    if (!rows[0]?.ok) return { sent: 0, failures: [] };
+    try {
+      return await deliverFrom(client, notifiers, now, pageSize);
+    } finally {
+      await client.query("SELECT pg_advisory_unlock(hashtext('harness:notifier'))");
+    }
+  } finally {
+    client.release();
+  }
+}
+
+async function deliverFrom(db: Queryable, notifiers: Notifier[], now: Date, pageSize: number): Promise<{ sent: number; failures: string[] }> {
   const cursor = await db.query<{ last_seq: string }>('SELECT last_seq FROM notifier_cursor WHERE id = $1', [CURSOR]);
   if (!cursor.rows[0]) {
     await db.query("INSERT INTO notifier_cursor (id, last_seq, updated_at) VALUES ($1, (SELECT coalesce(max(seq), 0) FROM events), $2) ON CONFLICT (id) DO NOTHING", [CURSOR, now]);

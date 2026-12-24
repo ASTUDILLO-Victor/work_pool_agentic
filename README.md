@@ -173,11 +173,23 @@ Después saca el plan del repositorio y hace commit de la spec en `wp/<id>`. La 
 ## Operación continua y avisos (WP-ADR-026 y 027)
 
 ```
-npm run harness -- worker start     # en segundo plano; log en <datos>/logs/worker-<fecha>.log
-npm run harness -- worker status    # vivo o detenido, item actual, procesados, avisos leídos
-npm run harness -- worker stop      # termina el item en curso y se detiene
-npm run harness -- notify test      # aviso de prueba por los canales configurados
+npm run harness -- worker start                # en segundo plano; log en <datos>/logs/<id>-<fecha>.log
+npm run harness -- worker start --count 3      # tres workers: <id>-1, <id>-2 y <id>-3 (WP-ADR-035)
+npm run harness -- worker status               # vivo o detenido, item actual, procesados, avisos leídos
+npm run harness -- worker stop [--id <id>]     # todos, o solo ese, terminan el item en curso y se detienen
+npm run harness -- notify test                 # aviso de prueba por los canales configurados
 ```
+
+**Varios workers (WP-ADR-035).** Toman items en paralelo de las mismas colas, y nunca el mismo item dos veces.
+- **Identidad:** cada uno tiene su id, que es el de su lock, sus leases y su log. El id base es `HARNESS_WORKER_ID` o `<host>-worker`, y `--id` lo cambia. Al reiniciar se reusan los mismos ids, así que cada worker recupera lo que dejó su instancia anterior.
+- **Pools distintos:** se arranca cada grupo con su `--id` y sus `--pools`. Por ejemplo, `worker start --count 2 --id dev --pools spec,dev,review` y `worker start --id qa --pools qa,delivery`.
+- **Lo que comparten está protegido:**
+  - git reintenta cuando otro proceso tiene uno de sus locks;
+  - el ambiente de QA lo toma uno solo, y el otro devuelve su item a la cola sin contar el intento;
+  - las dependencias de k0lmena se instalan una sola vez por lockfile;
+  - los avisos los manda un solo worker a la vez;
+  - la cadena de eventos ya estaba serializada.
+- **Costo:** cada worker puede tener una corrida de Opus en curso, así que con N workers el gasto por hora puede ser N veces mayor.
 
 - Con el worker corriendo, alcanza con `submit`: el worker toma el item en segundos. Te avisa en estos casos:
   - algo llega a la bandeja, sea una aprobación o un pedido de despliegue;

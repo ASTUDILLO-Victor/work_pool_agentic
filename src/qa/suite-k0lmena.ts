@@ -235,24 +235,67 @@ export class K0lmenaSuiteAdapter implements SuiteAdapter {
     const target = path.join(this.cacheDir, key);
     const modules = path.join(target, 'node_modules');
     // The marker alone is not enough: a copy of the cache without node_modules would still carry it.
-    if (fs.existsSync(path.join(target, INSTALLED)) && fs.existsSync(path.join(modules, ...CUCUMBER_BIN))) return { modules };
+    const complete = () => fs.existsSync(path.join(target, INSTALLED)) && fs.existsSync(path.join(modules, ...CUCUMBER_BIN));
+    if (complete()) return { modules };
 
-    // Installed aside and renamed when complete, so a half installation is never used.
-    const staging = `${target}.installing-${process.pid}`;
-    fs.rmSync(staging, { recursive: true, force: true });
-    fs.mkdirSync(staging, { recursive: true });
-    for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(engine, file), path.join(staging, file));
-    const { file, args } = resolveCommand('npm', ['ci', '--no-audit', '--no-fund']);
-    // Browsers are a capability of the worker (section 5), not something each install downloads.
-    const result = await runProcess(file, args, { cwd: staging, timeoutMs: 30 * 60_000, env: { ...checkEnvironment(), PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' } });
-    if (result.exitCode !== 0) {
+    // One installation per lockfile, even with several workers: the others wait for it. An installation
+    // in use is never replaced, because only the lock holder writes the target, and only when it is incomplete.
+    fs.mkdirSync(this.cacheDir, { recursive: true });
+    const lock = await acquireInstallLock(`${target}.lock`, complete);
+    if (lock === 'installed') return { modules };
+    if (lock === 'timeout') return { error: 'another worker has been installing the k0lmena engine for too long', output: '' };
+    try {
+      if (complete()) return { modules };
+      // Installed aside and renamed when complete, so a half installation is never used.
+      const staging = `${target}.installing-${process.pid}`;
       fs.rmSync(staging, { recursive: true, force: true });
-      return { error: `npm ci of the k0lmena engine ${result.timedOut ? 'timed out' : `exited with ${result.exitCode}`}`, output: tail(`${result.stdout}\n${result.stderr}`) };
+      fs.mkdirSync(staging, { recursive: true });
+      for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(engine, file), path.join(staging, file));
+      const { file, args } = resolveCommand('npm', ['ci', '--no-audit', '--no-fund']);
+      // Browsers are a capability of the worker (section 5), not something each install downloads.
+      const result = await runProcess(file, args, { cwd: staging, timeoutMs: INSTALL_TIMEOUT_MS, env: { ...checkEnvironment(), PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' } });
+      if (result.exitCode !== 0) {
+        fs.rmSync(staging, { recursive: true, force: true });
+        return { error: `npm ci of the k0lmena engine ${result.timedOut ? 'timed out' : `exited with ${result.exitCode}`}`, output: tail(`${result.stdout}\n${result.stderr}`) };
+      }
+      fs.writeFileSync(path.join(staging, INSTALLED), `${platform}\n${new Date().toISOString()}\n`);
+      fs.rmSync(target, { recursive: true, force: true });
+      fs.renameSync(staging, target);
+      return { modules };
+    } finally {
+      fs.rmSync(`${target}.lock`, { recursive: true, force: true });
     }
-    fs.writeFileSync(path.join(staging, INSTALLED), `${platform}\n${new Date().toISOString()}\n`);
-    fs.rmSync(target, { recursive: true, force: true });
-    fs.renameSync(staging, target);
-    return { modules };
+  }
+}
+
+const INSTALL_TIMEOUT_MS = 30 * 60_000;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Takes the install lock of one lockfile: a directory, since creating one is atomic. Returns
+ * 'installed' when another worker finished meanwhile. A lock older than an installation can last
+ * belongs to a worker that died while installing, and is taken over.
+ */
+export async function acquireInstallLock(lock: string, installed: () => boolean, pollMs = 2000): Promise<'acquired' | 'installed' | 'timeout'> {
+  const deadline = Date.now() + INSTALL_TIMEOUT_MS + 5 * 60_000;
+  for (;;) {
+    if (installed()) return 'installed';
+    try {
+      fs.mkdirSync(lock);
+      return 'acquired';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    try {
+      if (Date.now() - fs.statSync(lock).mtimeMs > INSTALL_TIMEOUT_MS + 60_000) {
+        fs.rmSync(lock, { recursive: true, force: true });
+        continue;
+      }
+    } catch {
+      continue; // Released between the two calls: try again at once.
+    }
+    if (Date.now() > deadline) return 'timeout';
+    await sleep(pollMs);
   }
 }
 
