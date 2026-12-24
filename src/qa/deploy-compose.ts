@@ -9,25 +9,9 @@ import { addWorktree, removeWorktree } from '../git.ts';
 import { runProcess } from '../process.ts';
 import { redact, resolveSecrets } from '../secrets.ts';
 import type { DeployAdapter, DeployResult, Environment, Verification } from './adapters.ts';
+import { isReady, reportedVersion, waitReady } from './probe.ts';
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export const REVISION_LABEL = 'org.opencontainers.image.revision';
-
-async function getJson(url: string, timeoutMs = 3000): Promise<{ status: number; body: unknown } | null> {
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-    const text = await response.text();
-    let body: unknown = text;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      // Not JSON: keep the text.
-    }
-    return { status: response.status, body };
-  } catch {
-    return null;
-  }
-}
 
 /** The `docker compose` arguments that deploy the environment. */
 export function upArguments(environment: Environment): string[] {
@@ -39,6 +23,7 @@ export class ComposeDeployAdapter implements DeployAdapter {
   readonly name = 'docker-compose';
 
   private async compose(environment: Environment, cwd: string, args: string[], commit = 'unknown') {
+    if (!environment.composeFile || environment.port === undefined) throw new Error(`Environment ${environment.resourceId} has no compose file and port: it is not deployed with Docker Compose.`);
     const secrets = resolveSecrets(environment.buildSecrets ?? []);
     const result = await runProcess('docker', ['compose', '-p', environment.resourceId, '-f', environment.composeFile, ...args], {
       cwd,
@@ -62,15 +47,6 @@ export class ComposeDeployAdapter implements DeployAdapter {
     return { ok: result.exitCode === 0 && !result.timedOut, durationMs: result.durationMs, outputTail: result.output.slice(-3000) };
   }
 
-  private async waitReady(environment: Environment): Promise<boolean> {
-    const deadline = Date.now() + environment.readyTimeoutSeconds * 1000;
-    while (Date.now() < deadline) {
-      if ((await getJson(`${environment.url}${environment.readyPath}`))?.status === 200) return true;
-      await sleep(1000);
-    }
-    return false;
-  }
-
   /** The commit label of the image the given compose service is running, or null. */
   async runningRevision(environment: Environment): Promise<string | null> {
     const service = environment.service ?? 'app';
@@ -83,19 +59,18 @@ export class ComposeDeployAdapter implements DeployAdapter {
   }
 
   async verify(environment: Environment, commit: string): Promise<Verification> {
-    const ready = await this.waitReady(environment);
+    const ready = await waitReady(environment);
     if (!ready) return { ready, level: 'UNVERIFIED', reportedCommit: null, version: null };
     if (environment.verification === 'image-label') {
       const revision = await this.runningRevision(environment);
       return { ready, level: revision === commit ? 'ARTIFACT_VERIFIED' : 'UNVERIFIED', reportedCommit: revision, version: { imageRevision: revision } };
     }
-    const version = await getJson(`${environment.url}${environment.versionPath}`);
-    const reported = typeof (version?.body as { commit?: unknown } | undefined)?.commit === 'string' ? (version!.body as { commit: string }).commit : null;
-    return { ready, level: reported === commit ? 'MACHINE_VERIFIED' : 'UNVERIFIED', reportedCommit: reported, version: version?.body ?? null };
+    const version = await reportedVersion(environment);
+    return { ready, level: version.commit === commit ? 'MACHINE_VERIFIED' : 'UNVERIFIED', reportedCommit: version.commit, version: version.body };
   }
 
   async healthy(environment: Environment): Promise<boolean> {
-    return (await getJson(`${environment.url}${environment.readyPath}`))?.status === 200;
+    return isReady(environment);
   }
 
   async logs(environment: Environment): Promise<string> {

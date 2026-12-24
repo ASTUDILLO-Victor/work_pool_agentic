@@ -25,6 +25,7 @@ import { DEFAULT_SPEC_SETTINGS, requireProject } from './projects.ts';
 import { refreshBaseline } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
+import { cancelDeployment, claimDeployment, expireDeploymentRequests, openDeployments, reportDeployment, type OpenDeployment } from './qa/deploy-manual.ts';
 import { verifyEvidence } from './qa/evidence.ts';
 import { K0lmenaSuiteAdapter } from './qa/suite-k0lmena.ts';
 import { NodeTestSuiteAdapter } from './qa/suite-node-test.ts';
@@ -39,11 +40,13 @@ Setup
                              2 = a human action is pending, 3 = Node is not usable.
   db up | db migrate | db down
                              Start PostgreSQL and migrate / migrate only / stop (the volume is kept).
-  pilot init [--suite k0lmena --k0lmenia <path to the k0lmenIA repository>]
+  pilot init [--suite k0lmena --k0lmenia <path to the k0lmenIA repository>] [--deploy manual]
                              Create the demo-app repository and its QA suite, and register them. The
                              suite is node:test (demo-qa) or, with --suite k0lmena, the same cases on
                              k0lmena (demo-qa-k0lmena), whose engine is copied from the HEAD commit of
                              the k0lmenIA repository the first time. Run it again to switch suites.
+                             --deploy manual: a person deploys the environment by hand (WP-ADR-033),
+                             a rehearsal of the manual flow; run it again without it to switch back.
   project add mv3-inventario --source <path to the inventario repository> [--suite k0lmena --k0lmenia <path>]
                              [--upstream-ref <ref>] [--reset-base]
                              Mirror the team's base branch into the harness clone (WP-ADR-032), install
@@ -79,7 +82,7 @@ Work
   status [<item id>]         Latest items, or the whole chain an item belongs to.
 
 Person
-  inbox                      Approvals waiting for you.
+  inbox                      Deployments waiting for an operator, and approvals waiting for you.
   approve <id> [--note "<text>"] [--delegated-to <agent>]
   reject <id> --note "<text>" [--delegated-to <agent>] [--revise]
                              --delegated-to records that an agent decided on the person's behalf;
@@ -92,6 +95,18 @@ Person
                              Check that the pushed branch holds exactly the approved commit, as the
                              upstream source shows it, and record the result.
 
+Operator (QA environments a person deploys, WP-ADR-033; the inbox lists their requests)
+  deploy claim <request id>  Reserve the environment for this deployment and print its steps. Refused,
+                             and left waiting, while another deployment holds the environment.
+  deploy done <request id> --commit <sha> [--note "<text>"] [--log <file>]
+                             Report the deployment. The harness checks readiness and /version itself:
+                             the commit reported there is MACHINE_VERIFIED, your word alone is
+                             OPERATOR_ATTESTED, and any mismatch blocks QA.
+  deploy failed <request id> --note "<what happened>" [--log <file>]
+                             The deployment could not be done. A failed restore quarantines the environment.
+  deploy cancel <request id> --note "<why>"
+                             Only before it is claimed, and never a restore: its QA ends BLOCKED.
+
 Move and backup (WP-ADR-025)
   backup <folder>            Dump the database and copy the data directory into a new folder there.
                              Refused while a worker holds a lease.
@@ -102,7 +117,8 @@ Move and backup (WP-ADR-025)
 Integrity
   events verify              Recompute the hash chain of the event ledger.
   evidence verify <item id>  Recompute the hashes of a QA evidence package.
-  sweep                      Expire leases past their deadline and list them.`;
+  sweep                      Expire leases past their deadline, cancel deployment requests nobody
+                             claimed in time, and list them.`;
 
 const option = (args: string[], name: string): string | undefined => {
   const index = args.indexOf(name);
@@ -337,12 +353,34 @@ async function status(pool: Pool, args: string[]): Promise<number> {
   return 0;
 }
 
+const at = (date: Date): string => date.toISOString().slice(0, 16).replace('T', ' ');
+
+function showDeployments(deployments: OpenDeployment[]): void {
+  console.log('Deployments for an operator (WP-ADR-033)\n');
+  for (const { item, ask, claimedBy, until, overdue } of deployments) {
+    const verb = ask.purpose === 'candidate' ? 'deploy' : 'restore';
+    console.log(`${item.id}  ${item.projectId}  ${verb} ${ask.commit.slice(0, 12)} on ${ask.resource_id} (${ask.url}), for QA ${ask.qa_item}`);
+    if (claimedBy) {
+      console.log(`  claimed by ${claimedBy} until ${until ? at(until) : '?'} UTC${overdue ? ' (OVERDUE)' : ''}`);
+      console.log(`  report it: npm run harness -- deploy done ${item.id} --commit <sha>   or   deploy failed ${item.id} --note "<what happened>"`);
+    } else {
+      console.log(`  waiting for an operator${ask.purpose === 'candidate' ? ` until ${at(new Date(ask.expires_at))} UTC` : '; the environment stays reserved for it'}`);
+      console.log(`  claim it: npm run harness -- deploy claim ${item.id}`);
+    }
+    console.log(`  steps: ${path.join(ask.package_dir, 'deployment-steps.md')}\n`);
+  }
+}
+
 async function showInbox(pool: Pool): Promise<number> {
+  const deployments = await openDeployments(pool);
   const items = await inbox(pool);
-  if (items.length === 0) {
+  if (deployments.length + items.length === 0) {
     console.log('Nothing waiting for you.');
     return 0;
   }
+  if (deployments.length > 0) showDeployments(deployments);
+  if (items.length === 0) return 0;
+  if (deployments.length > 0) console.log('Approvals\n');
   for (const item of items) {
     const subject = item.envelope.subject as Subject | null;
     const plan = (item.envelope.plan ?? null) as SpecPlan | null;
@@ -416,6 +454,42 @@ async function deliveryVerify(pool: Pool, args: string[]): Promise<number> {
       return 1;
     default:
       return 1;
+  }
+}
+
+async function deploy(pool: Pool, sub: string | undefined, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!sub || !id) throw new Error('deploy needs claim, done, failed or cancel, and a request id.');
+  const operator = os.userInfo().username;
+  const note = option(args, '--note');
+  const logFile = option(args, '--log');
+  const log = logFile ? fs.readFileSync(path.resolve(logFile), 'utf8') : undefined;
+  switch (sub) {
+    case 'claim': {
+      const claim = await claimDeployment(pool, id, operator, new Date(), person());
+      if (!claim.claimed) {
+        console.log(`Not claimed: ${claim.reason}`);
+        return 1;
+      }
+      console.log(`${id}: ${claim.ask.resource_id} is reserved for you until ${at(claim.until)} UTC (lease ${claim.lease.leaseId}, token ${claim.lease.fencingToken}).\n`);
+      console.log(claim.steps);
+      return 0;
+    }
+    case 'done':
+    case 'failed': {
+      const result = await reportDeployment(pool, id, { operator, outcome: sub === 'done' ? 'deployed' : 'failed', ...(option(args, '--commit') ? { commit: option(args, '--commit') } : {}), ...(note ? { note } : {}), ...(log ? { log } : {}) }, new Date(), person());
+      const v = result.verification;
+      if (sub === 'done') console.log(`${id}: ${v.ready ? 'ready' : 'NOT ready'}; the environment reports ${v.reportedCommit ?? 'no commit'}; verification ${v.level} (needs ${result.ask.minimum}).`);
+      console.log(`${id}: ${result.request.status}${result.request.verdict ? ` ${result.request.verdict}` : ''}. ${result.next}`);
+      return result.ok ? 0 : 1;
+    }
+    case 'cancel': {
+      const { qaItem, approvalId } = await cancelDeployment(pool, id, note ?? '', new Date(), person());
+      console.log(`${id}: cancelled. QA ${qaItem} ended BLOCKED; the decision waits in your inbox: ${approvalId}.`);
+      return 0;
+    }
+    default:
+      throw new Error(`Unknown deploy command: ${sub}. Use claim, done, failed or cancel.`);
   }
 }
 
@@ -603,8 +677,10 @@ async function main(argv: string[]): Promise<number> {
           const suite = option(rest, '--suite') ?? 'node-test';
           if (suite !== 'node-test' && suite !== 'k0lmena') throw new Error('--suite is node-test or k0lmena.');
           const k0lmenaSource = option(rest, '--k0lmenia');
-          const result = await initPilot(pool, config.dataDir, new Date(), person(), { suite, ...(k0lmenaSource ? { k0lmenaSource: path.resolve(k0lmenaSource) } : {}) });
-          console.log(`${result.created ? 'Created' : 'Kept'} ${result.appRepo}\nQA suite (${suite}): ${result.qaRepo} at ${result.profile.qa?.suite.ref.slice(0, 12)}\nProject demo-app and environment qa-demo-app registered.`);
+          const deployMode = option(rest, '--deploy') ?? 'compose';
+          if (deployMode !== 'compose' && deployMode !== 'manual') throw new Error('--deploy is compose or manual.');
+          const result = await initPilot(pool, config.dataDir, new Date(), person(), { suite, deploy: deployMode, ...(k0lmenaSource ? { k0lmenaSource: path.resolve(k0lmenaSource) } : {}) });
+          console.log(`${result.created ? 'Created' : 'Kept'} ${result.appRepo}\nQA suite (${suite}): ${result.qaRepo} at ${result.profile.qa?.suite.ref.slice(0, 12)}\nProject demo-app and environment qa-demo-app registered, deployed by ${deployMode === 'manual' ? 'a person (deploy claim / deploy done)' : 'the harness with Docker Compose'}.`);
           return 0;
         });
       }
@@ -673,6 +749,8 @@ async function main(argv: string[]): Promise<number> {
     case 'delivery':
       if (sub === 'verify') return withPool(config, (pool) => deliveryVerify(pool, rest));
       break;
+    case 'deploy':
+      return withPool(config, (pool) => deploy(pool, sub, rest));
     case 'backup':
       if (sub === 'verify' && rest[0]) {
         const problems = verifyBackup(path.resolve(rest[0]));
@@ -713,7 +791,9 @@ async function main(argv: string[]): Promise<number> {
         const { expired, overdue } = await expireLeases(pool, new Date(), person());
         for (const lease of expired) console.log(`expired  lease ${lease.leaseId} on ${lease.kind}:${lease.targetId} (holder ${lease.holder.id})`);
         for (const lease of overdue) console.log(`overdue  lease ${lease.leaseId} on ${lease.kind}:${lease.targetId} (holder ${lease.holder.id})`);
-        if (expired.length + overdue.length === 0) console.log('Nothing to expire.');
+        const requests = await expireDeploymentRequests(pool, new Date(), person());
+        for (const request of requests) console.log(`expired  deployment request ${request.id}: nobody claimed it; its QA waits for you in ${request.approvalId}`);
+        if (expired.length + overdue.length + requests.length === 0) console.log('Nothing to expire.');
         return 0;
       });
   }

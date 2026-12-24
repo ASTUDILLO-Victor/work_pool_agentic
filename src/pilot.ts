@@ -62,6 +62,22 @@ export interface PilotOptions {
   /** Default node-test. k0lmena needs `k0lmenaSource` the first time, to create its suite repository. */
   suite?: 'node-test' | 'k0lmena';
   k0lmenaSource?: string;
+  /** Default compose: the harness deploys. manual: a person does, with the steps below (WP-ADR-033). */
+  deploy?: 'compose' | 'manual';
+}
+
+/**
+ * The runbook of the pilot environment when a person deploys it: what the compose adapter does, done
+ * by hand. A rehearsal of the manual flow for an environment the harness could deploy itself.
+ */
+export function manualPilotSteps(appRepo: string, dataDir: string): string[] {
+  const scratch = path.join(dataDir, 'manual-deploy', '${COMMIT}');
+  return [
+    `Check out exactly that commit: \`git -C "${appRepo}" worktree add --detach "${scratch}" \${COMMIT}\``,
+    `In that folder, from PowerShell: \`$env:APP_COMMIT='\${COMMIT}'; $env:QA_PORT='${PILOT_QA_PORT}'; docker compose -p ${PILOT_ENVIRONMENT} -f compose.qa.yaml up -d --build --wait\``,
+    `Leave the folder and remove the checkout: \`git -C "${appRepo}" worktree remove --force "${scratch}"\``,
+    'Open ${URL}/version and check that it reports that commit.',
+  ];
 }
 
 /** Idempotent: existing repositories are kept as they are and the registration is refreshed. */
@@ -93,7 +109,9 @@ export async function initPilot(db: Queryable, dataDir: string, now: Date, actor
     review: { effort: 'low', budgetUsd: 1, timeoutMinutes: 10 },
     qa: {
       suite,
-      environment: { resourceId: PILOT_ENVIRONMENT, composeFile: 'compose.qa.yaml', port: PILOT_QA_PORT, readyPath: '/health/ready', versionPath: '/version', readyTimeoutSeconds: 120 },
+      environment: options.deploy === 'manual'
+        ? { resourceId: PILOT_ENVIRONMENT, readyPath: '/health/ready', versionPath: '/version', readyTimeoutSeconds: 120, manual: { steps: manualPilotSteps(appRepo, dataDir) } }
+        : { resourceId: PILOT_ENVIRONMENT, composeFile: 'compose.qa.yaml', port: PILOT_QA_PORT, readyPath: '/health/ready', versionPath: '/version', readyTimeoutSeconds: 120 },
     },
   };
   await upsertProject(db, PILOT_PROJECT, profile, now, actor);

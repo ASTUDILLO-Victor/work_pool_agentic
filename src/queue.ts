@@ -216,7 +216,8 @@ export interface ClaimOptions {
 
 /**
  * Takes the next eligible item for a worker: queued, in one of its pools, with every required
- * capability covered and, when it needs a resource, that resource available and unleased (4.3).
+ * capability covered and, when it needs a resource, that resource available and unleased (4.3), or
+ * already held for this very item (a QA item back from a manual deployment, WP-ADR-033).
  * Highest priority first, then oldest. SKIP LOCKED lets many workers claim at once without
  * waiting on each other or taking the same item.
  */
@@ -229,7 +230,10 @@ export async function claimNext(pool: Pool, options: ClaimOptions): Promise<{ it
          AND (w.resource_id IS NULL OR EXISTS (
                SELECT 1 FROM resources r
                WHERE r.id = w.resource_id AND r.status = 'AVAILABLE'
-                 AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.kind = 'resource' AND l.target_id = r.id AND l.status IN ('active', 'expired'))))
+                 AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.kind = 'resource' AND l.target_id = r.id AND l.status IN ('active', 'expired')))
+             OR EXISTS (
+               SELECT 1 FROM leases l
+               WHERE l.kind = 'resource' AND l.target_id = w.resource_id AND l.status = 'active' AND l.owner_item_id = w.id))
        ORDER BY w.priority, w.created_at, w.id
        FOR UPDATE OF w SKIP LOCKED
        LIMIT 1`,
@@ -355,6 +359,52 @@ export async function recoverWorkItem(
     if (!updated.rows[0]) throw new LeaseStateError(`Work item ${lease.targetId} was not in progress.`);
     const item = toWorkItem(updated.rows[0]);
     emit(client, { type: 'work_item.recovered', actor, occurredAt: now, projectId: item.projectId, workItemId: item.id, leaseId, payload: { status: item.status, attempts: item.attempts, note } });
+    return item;
+  });
+}
+
+/**
+ * Parks a claimed item until `dependencyId` is done (a QA item waiting for a person to deploy) and
+ * releases its work lease. Waiting on a person is not a failed attempt, so it is not counted.
+ */
+export async function suspendItem(db: Queryable, itemId: string, token: number, dependencyId: string, now: Date, actor: Actor = SYSTEM): Promise<void> {
+  await tx(db, async (client) => {
+    const { rows } = await client.query<WorkItemRow>(
+      `UPDATE work_items w SET status = 'waiting_dependency', attempts = greatest(attempts - 1, 0), updated_at = $3
+       WHERE w.id = $1 AND w.status IN ('leased', 'running') AND ${FENCED} RETURNING *`,
+      [itemId, token, now],
+    );
+    if (!rows[0]) throw new StaleFencingTokenError(`work:${itemId}`, token);
+    await client.query("UPDATE leases SET status = 'released', ended_at = $3, end_reason = $4 WHERE kind = 'work' AND target_id = $1 AND fencing_token = $2", [itemId, token, now, `waiting for ${dependencyId}`]);
+    emit(client, { type: 'work_item.waiting', actor, occurredAt: now, projectId: rows[0].project_id, workItemId: itemId, payload: { on: dependencyId } });
+  });
+}
+
+/** Puts a waiting item back in the queue once what it waited for is done. */
+export async function resumeItem(db: Queryable, itemId: string, after: string, now: Date, actor: Actor = SYSTEM): Promise<void> {
+  await tx(db, async (client) => {
+    const { rows } = await client.query<WorkItemRow>(
+      "UPDATE work_items SET status = 'queued', updated_at = $2 WHERE id = $1 AND status = 'waiting_dependency' RETURNING *",
+      [itemId, now],
+    );
+    if (!rows[0]) throw new LeaseStateError(`Work item ${itemId} is not waiting for anything.`);
+    emit(client, { type: 'work_item.resumed', actor, occurredAt: now, projectId: rows[0].project_id, workItemId: itemId, payload: { after } });
+  });
+}
+
+/**
+ * Closes a waiting item whose dependency will never come (a deployment nobody claimed). There is no
+ * lease to fence with: the guard is that the item is still waiting.
+ */
+export async function closeWaitingItem(db: Queryable, itemId: string, completion: Completion, now: Date, actor: Actor): Promise<WorkItem> {
+  return tx(db, async (client) => {
+    const { rows } = await client.query<WorkItemRow>(
+      "UPDATE work_items SET status = $2, verdict = $3, updated_at = $4 WHERE id = $1 AND status = 'waiting_dependency' RETURNING *",
+      [itemId, completion.status, completion.verdict, now],
+    );
+    if (!rows[0]) throw new LeaseStateError(`Work item ${itemId} is not waiting for anything.`);
+    const item = toWorkItem(rows[0]);
+    emit(client, { type: 'work_item.completed', actor, occurredAt: now, projectId: item.projectId, workItemId: itemId, payload: { status: completion.status, verdict: completion.verdict, ...completion.details } });
     return item;
   });
 }

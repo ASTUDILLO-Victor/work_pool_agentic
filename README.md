@@ -11,9 +11,9 @@ submit dev ─► dev     un agente (Opus) cambia el código en su propio worktr
                       compara los archivos con el alcance y hace commit en la rama del item
           ─► review   otro agente, con contexto limpio y sin poder escribir, juzga el diff;
                       puede correr los checks del item (WP-ADR-018)
-          ─► qa       sin modelo: despliega el commit exacto con Docker Compose, verifica /version
-                      o la etiqueta de la imagen, corre la suite de QA fijada, guarda evidencia
-                      y restaura el baseline
+          ─► qa       sin modelo: despliega el commit exacto con Docker Compose, o se lo pide a una
+                      persona (WP-ADR-033); verifica /version o la etiqueta de la imagen, corre la
+                      suite de QA fijada, guarda evidencia y restaura el baseline
           ─► approval la persona decide en la bandeja; la aprobación queda atada al hash del commit y del diff
 ```
 
@@ -78,6 +78,45 @@ El entorno de la corrida no hereda nada de lo que lee el motor: el Harness fija 
 
 El perfil `web` se acepta, pero no está probado: los navegadores no se instalan todavía.
 
+## Ambientes que despliega una persona (WP-ADR-033)
+
+Algunos ambientes de QA, como el del equipo, no los puede desplegar el Harness. Para esos, el perfil declara `environment.manual` con los pasos del operador. Los pasos aceptan `${COMMIT}`, `${BRANCH}`, `${REPO}` y `${URL}`.
+
+El Harness nunca despliega ese ambiente. Hace cuatro cosas (`QA.txt` v1.1 §2, modo `human_out_of_band`):
+- prepara el pedido;
+- reserva el ambiente para quien lo reclama;
+- verifica lo desplegado;
+- registra quién lo hizo.
+
+```
+npm run harness -- inbox                                       # los pedidos de despliegue, antes que las aprobaciones
+npm run harness -- deploy claim <pedido>                       # reserva el ambiente e imprime los pasos
+npm run harness -- deploy done <pedido> --commit <sha> [--note "..."] [--log <archivo>]
+npm run harness -- deploy failed <pedido> --note "<qué pasó>"
+npm run harness -- deploy cancel <pedido> --note "<por qué>"   # solo antes del reclamo, y nunca una restauración
+```
+
+**La secuencia:**
+1. **Pedido.** El item de QA arma el paquete del pedido en `<datos>/deployments/<pedido>/`, con `deployment-request.json` (el SHA exacto) y `deployment-steps.md`. Después espera. Mientras espera, el pedido no reserva el ambiente.
+2. **Reclamo.** `deploy claim` toma el ambiente con un lease a nombre de la persona, por `deployMinutes` (120 minutos por defecto).
+   - Si otro despliegue tiene el ambiente, el pedido sigue esperando.
+   - El lease de una persona no vence solo. Pasado el plazo queda marcado como atrasado y llega un aviso.
+3. **Verificación.** `deploy done` comprueba el ambiente:
+   - si `/version` informa el commit pedido, el nivel es `MACHINE_VERIFIED`;
+   - si el ambiente no informa ningún commit, solo queda la palabra del operador: `OPERATOR_ATTESTED`;
+   - si no coinciden lo pedido, lo que dice el operador y lo que informa el ambiente, el nivel es `UNVERIFIED` y QA queda `BLOCKED`;
+   - si el ambiente no responde, es `INFRA_FAILURE`.
+4. **QA.** El item de QA vuelve a la cola. El worker toma el ambiente con un token nuevo, así que una orden tardía del operador queda rechazada. Vuelve a verificar la versión, corre la suite y decide.
+5. **Restauración.** El veredicto no espera la restauración: el retrabajo o la aprobación salen enseguida. El ambiente queda reservado para un pedido de restauración del baseline. Si la restauración no se puede verificar, el ambiente queda en cuarentena.
+
+**Reglas:**
+- **`OPERATOR_ATTESTED`** alcanza solo si el perfil lo permite para ese riesgo (`minimumLevel`). Un pase con ese nivel sale como `PASSED_WITH_WARNINGS`.
+- **Un cambio R3** nunca acepta menos que `ARTIFACT_VERIFIED`, diga lo que diga el perfil.
+- **Un pedido que nadie reclama** en `requestHours` (24 horas por defecto) se cancela solo. Su QA termina `BLOCKED` y decide la persona.
+- **Solo quien reclamó un pedido** puede informarlo. La identidad y la hora las pone el Harness, no la persona.
+
+**Ensayo con el piloto:** `pilot init --deploy manual` registra demo-app con un runbook que hace a mano lo mismo que el adaptador de Compose. `pilot init` vuelve al despliegue automático.
+
 ## Del pedido a la spec (WP-ADR-028)
 
 ```
@@ -117,7 +156,11 @@ npm run harness -- worker stop      # termina el item en curso y se detiene
 npm run harness -- notify test      # aviso de prueba por los canales configurados
 ```
 
-- Con el worker corriendo, alcanza con `submit`: el worker toma el item en segundos. Te avisa cuando algo llega a la bandeja, cuando un item termina en `INFRA_FAILURE` o `BLOCKED` y cuando un ambiente queda en cuarentena.
+- Con el worker corriendo, alcanza con `submit`: el worker toma el item en segundos. Te avisa en estos casos:
+  - algo llega a la bandeja, sea una aprobación o un pedido de despliegue;
+  - un item termina en `INFRA_FAILURE` o `BLOCKED`;
+  - un ambiente queda en cuarentena;
+  - una persona retiene un ambiente más allá de su plazo.
 - **Canales:** `<datos>/notifications.log` siempre. `HARNESS_NOTIFY=windows` en `harness.env` suma el aviso del escritorio de Windows.
 - **Arrancar con la sesión de Windows** (opcional, fuera del código): un acceso directo en `shell:startup` que ejecute `npm run harness -- worker start` desde esta carpeta.
 
@@ -214,7 +257,7 @@ src/guard/                       guardia de política (decisión pura + hook)
 src/handlers/                    spec, dev, review, qa, delivery; veredictos y traspasos
 src/upstream.ts, src/delivery.ts espejo de la rama del equipo y entrega con push manual (WP-ADR-032)
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
-src/qa/                          adaptadores de despliegue y de suite (node:test y k0lmena), recursos, evidencia
+src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso

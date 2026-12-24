@@ -125,7 +125,8 @@ export interface QaEvidence {
  * The decision matrix of section 7.3. The order matters: a product failure can only be claimed when
  * the right version was deployed and the environment stayed healthy through the tests. A test the
  * suite cannot run as written blocks QA instead of failing it: no rework of the code can fix the
- * suite. A test that passed only on a retry caps the verdict at PASSED_WITH_WARNINGS (section 7.4).
+ * suite. A test that passed only on a retry caps the verdict at PASSED_WITH_WARNINGS (section 7.4), and
+ * so does a version only the operator attests (QA.txt v1.1 section 2.3).
  */
 export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
   if (!evidence.deployOk) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the deployment of the candidate failed'] };
@@ -144,7 +145,9 @@ export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
   }
   if (blocked.length > 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: blocked };
   if (evidence.suite.exitCode !== 0) return { verdict: 'FAILED', status: 'completed', reasons: [`the suite exited with ${evidence.suite.exitCode}`] };
-  const flaky = evidence.suite.flaky ?? [];
-  if (flaky.length > 0) return { verdict: 'PASSED_WITH_WARNINGS', status: 'completed', reasons: flaky.map((name) => `QA test passed only on a retry, so it is flaky: ${name}`) };
+  const warnings = (evidence.suite.flaky ?? []).map((name) => `QA test passed only on a retry, so it is flaky: ${name}`);
+  // Exploratory QA with a warning (QA.txt v1.1 section 2.3): the tests passed, but on a version only the operator vouches for.
+  if (evidence.level === 'OPERATOR_ATTESTED') warnings.push('the deployed version rests on the operator\'s word: the environment does not report its commit');
+  if (warnings.length > 0) return { verdict: 'PASSED_WITH_WARNINGS', status: 'completed', reasons: warnings };
   return { verdict: 'PASSED', status: 'completed', reasons: [] };
 }

@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import type { Queryable } from '../db/pool.ts';
 import type { Project } from '../projects.ts';
+import type { VerificationLevel } from '../qa/adapters.ts';
 import type { WorkItem, WorkItemEnvelope } from '../queue.ts';
 import type { SpecPlan } from '../spec/plan.ts';
 
@@ -103,6 +104,29 @@ export function deliveryOf(item: WorkItem): Delivery | null {
   return (item.envelope.delivery as Delivery | undefined) ?? null;
 }
 
+/** What a deploy_request asks a person to put on a QA environment (WP-ADR-033). */
+export interface DeploymentAsk {
+  /** candidate: the change under QA; restore: the baseline, after QA. */
+  purpose: 'candidate' | 'restore';
+  /** The QA item the environment is held for: it owns the environment lease from claim to restore. */
+  qa_item: string;
+  resource_id: string;
+  url: string;
+  /** Exactly this commit, never "the branch". */
+  commit: string;
+  branch: string | null;
+  /** Lowest verification level that counts for the risk of the change. */
+  minimum: VerificationLevel;
+  /** The request package the person follows. */
+  package_dir: string;
+  /** A candidate request nobody claimed by then is cancelled. */
+  expires_at: string;
+}
+
+export function deploymentAskOf(item: WorkItem): DeploymentAsk | null {
+  return (item.envelope.deploys as DeploymentAsk | undefined) ?? null;
+}
+
 function child(parent: WorkItem, now: Date, type: WorkItemEnvelope['type'], pool: string, fields: Partial<WorkItemEnvelope>): WorkItemEnvelope {
   const contract = contractOf(parent);
   const reopened = reopenedOf(parent);
@@ -180,6 +204,24 @@ export function deliveryItem(approval: WorkItem, request: DeliveryRequest, now: 
     requires: ['git'],
     deliverable: { kind: 'delivery' },
     delivers: request,
+  });
+}
+
+/**
+ * A person deploys `ask.commit` on the QA environment and reports it (WP-ADR-033). Pool ops: no worker
+ * takes it; it waits in the operator's inbox. `id` is chosen by the caller, who names the package after it.
+ */
+export function deployRequestItem(qa: WorkItem, id: string, ask: DeploymentAsk, deployMinutes: number, now: Date): WorkItemEnvelope {
+  const verb = ask.purpose === 'candidate' ? 'Deploy' : 'Restore';
+  return child(qa, now, 'deploy_request', 'ops', {
+    id,
+    idempotency_key: `${qa.id}:deploy_request:${ask.purpose}`,
+    goal: `${verb} ${ask.commit.slice(0, 12)} on ${ask.resource_id} and report it`,
+    inputs: [{ kind: 'commit', sha: ask.commit, branch: ask.branch }],
+    deliverable: { kind: 'deployment_evidence' },
+    budget: { minutes_max: deployMinutes, on_exceed: 'escalate' },
+    resource_id: ask.resource_id,
+    deploys: ask,
   });
 }
 

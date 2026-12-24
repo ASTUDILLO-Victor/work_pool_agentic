@@ -44,6 +44,13 @@ export function notificationsFor(events: LedgerEvent[]): Notification[] {
     const payload = event.payload ?? {};
     if (event.type === 'work_item.submitted' && payload.pool === 'human') {
       notifications.push({ kind: 'inbox', seq: event.seq, itemId: event.work_item_id ?? undefined, title: `Inbox: ${event.project_id ?? 'harness'} ${event.work_item_id ?? ''}`.trim(), body: clip(payload.goal) });
+    } else if (event.type === 'work_item.submitted' && payload.type === 'deploy_request') {
+      notifications.push({ kind: 'inbox', seq: event.seq, itemId: event.work_item_id ?? undefined, title: `Deployment: ${event.project_id ?? 'harness'} ${event.work_item_id ?? ''}`.trim(), body: clip(payload.goal) });
+    } else if (event.type === 'lease.overdue' && payload.kind === 'resource') {
+      // A person's lease never expires on its own (section 6): past its deadline someone has to look.
+      // Their claim on the request has the same deadline; the environment is what matters.
+      const holder = (payload.holder ?? {}) as { id?: string };
+      notifications.push({ kind: 'failure', seq: event.seq, itemId: event.work_item_id ?? undefined, title: `Overdue: ${String(payload.target ?? event.resource_id ?? '')}`.trim(), body: clip(`still held by ${holder.id ?? 'someone'} past its deadline`) });
     } else if (event.type === 'work_item.completed' && ALERT_VERDICTS.has(String(payload.verdict))) {
       const reasons = Array.isArray(payload.reasons) ? payload.reasons.join('; ') : payload.error ?? payload.reason ?? '';
       notifications.push({ kind: 'failure', seq: event.seq, itemId: event.work_item_id ?? undefined, title: `${String(payload.verdict)}: ${event.work_item_id ?? ''}`.trim(), body: clip(reasons || 'see harness status') });

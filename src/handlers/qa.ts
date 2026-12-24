@@ -1,18 +1,26 @@
 // qa items: deterministic, no model. Lease the shared environment, deploy the exact commit, verify
 // it, run the pinned suite, keep the evidence, restore the baseline and decide (QA.txt sections 3,
 // 7 and 13; WORK-POOL-AGENT.md section 7.3).
+//
+// When a person deploys the environment (WP-ADR-033) the item runs in two turns. First it asks an
+// operator for the deployment and waits, holding nothing. Once the operator reports it, the item is
+// back in the queue with the environment held for it: the worker takes it over, checks the version
+// again, runs the suite, decides, and hands the environment to the operator's restore.
+import fs from 'node:fs';
 import path from 'node:path';
 import type { Queryable } from '../db/pool.ts';
 import { emit, tx, type Actor } from '../events.ts';
-import { acquireLease, releaseLease, type Lease } from '../leases.ts';
-import { requireProject } from '../projects.ts';
-import { levelAtLeast, type DeployResult, type Environment, type SuiteResult, type Verification, type VerificationLevel } from '../qa/adapters.ts';
+import { acquireLease, activeLease, addSeconds, releaseLease, transferLease, type Lease } from '../leases.ts';
+import { requireProject, type Project, type QaProfile } from '../projects.ts';
+import { levelAtLeast, minimumLevelFor, type DeployResult, type Environment, type SuiteAdapter, type SuiteResult, type Verification, type VerificationLevel } from '../qa/adapters.ts';
+import { candidateDeploymentOf, candidateRequestOf, DEFAULT_REQUEST_HOURS, holdForRestore, prepareDeployment, probeDeployment } from '../qa/deploy-manual.ts';
 import { recordEvidence, writeEvidence } from '../qa/evidence.ts';
-import { getResource, setResourceStatus, type ResourceStatus } from '../qa/resources.ts';
-import { completeItem, markRunning, returnToQueue, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
+import { isReady } from '../qa/probe.ts';
+import { getResource, setResourceStatus, type Resource, type ResourceStatus } from '../qa/resources.ts';
+import { completeItem, markRunning, returnToQueue, submit, suspendItem, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { actorOf, withHeartbeat, type HandlerContext } from './context.ts';
-import { approvalItem, MAX_REWORK_CYCLES, reworkCount, reworkItem, type Subject } from './followups.ts';
-import { deriveQaVerdict } from './verdicts.ts';
+import { approvalItem, MAX_REWORK_CYCLES, newItemId, reworkCount, reworkItem, type Subject } from './followups.ts';
+import { deriveQaVerdict, type DevJudgement } from './verdicts.ts';
 
 async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: string; resourceId: string; purpose: 'candidate' | 'restore'; adapter: string; commit: string; verification: Verification; minimum: VerificationLevel; result: DeployResult; startedAt: Date; finishedAt: Date }): Promise<void> {
   await tx(db, async (client) => {
@@ -41,6 +49,58 @@ async function recordTestRun(db: Queryable, actor: Actor, workItemId: string, su
 
 const NOT_DEPLOYED: Verification = { ready: false, level: 'UNVERIFIED', reportedCommit: null, version: null };
 
+interface QaRun {
+  ctx: HandlerContext;
+  actor: Actor;
+  item: WorkItem;
+  lease: Lease;
+  project: Project;
+  qa: QaProfile;
+  suiteAdapter: SuiteAdapter;
+  subject: Subject;
+  resource: Resource;
+  environment: Environment;
+  minimum: VerificationLevel;
+  workDir: string;
+  status: (next: ResourceStatus, changes?: { deployedSha?: string | null; note?: string }) => Promise<Resource>;
+}
+
+/** Runs the pinned suite against the environment, records it, and checks the environment is still healthy. */
+async function runSuite(run: QaRun, healthy: () => Promise<boolean>): Promise<{ suite: SuiteResult; healthyAfter: boolean }> {
+  await run.status('TESTING');
+  const started = run.ctx.now();
+  const suite = await run.suiteAdapter.run(run.qa.suite, run.environment.url, path.join(run.workDir, 'suite'));
+  await recordTestRun(run.ctx.db, run.actor, run.item.id, run.suiteAdapter.name, run.qa.suite.ref, suite, started, run.ctx.now());
+  return { suite, healthyAfter: await healthy() };
+}
+
+function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown) {
+  return writeEvidence(path.join(run.ctx.dataDir, 'evidence', run.item.id), run.item.id, [
+    { name: 'deployment.json', kind: 'deployment', content: JSON.stringify(deployment, null, 2) },
+    { name: 'version.json', kind: 'version', content: JSON.stringify(verification, null, 2) },
+    ...(suite?.reports ?? []),
+    { name: 'suite-output.txt', kind: 'suite-output', content: suite?.output ?? '' },
+    logs,
+    { name: 'verdict.json', kind: 'verdict', content: JSON.stringify(verdict, null, 2) },
+  ]);
+}
+
+/** Who acts on the verdict: the person for a pass or anything a rework cannot fix, a rework for a product failure. */
+async function followUpOf(run: QaRun, judgement: DevJudgement, counts: string, manifestSha256: string, environmentNote: string): Promise<WorkItemEnvelope> {
+  const { item, subject } = run;
+  const now = run.ctx.now();
+  if (judgement.verdict === 'PASSED') {
+    return approvalItem(item, subject, `QA passed on ${subject.commit.slice(0, 12)}: ${counts}. Evidence manifest ${manifestSha256.slice(0, 12)}.`, now);
+  }
+  if (judgement.verdict === 'FAILED' && (await reworkCount(run.ctx.db, item.id)) < MAX_REWORK_CYCLES) {
+    const findings = [...judgement.reasons, 'The QA suite is the product contract and lives in another repository: change the code, not the expectations.'];
+    return reworkItem(item, findings, { baseRef: subject.commit, baseSha: subject.base }, now, judgement.reasons);
+  }
+  return approvalItem(item, subject, `QA ${judgement.verdict}: ${judgement.reasons.join(' | ')}${environmentNote}`, now);
+}
+
+const countsOf = (suite: SuiteResult | null): string => (suite ? `${suite.passed}/${suite.total} tests passed` : 'the suite did not run');
+
 export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease): Promise<void> {
   const adapters = ctx.qa;
   if (!adapters) throw new Error('This worker has no QA adapters.');
@@ -53,10 +113,34 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
   const subject = item.envelope.subject as Subject;
   const resource = await getResource(ctx.db, qa.environment.resourceId);
   if (!resource) throw new Error(`Resource ${qa.environment.resourceId} is not registered.`);
-  const environment: Environment = { ...qa.environment, url: resource.url };
-  // A service without a version endpoint can only reach ARTIFACT_VERIFIED; the profile says, per risk, what is enough.
-  const minimum: VerificationLevel = qa.minimumLevel?.[item.risk] ?? 'MACHINE_VERIFIED';
+  const run: QaRun = {
+    ctx,
+    actor,
+    item,
+    lease,
+    project,
+    qa,
+    suiteAdapter,
+    subject,
+    resource,
+    environment: { ...qa.environment, url: resource.url },
+    // A service without a version endpoint reaches a lower level; the profile says, per risk, what is enough.
+    minimum: minimumLevelFor(qa.minimumLevel, item.risk),
+    workDir: path.join(ctx.dataDir, 'qa', item.id),
+    status: (next, changes = {}) => setResourceStatus(ctx.db, resource.id, next, ctx.now(), actor, { ...changes, workItemId: item.id }),
+  };
+  if (qa.environment.manual) {
+    const request = await candidateRequestOf(ctx.db, item.id);
+    if (!request) return requestDeployment(run);
+    if (request.status === 'queued' || request.status === 'running') throw new Error(`${item.id} was claimed while its deployment request ${request.id} is still open.`);
+    return testManualDeployment(run);
+  }
+  return composeQa(run);
+}
 
+async function composeQa(run: QaRun): Promise<void> {
+  const { ctx, actor, item, lease, resource, environment, subject, minimum } = run;
+  const deployAdapter = ctx.qa!.deploy;
   await markRunning(ctx.db, item.id, lease.fencingToken, ctx.now(), actor);
   const resourceLease = await acquireLease(ctx.db, { kind: 'resource', targetId: resource.id, ownerItemId: item.id, holder: { kind: 'worker', id: ctx.workerId }, term: { ttlSeconds: ctx.ttlSeconds }, now: ctx.now(), actor });
   if (!resourceLease) {
@@ -64,10 +148,6 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
     await returnToQueue(ctx.db, item.id, lease.fencingToken, `environment ${resource.id} is busy`, ctx.now(), actor);
     return;
   }
-
-  const workDir = path.join(ctx.dataDir, 'qa', item.id);
-  const status = (next: ResourceStatus, changes: { deployedSha?: string | null; note?: string } = {}) =>
-    setResourceStatus(ctx.db, resource.id, next, ctx.now(), actor, { ...changes, workItemId: item.id });
 
   let deploy: DeployResult = { ok: false, durationMs: 0, outputTail: '' };
   let verification = NOT_DEPLOYED;
@@ -79,56 +159,45 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
 
   try {
     await withHeartbeat(ctx, leases, async () => {
-      await status('RESERVED');
-      await status('DEPLOYING');
+      await run.status('RESERVED');
+      await run.status('DEPLOYING');
       const deployStarted = ctx.now();
-      deploy = await adapters.deploy.deploy(environment, project.profile.repo, subject.commit, path.join(workDir, 'deploy'));
-      await status('VERIFYING', { deployedSha: deploy.ok ? subject.commit : null });
-      verification = deploy.ok ? await adapters.deploy.verify(environment, subject.commit) : NOT_DEPLOYED;
-      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'candidate', adapter: adapters.deploy.name, commit: subject.commit, verification, minimum, result: deploy, startedAt: deployStarted, finishedAt: ctx.now() });
+      deploy = await deployAdapter.deploy(environment, run.project.profile.repo, subject.commit, path.join(run.workDir, 'deploy'));
+      await run.status('VERIFYING', { deployedSha: deploy.ok ? subject.commit : null });
+      verification = deploy.ok ? await deployAdapter.verify(environment, subject.commit) : NOT_DEPLOYED;
+      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'candidate', adapter: deployAdapter.name, commit: subject.commit, verification, minimum, result: deploy, startedAt: deployStarted, finishedAt: ctx.now() });
 
       if (deploy.ok && verification.ready && levelAtLeast(verification.level, minimum)) {
-        await status('READY');
-        await status('TESTING');
-        const suiteStarted = ctx.now();
-        suite = await suiteAdapter.run(qa.suite, environment.url, path.join(workDir, 'suite'));
-        await recordTestRun(ctx.db, actor, item.id, suiteAdapter.name, qa.suite.ref, suite, suiteStarted, ctx.now());
-        healthyAfter = await adapters.deploy.healthy(environment);
+        await run.status('READY');
+        ({ suite, healthyAfter } = await runSuite(run, () => deployAdapter.healthy(environment)));
       }
-      await status('COLLECTING');
-      logs = await adapters.deploy.logs(environment);
+      await run.status('COLLECTING');
+      logs = await deployAdapter.logs(environment);
     });
   } catch (error) {
     // We cannot prove the environment is clean: quarantine it and let a person look (section 13.1).
-    await status('QUARANTINED', { note: `QA ${item.id} aborted: ${(error as Error).message}` });
+    await run.status('QUARANTINED', { note: `QA ${item.id} aborted: ${(error as Error).message}` });
     await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'quarantined after an aborted QA run', actor);
     throw error;
   }
 
   const judgement = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
   const finalSuite = suite as SuiteResult | null;
-  const evidence = writeEvidence(path.join(ctx.dataDir, 'evidence', item.id), item.id, [
-    { name: 'deployment.json', kind: 'deployment', content: JSON.stringify({ commit: subject.commit, adapter: adapters.deploy.name, ...deploy }, null, 2) },
-    { name: 'version.json', kind: 'version', content: JSON.stringify(verification, null, 2) },
-    ...(finalSuite?.reports ?? []),
-    { name: 'suite-output.txt', kind: 'suite-output', content: finalSuite?.output ?? '' },
-    { name: 'container-logs.txt', kind: 'logs', content: logs },
-    { name: 'verdict.json', kind: 'verdict', content: JSON.stringify({ ...judgement, suiteRef: qa.suite.ref, healthyAfter }, null, 2) },
-  ]);
+  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, { ...judgement, suiteRef: run.qa.suite.ref, healthyAfter });
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
 
   // Restore the baseline before releasing the environment, whatever the verdict (section 11).
   try {
     await withHeartbeat(ctx, leases, async () => {
-      await status('RESTORING');
+      await run.status('RESTORING');
       if (!resource.baselineSha) {
         restored = true;
         return;
       }
       const restoreStarted = ctx.now();
-      const result = await adapters.deploy.deploy(environment, project.profile.repo, resource.baselineSha, path.join(workDir, 'restore'));
-      const check = result.ok ? await adapters.deploy.verify(environment, resource.baselineSha) : NOT_DEPLOYED;
-      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'restore', adapter: adapters.deploy.name, commit: resource.baselineSha, verification: check, minimum, result, startedAt: restoreStarted, finishedAt: ctx.now() });
+      const result = await deployAdapter.deploy(environment, run.project.profile.repo, resource.baselineSha, path.join(run.workDir, 'restore'));
+      const check = result.ok ? await deployAdapter.verify(environment, resource.baselineSha) : NOT_DEPLOYED;
+      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'restore', adapter: deployAdapter.name, commit: resource.baselineSha, verification: check, minimum, result, startedAt: restoreStarted, finishedAt: ctx.now() });
       restored = result.ok && levelAtLeast(check.level, minimum);
     });
   } catch (error) {
@@ -137,26 +206,16 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
   }
 
   if (restored) {
-    await status('RELEASING');
-    await status('AVAILABLE', { deployedSha: resource.baselineSha });
+    await run.status('RELEASING');
+    await run.status('AVAILABLE', { deployedSha: resource.baselineSha });
     await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'released after a verified restore', actor);
   } else {
-    await status('QUARANTINED', { note: `the baseline could not be restored after QA ${item.id}` });
+    await run.status('QUARANTINED', { note: `the baseline could not be restored after QA ${item.id}` });
     await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'quarantined: restore not verified', actor);
   }
 
-  const now = ctx.now();
-  const counts = finalSuite ? `${finalSuite.passed}/${finalSuite.total} tests passed` : 'the suite did not run';
-  let followUp: WorkItemEnvelope;
-  if (judgement.verdict === 'PASSED') {
-    followUp = approvalItem(item, subject, `QA passed on ${subject.commit.slice(0, 12)}: ${counts}. Evidence manifest ${evidence.manifestSha256.slice(0, 12)}.`, now);
-  } else if (judgement.verdict === 'FAILED' && (await reworkCount(ctx.db, item.id)) < MAX_REWORK_CYCLES) {
-    const findings = [...judgement.reasons, 'The QA suite is the product contract and lives in another repository: change the code, not the expectations.'];
-    followUp = reworkItem(item, findings, { baseRef: subject.commit, baseSha: subject.base }, now, judgement.reasons);
-  } else {
-    followUp = approvalItem(item, subject, `QA ${judgement.verdict}: ${judgement.reasons.join(' | ')}${restored ? '' : ' The environment is QUARANTINED.'}`, now);
-  }
-
+  const counts = countsOf(finalSuite);
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restored ? '' : ' The environment is QUARANTINED.');
   await tx(ctx.db, async (client) => {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
@@ -166,4 +225,96 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
     await submit(client, followUp, ctx.now(), actor);
   });
   ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; environment ${restored ? 'restored' : 'QUARANTINED'}) -> ${followUp.type} ${followUp.id}`);
+}
+
+/** Manual, first turn: ask an operator to deploy the exact commit, and wait without holding the environment. */
+async function requestDeployment(run: QaRun): Promise<void> {
+  const { ctx, actor, item, lease, subject, resource } = run;
+  const now = ctx.now();
+  const request = prepareDeployment({ qa: item, project: run.project, resource, id: newItemId(now), purpose: 'candidate', commit: subject.commit, branch: subject.branch, base: subject.base, minimum: run.minimum, dataDir: ctx.dataDir, now });
+  await tx(ctx.db, async (client) => {
+    await submit(client, request, now, actor);
+    await suspendItem(client, item.id, lease.fencingToken, request.id, now, actor);
+  });
+  ctx.log(`${item.id}: waiting for an operator to deploy ${subject.commit.slice(0, 12)} on ${resource.id} (${request.id})`);
+}
+
+/** Manual, second turn: the operator reported the deployment; take the environment over, test, decide, request the restore. */
+async function testManualDeployment(run: QaRun): Promise<void> {
+  const { ctx, actor, item, lease, resource, environment, subject, minimum } = run;
+  await markRunning(ctx.db, item.id, lease.fencingToken, ctx.now(), actor);
+  const recorded = await candidateDeploymentOf(ctx.db, item.id);
+  if (!recorded) throw new Error(`${item.id} has no recorded deployment to test.`);
+  const held = await activeLease(ctx.db, 'resource', resource.id);
+  if (!held || held.status !== 'active' || held.ownerItemId !== item.id) throw new Error(`${resource.id} is not held for ${item.id}${held ? ` (held for ${held.ownerItemId ?? 'nothing'} by ${held.holder.id})` : ''}.`);
+  // A newer token: whatever the operator still sends with the old one is refused from here on.
+  const resourceLease = await transferLease(ctx.db, held.leaseId, held.fencingToken, { holder: { kind: 'worker', id: ctx.workerId }, term: { ttlSeconds: ctx.ttlSeconds } }, ctx.now(), actor);
+  const deployOk = recorded.details.outcome === 'deployed';
+  const declared = String(recorded.details.declared ?? '');
+
+  let verification = NOT_DEPLOYED;
+  let suite: SuiteResult | null = null;
+  let healthyAfter: boolean | null = null;
+  try {
+    await withHeartbeat(ctx, [lease, resourceLease], async () => {
+      // Again, now: the version the operator reported is not necessarily the one running when the suite starts.
+      if (deployOk) verification = await probeDeployment(environment, subject.commit, declared);
+      if (deployOk && verification.ready && levelAtLeast(verification.level, minimum)) {
+        ({ suite, healthyAfter } = await runSuite(run, () => isReady(environment)));
+      }
+      await run.status('COLLECTING');
+    });
+  } catch (error) {
+    await run.status('QUARANTINED', { note: `QA ${item.id} aborted: ${(error as Error).message}` });
+    await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'quarantined after an aborted QA run', actor);
+    throw error;
+  }
+
+  const judgement = deriveQaVerdict({ deployOk, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
+  const finalSuite = suite as SuiteResult | null;
+  const operatorLog = typeof recorded.details.log_file === 'string' ? recorded.details.log_file : null;
+  const evidence = writeQaEvidence(
+    run,
+    { commit: subject.commit, adapter: 'manual', ...recorded.details },
+    verification,
+    finalSuite,
+    { name: 'operator-log.txt', kind: 'logs', content: operatorLog ? readText(operatorLog) : 'The operator attached no deployment log.' },
+    { ...judgement, suiteRef: run.qa.suite.ref, healthyAfter },
+  );
+  await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
+
+  const now = ctx.now();
+  const restore = resource.baselineSha
+    ? prepareDeployment({ qa: item, project: run.project, resource, id: newItemId(now), purpose: 'restore', commit: resource.baselineSha, branch: run.project.profile.defaultBranch, base: null, minimum, dataDir: ctx.dataDir, now })
+    : null;
+  const counts = countsOf(finalSuite);
+  // The verdict does not wait for the restore: a rework needs no environment, only the person's restore does.
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restore ? ` The environment waits for its restore (${restore.id}).` : '');
+  await tx(ctx.db, async (client) => {
+    if (restore) {
+      await setResourceStatus(client, resource.id, 'RESTORING', now, actor, { workItemId: item.id });
+      const until = addSeconds(now, (run.qa.environment.manual?.requestHours ?? DEFAULT_REQUEST_HOURS) * 3600);
+      await holdForRestore(client, resourceLease, restore.id, until, now, actor);
+      await submit(client, restore, now, actor);
+    } else {
+      await setResourceStatus(client, resource.id, 'RELEASING', now, actor, { workItemId: item.id });
+      await setResourceStatus(client, resource.id, 'AVAILABLE', now, actor, { workItemId: item.id });
+      await releaseLease(client, resourceLease.leaseId, resourceLease.fencingToken, now, 'released: no baseline to restore', actor);
+    }
+    await completeItem(client, item.id, lease.fencingToken, {
+      status: judgement.status,
+      verdict: judgement.verdict,
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}` },
+    }, now, actor);
+    await submit(client, followUp, now, actor);
+  });
+  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; ${restore ? `restore requested: ${restore.id}` : 'environment released'}) -> ${followUp.type} ${followUp.id}`);
+}
+
+function readText(file: string): string {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return `The operator log ${file} could not be read.`;
+  }
 }

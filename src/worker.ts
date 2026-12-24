@@ -9,6 +9,7 @@ import { deliverPending, type Notifier } from './notify.ts';
 import { claimNext, completeItem, recoverWorkItem, type WorkItem } from './queue.ts';
 import { markStopped, registerWorker, setCurrentItem, stopRequested, touchWorker } from './workers.ts';
 import { expireLeases, expireLeasesOfHolder, recoverLease, type Lease } from './leases.ts';
+import { expireDeploymentRequests } from './qa/deploy-manual.ts';
 import { setResourceStatus } from './qa/resources.ts';
 import { actorOf, type HandlerContext } from './handlers/context.ts';
 import { handleDelivery } from './handlers/delivery.ts';
@@ -107,6 +108,7 @@ export async function runWorker(ctx: HandlerContext, options: WorkerOptions): Pr
             break;
           }
           await expireLeases(ctx.db, ctx.now(), actorOf(ctx));
+          for (const expired of await expireDeploymentRequests(ctx.db, ctx.now(), actorOf(ctx))) ctx.log(`${expired.id}: nobody claimed the deployment in time; its QA waits for you in ${expired.approvalId}`);
           await notify(ctx, options.notifiers);
           const claimed = await claimNext(ctx.db, { workerId: ctx.workerId, capabilities: options.capabilities, pools: options.pools, ttlSeconds: ctx.ttlSeconds, now: ctx.now() });
           if (errorStreak > 0) ctx.log(`recovered after ${errorStreak} error(s)`);

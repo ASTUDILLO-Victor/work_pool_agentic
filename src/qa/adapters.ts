@@ -1,11 +1,30 @@
 // Contracts of the QA adapters. The QA handler only knows these; Docker Compose, node:test and
-// k0lmena are the implementations so far, a manual deployment comes later behind the same contracts.
+// k0lmena are the implementations so far. A manual deployment has no deploy() at all: a person
+// deploys, and the harness requests, holds, checks and records it (src/qa/deploy-manual.ts).
+import type { Risk } from '../queue.ts';
+
+/**
+ * A person deploys this environment (QA.txt v1.1 section 2, mode human_out_of_band; WP-ADR-033).
+ * In the steps, ${COMMIT}, ${BRANCH}, ${REPO} and ${URL} become the values of each request.
+ */
+export interface ManualDeployment {
+  /** The runbook the operator follows, one step per entry. */
+  steps: string[];
+  /** A deployment request nobody claims within this time is cancelled. Default 24 hours. */
+  requestHours?: number;
+  /** How long a claim holds the environment before it is flagged overdue. Default 120 minutes. */
+  deployMinutes?: number;
+}
 
 export interface Environment {
   resourceId: string;
   url: string;
-  composeFile: string;
-  port: number;
+  /** Docker Compose deployment only. */
+  composeFile?: string;
+  /** Docker Compose deployment only: the host port the stack publishes. */
+  port?: number;
+  /** Set when a person deploys instead of the harness. */
+  manual?: ManualDeployment;
   readyPath: string;
   versionPath: string;
   readyTimeoutSeconds: number;
@@ -36,6 +55,16 @@ const LEVEL_RANK: Record<VerificationLevel, number> = { UNVERIFIED: 0, OPERATOR_
 
 export function levelAtLeast(level: VerificationLevel, minimum: VerificationLevel): boolean {
   return LEVEL_RANK[level] >= LEVEL_RANK[minimum];
+}
+
+/**
+ * Lowest level that lets QA judge a change of this risk. Default MACHINE_VERIFIED. An R3 change needs
+ * the exact identity of what runs, so an operator's word is never enough for it, whatever the profile
+ * says (QA.txt v1.1 section 2.3).
+ */
+export function minimumLevelFor(minimums: Partial<Record<Risk, VerificationLevel>> | undefined, risk: Risk): VerificationLevel {
+  const configured = minimums?.[risk] ?? 'MACHINE_VERIFIED';
+  return risk === 'R3' && !levelAtLeast(configured, 'ARTIFACT_VERIFIED') ? 'ARTIFACT_VERIFIED' : configured;
 }
 
 export interface DeployResult {
