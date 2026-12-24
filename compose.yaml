@@ -11,7 +11,7 @@ services:
       POSTGRES_USER: harness
       POSTGRES_PASSWORD: ${HARNESS_PG_PASSWORD:?HARNESS_PG_PASSWORD is not set}
     ports:
-      - "127.0.0.1:${HARNESS_PG_PORT:-55432}:5432"
+      - "127.0.0.1:${HARNESS_PG_PORT:-45432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

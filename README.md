@@ -30,7 +30,7 @@ Un fallo de checks, revisión o QA crea un retrabajo con los hallazgos textuales
 ```
 npm install
 npm run harness -- init        # crea %USERPROFILE%\.harness\harness.env (contraseña aleatoria y carpeta de datos)
-npm run harness -- db up       # PostgreSQL en 127.0.0.1:55432, con migraciones
+npm run harness -- db up       # PostgreSQL en 127.0.0.1:45432, con migraciones
 npm run harness -- doctor      # termina en 0 si todo está listo
 npm run harness -- pilot init  # crea demo-app y demo-qa en la carpeta de datos y registra el ambiente qa-demo-app
 ```

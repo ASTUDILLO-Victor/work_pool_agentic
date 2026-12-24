@@ -12,7 +12,7 @@ export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url
 const PG_USER = 'harness';
 const PG_DATABASE = 'harness';
 const PG_HOST = '127.0.0.1';
-const DEFAULT_PG_PORT = 55432;
+const DEFAULT_PG_PORT = 45432;
 
 export const REQUIRED_KEYS = ['HARNESS_PG_PASSWORD', 'HARNESS_DATA_DIR'] as const;
 
