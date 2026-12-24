@@ -124,6 +124,8 @@ export function qaItem(parent: WorkItem, project: Project, subject: Subject, now
     requires: ['docker', 'git'],
     resource_id: qa.environment.resourceId,
     subject,
+    // QA does not run them, but a QA failure hands them to its rework, which cannot be admitted without checks.
+    checks: parent.envelope.checks,
   });
 }
 
