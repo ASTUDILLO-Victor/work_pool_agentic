@@ -11,13 +11,36 @@ submit dev ─► dev     un agente (Opus) cambia el código en su propio worktr
                       compara los archivos con el alcance y hace commit en la rama del item
           ─► review   otro agente, con contexto limpio y sin poder escribir, juzga el diff;
                       puede correr los checks del item (WP-ADR-018)
-          ─► qa       sin modelo: despliega el commit exacto con Docker Compose, o se lo pide a una
-                      persona (WP-ADR-033); verifica /version o la etiqueta de la imagen, corre la
-                      suite de QA fijada, guarda evidencia y restaura el baseline
+          ─► qa       despliega el commit exacto con Docker Compose, o se lo pide a una persona
+                      (WP-ADR-033); verifica /version o la etiqueta de la imagen, corre la suite de
+                      QA fijada, guarda evidencia y restaura el baseline. Si fallan pruebas, un Lead
+                      (Opus, solo lectura) clasifica la causa de cada una (WP-ADR-034)
           ─► approval la persona decide en la bandeja; la aprobación queda atada al hash del commit y del diff
 ```
 
-Un fallo de checks, revisión o QA crea un retrabajo con los hallazgos textuales, hasta dos ciclos; después decide la persona. Las fallas de QA viajan por la cadena como contrato del producto. El Harness nunca hace merge ni push.
+Un fallo de checks, revisión o QA de producto crea un retrabajo con los hallazgos textuales, hasta dos ciclos; después decide la persona. Las fallas de QA de producto viajan por la cadena como contrato del producto. El Harness nunca hace merge ni push.
+
+## Clasificación de fallos de QA (WP-ADR-034)
+
+Un QA puede fallar con la versión correcta desplegada y el ambiente sano. En ese caso, antes de decidir, un Lead clasifica cada prueba fallida en una de las cuatro clases de `estandares-qa.md`. El Lead es un agente Opus de solo lectura y no corre comandos. Lee el diff, la aplicación en el commit probado, la suite en su versión fijada, los mensajes y los logs.
+
+| Causa | Veredicto | Sigue |
+|---|---|---|
+| producto | `FAILED` | retrabajo en dev; solo estas fallas son el contrato |
+| datos o automatización | `BLOCKED` | tu bandeja, sin retrabajo ni contrato: la suite vive en otro repositorio |
+| ambiente | `INFRA_FAILURE` | tu bandeja |
+
+Las clases se combinan así:
+- **Ambiente:** con una sola falla de ambiente, la corrida no sirve para juzgar el producto.
+- **Producto:** si no hay fallas de ambiente y hay alguna de producto, el cambio falla. El retrabajo recibe también la lectura del Lead y la lista de las fallas que no son suyas.
+
+**Límites:**
+- **El veredicto lo calcula el código.** El Lead no puede convertir una falla en aprobada.
+- **Ante la duda, producto.** Una falla que el Lead no clasifica, o una corrida del Lead que falla, cuenta como producto, igual que antes del Lead.
+- **Cuándo corre.** Solo cuando el veredicto es `FAILED`, y con el ambiente ya liberado. Con despliegue manual, el ambiente sigue esperando la restauración de la persona.
+- **Dónde queda.** La clasificación queda en la evidencia (`classification.json`) y la corrida en `runs`. `verdict.json` guarda el veredicto previo a la clasificación cuando cambió.
+
+El perfil puede ajustar el agente con `qa.lead`. Por defecto usa esfuerzo medio, 1 USD y 10 minutos. En las dos corridas reales con demo-app tardó unos 30 s y costó entre 0,13 y 0,27 USD.
 
 ## Requisitos
 
@@ -254,7 +277,7 @@ npm run harness -- deliver <id>                 # un cambio aprobado antes de WP
 src/queue.ts, src/leases.ts      work items y leases con fencing
 src/events.ts                    registro de eventos encadenado por hash
 src/guard/                       guardia de política (decisión pura + hook)
-src/handlers/                    spec, dev, review, qa, delivery; veredictos y traspasos
+src/handlers/                    spec, dev, review, qa (con el Lead), delivery; veredictos y traspasos
 src/upstream.ts, src/delivery.ts espejo de la rama del equipo y entrega con push manual (WP-ADR-032)
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia

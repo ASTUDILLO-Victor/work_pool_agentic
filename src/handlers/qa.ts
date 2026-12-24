@@ -20,6 +20,7 @@ import { getResource, setResourceStatus, type Resource, type ResourceStatus } fr
 import { completeItem, markRunning, returnToQueue, submit, suspendItem, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { actorOf, withHeartbeat, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, newItemId, reworkCount, reworkItem, type Subject } from './followups.ts';
+import { classifyFailures, FAILURE_CAUSES, type LeadResult } from './lead.ts';
 import { deriveQaVerdict, type DevJudgement } from './verdicts.ts';
 
 async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: string; resourceId: string; purpose: 'candidate' | 'restore'; adapter: string; commit: string; verification: Verification; minimum: VerificationLevel; result: DeployResult; startedAt: Date; finishedAt: Date }): Promise<void> {
@@ -74,30 +75,58 @@ async function runSuite(run: QaRun, healthy: () => Promise<boolean>): Promise<{ 
   return { suite, healthyAfter: await healthy() };
 }
 
-function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown) {
+function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown, lead: LeadResult | null) {
   return writeEvidence(path.join(run.ctx.dataDir, 'evidence', run.item.id), run.item.id, [
     { name: 'deployment.json', kind: 'deployment', content: JSON.stringify(deployment, null, 2) },
     { name: 'version.json', kind: 'version', content: JSON.stringify(verification, null, 2) },
     ...(suite?.reports ?? []),
     { name: 'suite-output.txt', kind: 'suite-output', content: suite?.output ?? '' },
     logs,
+    ...classificationFile(lead),
     { name: 'verdict.json', kind: 'verdict', content: JSON.stringify(verdict, null, 2) },
   ]);
 }
 
-/** Who acts on the verdict: the person for a pass or anything a rework cannot fix, a rework for a product failure. */
-async function followUpOf(run: QaRun, judgement: DevJudgement, counts: string, manifestSha256: string, environmentNote: string): Promise<WorkItemEnvelope> {
+/**
+ * Who acts on the verdict: the person for a pass or anything a rework cannot fix, a rework for a
+ * product failure. With the Lead's classification, the contract holds only the product failures.
+ */
+async function followUpOf(run: QaRun, judgement: DevJudgement, counts: string, manifestSha256: string, environmentNote: string, lead: LeadResult | null): Promise<WorkItemEnvelope> {
   const { item, subject } = run;
   const now = run.ctx.now();
+  const notes = lead?.notes ?? [];
   if (judgement.verdict === 'PASSED') {
     return approvalItem(item, subject, `QA passed on ${subject.commit.slice(0, 12)}: ${counts}. Evidence manifest ${manifestSha256.slice(0, 12)}.`, now);
   }
   if (judgement.verdict === 'FAILED' && (await reworkCount(run.ctx.db, item.id)) < MAX_REWORK_CYCLES) {
-    const findings = [...judgement.reasons, 'The QA suite is the product contract and lives in another repository: change the code, not the expectations.'];
-    return reworkItem(item, findings, { baseRef: subject.commit, baseSha: subject.base }, now, judgement.reasons);
+    const findings = [...judgement.reasons, ...notes, 'The QA suite is the product contract and lives in another repository: change the code, not the expectations.'];
+    return reworkItem(item, findings, { baseRef: subject.commit, baseSha: subject.base }, now, lead ? lead.contract : judgement.reasons);
   }
-  return approvalItem(item, subject, `QA ${judgement.verdict}: ${judgement.reasons.join(' | ')}${environmentNote}`, now);
+  return approvalItem(item, subject, `QA ${judgement.verdict}: ${[...judgement.reasons, ...notes].join(' | ')}${environmentNote}`, now);
 }
+
+/** The Lead classifies the failures of a FAILED run (WP-ADR-034); any other verdict needs no classification. */
+async function classify(run: QaRun, judgement: DevJudgement, suite: SuiteResult | null, level: VerificationLevel, logs: string, leases: Lease[]): Promise<LeadResult | null> {
+  if (judgement.verdict !== 'FAILED' || !suite || suite.failures.length === 0) return null;
+  const lead = await classifyFailures(run.ctx, { item: run.item, lease: leases, project: run.project, subject: run.subject, level, suite, logs });
+  const tally = FAILURE_CAUSES.map((cause) => `${lead.classification.failures.filter((f) => f.cause === cause).length} ${cause}`).join(', ');
+  run.ctx.log(`${run.item.id}: Lead classified the failures (${tally}) -> ${lead.judgement.verdict}`);
+  return lead;
+}
+
+const classificationFile = (lead: LeadResult | null) =>
+  lead ? [{ name: 'classification.json', kind: 'classification', content: JSON.stringify({ leadRun: lead.runId, verdict: lead.judgement.verdict, ...lead.classification }, null, 2) }] : [];
+
+/** verdict.json: the verdict, and the one the code computed before the Lead's classification when they differ. */
+const verdictRecord = (run: QaRun, judgement: DevJudgement, computed: DevJudgement, healthyAfter: boolean | null) => ({
+  ...judgement,
+  ...(judgement.verdict !== computed.verdict ? { beforeClassification: computed.verdict } : {}),
+  suiteRef: run.qa.suite.ref,
+  healthyAfter,
+});
+
+const classificationDetails = (lead: LeadResult | null) =>
+  lead ? { lead_run: lead.runId, classification: lead.classification.failures.map((f) => ({ test: f.test, cause: f.cause, classified: f.classified })) } : {};
 
 const countsOf = (suite: SuiteResult | null): string => (suite ? `${suite.passed}/${suite.total} tests passed` : 'the suite did not run');
 
@@ -181,10 +210,8 @@ async function composeQa(run: QaRun): Promise<void> {
     throw error;
   }
 
-  const judgement = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
+  const computed = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
   const finalSuite = suite as SuiteResult | null;
-  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, { ...judgement, suiteRef: run.qa.suite.ref, healthyAfter });
-  await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
 
   // Restore the baseline before releasing the environment, whatever the verdict (section 11).
   try {
@@ -214,13 +241,19 @@ async function composeQa(run: QaRun): Promise<void> {
     await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'quarantined: restore not verified', actor);
   }
 
+  // The environment is already free when the Lead reads the failures: classifying takes minutes, not the environment.
+  const lead = await classify(run, computed, finalSuite, verification.level, logs, [lease]);
+  const judgement = lead?.judgement ?? computed;
+  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, judgement, computed, healthyAfter), lead);
+  await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
+
   const counts = countsOf(finalSuite);
-  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restored ? '' : ' The environment is QUARANTINED.');
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restored ? '' : ' The environment is QUARANTINED.', lead);
   await tx(ctx.db, async (client) => {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
       verdict: judgement.verdict,
-      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored, next: `${followUp.type}:${followUp.id}` },
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored, next: `${followUp.type}:${followUp.id}`, ...classificationDetails(lead) },
     }, ctx.now(), actor);
     await submit(client, followUp, ctx.now(), actor);
   });
@@ -270,16 +303,20 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     throw error;
   }
 
-  const judgement = deriveQaVerdict({ deployOk, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
+  const computed = deriveQaVerdict({ deployOk, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
   const finalSuite = suite as SuiteResult | null;
-  const operatorLog = typeof recorded.details.log_file === 'string' ? recorded.details.log_file : null;
+  const operatorLog = typeof recorded.details.log_file === 'string' ? readText(recorded.details.log_file) : 'The operator attached no deployment log.';
+  // The environment stays held while the Lead reads: it waits for a person's restore anyway.
+  const lead = await classify(run, computed, finalSuite, verification.level, operatorLog, [lease, resourceLease]);
+  const judgement = lead?.judgement ?? computed;
   const evidence = writeQaEvidence(
     run,
     { commit: subject.commit, adapter: 'manual', ...recorded.details },
     verification,
     finalSuite,
-    { name: 'operator-log.txt', kind: 'logs', content: operatorLog ? readText(operatorLog) : 'The operator attached no deployment log.' },
-    { ...judgement, suiteRef: run.qa.suite.ref, healthyAfter },
+    { name: 'operator-log.txt', kind: 'logs', content: operatorLog },
+    verdictRecord(run, judgement, computed, healthyAfter),
+    lead,
   );
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
 
@@ -289,7 +326,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     : null;
   const counts = countsOf(finalSuite);
   // The verdict does not wait for the restore: a rework needs no environment, only the person's restore does.
-  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restore ? ` The environment waits for its restore (${restore.id}).` : '');
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restore ? ` The environment waits for its restore (${restore.id}).` : '', lead);
   await tx(ctx.db, async (client) => {
     if (restore) {
       await setResourceStatus(client, resource.id, 'RESTORING', now, actor, { workItemId: item.id });
@@ -304,7 +341,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
       verdict: judgement.verdict,
-      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}` },
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}`, ...classificationDetails(lead) },
     }, now, actor);
     await submit(client, followUp, now, actor);
   });

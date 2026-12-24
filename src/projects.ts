@@ -18,7 +18,12 @@ export interface QaProfile {
   environment: Omit<Environment, 'url'>;
   /** Lowest verification level that lets QA judge a change, per risk (QA.txt v1.1 section 5). Default MACHINE_VERIFIED. */
   minimumLevel?: Partial<Record<Risk, VerificationLevel>>;
+  /** The agent that classifies the cause of each failed QA test (WP-ADR-034). Default DEFAULT_LEAD_SETTINGS. */
+  lead?: AgentSettings;
 }
+
+/** Classifying failures reads a diff, a few tests and logs; it writes and runs nothing. */
+export const DEFAULT_LEAD_SETTINGS: AgentSettings = { effort: 'medium', budgetUsd: 1, timeoutMinutes: 10 };
 
 /** A command the harness runs in every fresh worktree before an agent works there, such as `npm ci`. */
 export interface SetupCommand extends Check {

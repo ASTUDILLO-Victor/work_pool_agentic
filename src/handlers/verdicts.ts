@@ -121,6 +121,10 @@ export interface QaEvidence {
   healthyAfter: boolean | null;
 }
 
+/** A failed QA test as the verdict, the contract and the Lead quote it. */
+export const failedTestLine = (failure: { name: string; message: string }): string => `QA test "${failure.name}" failed: ${failure.message}`;
+export const blockedTestLine = (test: { name: string; message: string }): string => `QA test "${test.name}" cannot run as written: ${test.message}`;
+
 /**
  * The decision matrix of section 7.3. The order matters: a product failure can only be claimed when
  * the right version was deployed and the environment stayed healthy through the tests. A test the
@@ -139,9 +143,9 @@ export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
   if (evidence.suite.setupError) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: [`the suite could not be prepared: ${evidence.suite.setupError}`] };
   if (evidence.healthyAfter === false) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the environment was not healthy after the tests, so failures cannot be blamed on the product'] };
   if (evidence.suite.total === 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: ['the suite ran no test'] };
-  const blocked = (evidence.suite.blocked ?? []).map((t) => `QA test "${t.name}" cannot run as written: ${t.message}`);
+  const blocked = (evidence.suite.blocked ?? []).map(blockedTestLine);
   if (evidence.suite.failed > 0) {
-    return { verdict: 'FAILED', status: 'completed', reasons: [...evidence.suite.failures.map((f) => `QA test "${f.name}" failed: ${f.message}`), ...blocked] };
+    return { verdict: 'FAILED', status: 'completed', reasons: [...evidence.suite.failures.map(failedTestLine), ...blocked] };
   }
   if (blocked.length > 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: blocked };
   if (evidence.suite.exitCode !== 0) return { verdict: 'FAILED', status: 'completed', reasons: [`the suite exited with ${evidence.suite.exitCode}`] };
