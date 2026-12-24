@@ -5,6 +5,7 @@ import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import type { Effort } from './provider/types.ts';
 import type { Environment, SuiteProfile, VerificationLevel } from './qa/adapters.ts';
 import type { Check, Risk } from './queue.ts';
+import type { Upstream } from './upstream.ts';
 
 export interface AgentSettings {
   effort: Effort;
@@ -29,6 +30,11 @@ export interface SetupCommand extends Check {
 export interface ProjectProfile {
   repo: string;
   defaultBranch: string;
+  /**
+   * Set when the repository belongs to a team (WP-ADR-032): the default branch mirrors this upstream
+   * and nothing approved is merged into it locally.
+   */
+  upstream?: Upstream;
   /** Stack, conventions and rules; appended to the system prompt of every run. */
   context: string;
   /** Repository files appended to that context, such as the CLAUDE.md of the service. */

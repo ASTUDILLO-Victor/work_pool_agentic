@@ -1,12 +1,13 @@
-// Pilot 2: Murano V3 inventario. The harness works on its OWN clone of the developer's repository
-// (WP-ADR-019): the working copy in Desktop\AmbienteErpIA is only read, never written, and nothing
-// goes to GitLab. QA runs against the environment's own disposable MySQL and Redis, on a network
-// without egress (WP-ADR-030, which replaced the smoke-only environment of WP-ADR-020).
+// Pilot 2: Murano V3 inventario. The harness works on its OWN clone (WP-ADR-019), whose base branch
+// mirrors the team's branch (WP-ADR-032): for now read from the remote-tracking ref of the
+// developer's copy in Desktop\AmbienteErpIA, which is only read, never written. Nothing goes to
+// GitLab from the harness: a person pushes. QA runs against the environment's own disposable MySQL
+// and Redis, on a network without egress (WP-ADR-030, which replaced the smoke-only WP-ADR-020).
 import fs from 'node:fs';
 import path from 'node:path';
 import { REPO_ROOT } from './config.ts';
 import type { Queryable } from './db/pool.ts';
-import { SYSTEM, type Actor } from './events.ts';
+import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import { git, headSha } from './git.ts';
 import { checkEnvironment, jestFailures, resolveCommand, runSetup } from './handlers/context.ts';
 import { initK0lmenaSuite } from './pilot.ts';
@@ -15,6 +16,7 @@ import { upsertProject, type ProjectProfile, type SetupCommand } from './project
 import type { SuiteProfile } from './qa/adapters.ts';
 import { upsertResource } from './qa/resources.ts';
 import type { Check } from './queue.ts';
+import { syncMirror, type MirrorSync, type Upstream } from './upstream.ts';
 
 export const MV3_INVENTARIO = 'mv3-inventario';
 const ENVIRONMENT = 'qa-mv3-inventario';
@@ -88,6 +90,10 @@ export interface MuranoOptions {
   /** Default node-test. k0lmena needs `k0lmenaSource` the first time, to create its suite repository. */
   suite?: 'node-test' | 'k0lmena';
   k0lmenaSource?: string;
+  /** Ref of the source to mirror. Default: the remote-tracking ref of the base branch (the developer's copy). */
+  upstreamRef?: string;
+  /** Replace a base branch that has local commits (merges from before WP-ADR-032), tagging its old head first. */
+  resetBase?: boolean;
 }
 
 /** The QA suite of the profile, creating its repository the first time. */
@@ -111,11 +117,12 @@ export interface MuranoResult {
   baseSha: string;
   baselineFailures: string[];
   profile: ProjectProfile;
+  sync: MirrorSync;
 }
 
 /**
- * Registers (or refreshes) mv3-inventario: clones the developer's repository if needed, brings the
- * base branch up to date, installs dependencies, records the failing tests of the base branch and
+ * Registers (or refreshes) mv3-inventario: creates the harness clone if needed, mirrors the team's
+ * base branch into it, installs dependencies, records the failing tests of the base branch and
  * registers the project and its QA environment. Only reads the source repository.
  */
 export async function addMuranoInventario(
@@ -130,12 +137,24 @@ export async function addMuranoInventario(
   if (!fs.existsSync(path.join(source, '.git'))) throw new Error(`${source} is not a git repository.`);
   const clone = path.join(dataDir, 'projects', MV3_INVENTARIO);
   if (!fs.existsSync(clone)) {
-    log(`Cloning ${source} (${BASE_BRANCH}) into ${clone}`);
-    git(path.dirname(clone), 'clone', '-q', '--branch', BASE_BRANCH, source, clone);
-  } else {
-    log(`Updating ${BASE_BRANCH} of ${clone} from ${source}`);
-    git(clone, 'checkout', '-q', BASE_BRANCH);
-    git(clone, 'pull', '-q', '--ff-only', 'origin', BASE_BRANCH);
+    // An empty repository: it holds only the mirrored branch, not the developer's other branches.
+    log(`Creating the harness clone ${clone}`);
+    fs.mkdirSync(clone, { recursive: true });
+    git(clone, 'init', '-q', '-b', BASE_BRANCH);
+  }
+  const upstream: Upstream = { source, ref: options.upstreamRef ?? `refs/remotes/origin/${BASE_BRANCH}` };
+  log(`Mirroring ${BASE_BRANCH} from ${upstream.ref} of ${source}`);
+  const resetTag = options.resetBase ? `harness/pre-mirror-${now.toISOString().slice(0, 10)}` : undefined;
+  const sync = syncMirror(clone, upstream, BASE_BRANCH, resetTag ? { resetTag } : {});
+  log(
+    sync.outcome === 'unchanged'
+      ? `${BASE_BRANCH} already at ${sync.to.slice(0, 12)} (upstream commit of ${sync.upstreamDate})`
+      : `${BASE_BRANCH} ${sync.outcome} ${sync.from?.slice(0, 12) ?? '(new)'} -> ${sync.to.slice(0, 12)} (upstream commit of ${sync.upstreamDate})${sync.keptAs ? `; the old head is kept as tag ${sync.keptAs}` : ''}`,
+  );
+  if (sync.outcome !== 'unchanged') {
+    await tx(db, async (client) => {
+      emit(client, { type: 'project.base_synced', actor, occurredAt: now, projectId: MV3_INVENTARIO, payload: { branch: BASE_BRANCH, upstream: { ...upstream }, ...sync } });
+    });
   }
   ensureNpmrc(dataDir);
   log('Installing dependencies (npm ci)');
@@ -150,6 +169,7 @@ export async function addMuranoInventario(
   const profile: ProjectProfile = {
     repo: clone,
     defaultBranch: BASE_BRANCH,
+    upstream,
     context: CONTEXT,
     setup: SETUP,
     dev: {
@@ -187,5 +207,5 @@ export async function addMuranoInventario(
   };
   await upsertProject(db, MV3_INVENTARIO, profile, now, actor);
   await upsertResource(db, { id: ENVIRONMENT, projectId: MV3_INVENTARIO, url: `http://127.0.0.1:${QA_PORT}`, baselineSha: baseSha }, now, actor);
-  return { clone, baseSha, baselineFailures, profile };
+  return { clone, baseSha, baselineFailures, profile, sync };
 }

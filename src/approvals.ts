@@ -128,7 +128,13 @@ export async function decideApproval(
 
   // Forward slashes: git accepts them on Windows, and the line then works in bash, PowerShell and cmd alike.
   // A specification is not merged on its own: it reaches the default branch with the items built on it.
-  const mergeCommand = decision === 'approved' && subject && !approvesSpec(item) ? `git -C "${subject.repo.replace(/\\/g, '/')}" merge --no-ff ${subject.branch}` : null;
+  // A base branch that mirrors a team's branch never takes a local merge (WP-ADR-032).
+  let mergeCommand: string | null = null;
+  if (decision === 'approved' && subject && !approvesSpec(item)) {
+    const upstream = (await requireProject(db, item.projectId)).profile.upstream;
+    if (upstream) notices.push(`Nothing is merged locally: the base branch mirrors ${upstream.ref} of ${upstream.source}. The change reaches the team as a delivery branch that a person pushes (WP-ADR-032).`);
+    else mergeCommand = `git -C "${subject.repo.replace(/\\/g, '/')}" merge --no-ff ${subject.branch}`;
+  }
   return { item: closed, subjectHash, mergeCommand, queued, notices };
 }
 

@@ -44,12 +44,16 @@ Setup
                              k0lmena (demo-qa-k0lmena), whose engine is copied from the HEAD commit of
                              the k0lmenIA repository the first time. Run it again to switch suites.
   project add mv3-inventario --source <path to the inventario repository> [--suite k0lmena --k0lmenia <path>]
-                             Clone it (or update the clone), install dependencies, record the failing
-                             tests of its base branch and register it with its QA environment, which
-                             has its own disposable database. The source repository is only read. The
-                             suite is node:test (mv3-inventario-qa) or, with --suite k0lmena, the
-                             scenarios of mv3-inventario-qa-k0lmena, whose engine is copied from the
-                             HEAD commit of the k0lmenIA repository the first time.
+                             [--upstream-ref <ref>] [--reset-base]
+                             Mirror the team's base branch into the harness clone (WP-ADR-032), install
+                             dependencies, record the failing tests of that branch and register it with
+                             its QA environment, which has its own disposable database. The source is
+                             only read; the mirrored ref defaults to its refs/remotes/origin/development
+                             (GitLab as of the source's last fetch). The base branch only moves by
+                             fast-forward: --reset-base replaces one with local commits, tagging its old
+                             head first. The suite is node:test (mv3-inventario-qa) or, with --suite
+                             k0lmena, the scenarios of mv3-inventario-qa-k0lmena, whose engine is copied
+                             from the HEAD commit of the k0lmenIA repository the first time.
   project refresh <id>       After a merge: point the QA environment's baseline at the head of the
                              default branch. Fast; it does not reinstall nor re-record failing tests.
 
@@ -562,11 +566,14 @@ async function main(argv: string[]): Promise<number> {
         const suite = option(rest, '--suite') ?? 'node-test';
         if (suite !== 'node-test' && suite !== 'k0lmena') throw new Error('--suite is node-test or k0lmena.');
         const k0lmenaSource = option(rest, '--k0lmenia');
+        const upstreamRef = option(rest, '--upstream-ref');
         return withPool(config, async (pool) => {
           await migrate(pool);
           const result = await addMuranoInventario(pool, config.dataDir, path.resolve(source), new Date(), (message) => console.log(message), person(), {
             suite,
             ...(k0lmenaSource ? { k0lmenaSource: path.resolve(k0lmenaSource) } : {}),
+            ...(upstreamRef ? { upstreamRef } : {}),
+            resetBase: rest.includes('--reset-base'),
           });
           console.log(`Registered ${MV3_INVENTARIO} at ${result.baseSha.slice(0, 12)} (${result.profile.defaultBranch}).`);
           console.log(`Failing tests on the base branch, kept as the baseline (${result.baselineFailures.length}):`);
