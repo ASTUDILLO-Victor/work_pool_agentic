@@ -3,12 +3,12 @@
 // the approval is refused as stale. Merging stays a human action (A5): the harness only prints it.
 // On a project whose base branch mirrors a team's branch, approving a change queues its delivery,
 // and approving the delivery (A4) gives the person the push to run (WP-ADR-032).
-import type { Pool, Queryable } from './db/pool.ts';
+import type { Pool, PoolClient, Queryable } from './db/pool.ts';
 import { planDelivery, pushCommand, type PushCommand } from './delivery.ts';
 import { canonicalJson, emit, tx, type Actor } from './events.ts';
 import { branchExists, diffText, git, headSha, sha256 } from './git.ts';
-import { deliveryOf, specRevisionItem, specTaskItem, specTaskOf, type Subject } from './handlers/followups.ts';
-import { requireProject } from './projects.ts';
+import { approvalItem, deliveryOf, specRevisionItem, specTaskItem, specTaskOf, suiteOverrideOf, type Subject } from './handlers/followups.ts';
+import { requireProject, upsertProject } from './projects.ts';
 import { closeHumanItem, getWorkItem, submit, type WorkItem, type WorkItemEnvelope } from './queue.ts';
 import type { SpecPlan } from './spec/plan.ts';
 
@@ -58,6 +58,30 @@ export interface DecisionResult {
 }
 
 const approvesSpec = (item: WorkItem): boolean => item.envelope.approves === 'spec';
+const approvesSuite = (item: WorkItem): boolean => item.envelope.approves === 'suite';
+
+/**
+ * Approving a suite change (WP-ADR-041): the project pins the approved version of its suite, and the
+ * change that version let QA judge comes to the person next. Refused if the pinned suite moved since
+ * the fix started from it. Rejecting leaves everything as it was.
+ */
+async function decideSuite(client: PoolClient, item: WorkItem, decision: 'approved' | 'rejected', now: Date, actor: Actor): Promise<{ envelope: WorkItemEnvelope | null; description: string; notice: string }> {
+  const override = suiteOverrideOf(item)!;
+  if (decision === 'rejected') {
+    return { envelope: null, description: '', notice: `The suite stays pinned at ${override.from_ref.slice(0, 12)}, and the change's QA stays BLOCKED. The proposed fix is kept on ${override.subject.branch} in ${override.subject.repo}.` };
+  }
+  const project = await requireProject(client, item.projectId);
+  const qa = project.profile.qa;
+  if (!qa || qa.suite.repo !== override.subject.repo) throw new StaleApprovalError(`Approval refused: project ${project.id} no longer runs the suite of ${override.subject.repo}.`);
+  if (qa.suite.ref !== override.from_ref) throw new StaleApprovalError(`Approval refused: the project pins its suite at ${qa.suite.ref.slice(0, 12)} now, and this fix started from ${override.from_ref.slice(0, 12)}.`);
+  await upsertProject(client, project.id, { ...project.profile, qa: { ...qa, suite: { ...qa.suite, ref: override.ref } } }, now, actor);
+  emit(client, { type: 'qa.suite_pinned', actor, occurredAt: now, projectId: project.id, workItemId: item.id, payload: { repo: override.subject.repo, from: override.from_ref, to: override.ref, branch: override.subject.branch } });
+  const qaRun = item.parentId ? await getWorkItem(client, item.parentId) : null;
+  const changeSubject = (item.envelope.change_subject ?? null) as Subject | null;
+  if (!qaRun || !changeSubject) return { envelope: null, description: '', notice: `The suite is pinned at ${override.ref.slice(0, 12)}; the change it was fixed for could not be found.` };
+  const next = approvalItem(qaRun, changeSubject, `QA passed on ${changeSubject.commit.slice(0, 12)} with the suite now pinned at ${override.ref.slice(0, 12)} (approved in ${item.id}). Decide on the change.`, now);
+  return { envelope: next, description: `the change ${changeSubject.branch} at ${changeSubject.commit.slice(0, 12)}, which QA passed with the suite you just approved`, notice: `The project now pins its suite at ${override.ref.slice(0, 12)}. The fix lives on ${override.subject.branch} in ${override.subject.repo}: take it to the team's suite if the suite is theirs.` };
+}
 
 /**
  * What a decision sets in motion within a specification (WP-ADR-028): approving the spec starts its
@@ -128,14 +152,15 @@ export async function decideApproval(
     const done = await closeHumanItem(client, itemId, { status: 'completed', verdict: decision === 'approved' ? 'PASSED' : 'FAILED', details: { decision, subjectHash, note: note ?? null, ...(revise ? { revise } : {}) } }, now, actor);
     emit(client, { type: 'approval.decided', actor, occurredAt: now, projectId: item.projectId, workItemId: itemId, payload: { decision, subjectHash, commit: subject?.commit ?? null, policy: APPROVAL_POLICY_VERSION } });
     // In the same transaction: a decision and what it starts are recorded together or not at all.
-    const followUp = await followUpOf(client, item, decision, subject, note, revise, now);
+    const followUp = approvesSuite(item) ? await decideSuite(client, item, decision, now, actor) : await followUpOf(client, item, decision, subject, note, revise, now);
     if (followUp.envelope) await submit(client, followUp.envelope, now, actor);
     const queued = followUp.envelope ? [{ id: followUp.envelope.id, description: followUp.description }] : [];
     const notices = followUp.notice ? [followUp.notice] : [];
 
     // A base branch that mirrors a team's branch never takes a local merge: the change is delivered (WP-ADR-032).
+    // A suite change is not delivered: the project pins it, and its own approval of the change follows.
     const project = await requireProject(client, item.projectId);
-    if (decision === 'approved' && subject && project.profile.upstream && !deliveryOf(item)) {
+    if (decision === 'approved' && subject && project.profile.upstream && !deliveryOf(item) && !approvesSuite(item)) {
       const plan = await planDelivery(client, item, project, now);
       if ('problem' in plan) {
         notices.push(`Nothing is merged locally (WP-ADR-032) and nothing is delivered now: ${plan.problem}.`);
@@ -153,7 +178,7 @@ export async function decideApproval(
   const delivery = deliveryOf(item);
   if (decision === 'approved' && subject && delivery) {
     push = pushCommand(subject.repo, delivery, subject.commit, String(item.envelope.note ?? ''));
-  } else if (decision === 'approved' && subject && !approvesSpec(item) && !project.profile.upstream) {
+  } else if (decision === 'approved' && subject && !approvesSpec(item) && !approvesSuite(item) && !project.profile.upstream) {
     // Forward slashes: git accepts them on Windows, and the line then works in bash, PowerShell and cmd alike.
     // A specification is not merged on its own: it reaches the default branch with the items built on it.
     mergeCommand = `git -C "${subject.repo.replace(/\\/g, '/')}" merge --no-ff ${subject.branch}`;

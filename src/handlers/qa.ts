@@ -19,7 +19,8 @@ import { isReady } from '../qa/probe.ts';
 import { getResource, setResourceStatus, type Resource, type ResourceStatus } from '../qa/resources.ts';
 import { completeItem, markRunning, returnToQueue, submit, suspendItem, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { actorOf, withHeartbeat, type HandlerContext } from './context.ts';
-import { approvalItem, MAX_REWORK_CYCLES, newItemId, reworkCount, reworkItem, type Subject } from './followups.ts';
+import { approvalItem, deliveryOf, MAX_REWORK_CYCLES, newItemId, reworkCount, reworkItem, suiteApprovalItem, suiteFixCount, suiteFixItem, suiteOverrideOf, type Subject, type SuiteFailure, type SuiteFix } from './followups.ts';
+import { suiteTestFolders } from './suite-fix.ts';
 import { classifyFailures, FAILURE_CAUSES, type LeadResult } from './lead.ts';
 import { retryOrClose } from '../retries.ts';
 import { deriveQaVerdict, type DevJudgement } from './verdicts.ts';
@@ -92,10 +93,18 @@ function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verifica
  * Who acts on the verdict: the person for a pass or anything a rework cannot fix, a rework for a
  * product failure. With the Lead's classification, the contract holds only the product failures.
  */
-async function followUpOf(run: QaRun, judgement: DevJudgement, counts: string, manifestSha256: string, environmentNote: string, lead: LeadResult | null): Promise<WorkItemEnvelope> {
+async function followUpOf(run: QaRun, judgement: DevJudgement, counts: string, manifestSha256: string, environmentNote: string, lead: LeadResult | null, suite: SuiteResult | null): Promise<WorkItemEnvelope> {
   const { item, subject } = run;
   const now = run.ctx.now();
   const notes = lead?.notes ?? [];
+  const override = suiteOverrideOf(item);
+  if (override) {
+    // QA on a proposed suite never sets anything else in motion: the person decides on the suite first.
+    if (judgement.verdict === 'PASSED' || judgement.verdict === 'PASSED_WITH_WARNINGS') {
+      return suiteApprovalItem(item, override, `QA ${judgement.verdict === 'PASSED' ? 'passed' : 'passed with warnings'} on ${subject.commit.slice(0, 12)} with the suite fixed in ${override.fix_item}: ${counts}. Approve this suite change (${override.subject.branch}, ${override.ref.slice(0, 12)}) to pin it; then you decide on the change.`, now);
+    }
+    return approvalItem(item, subject, `QA ${judgement.verdict} even with the proposed suite ${override.ref.slice(0, 12)}, which is not pinned: ${[...judgement.reasons, ...notes].join(' | ')}${environmentNote}`, now);
+  }
   if (judgement.verdict === 'PASSED') {
     return approvalItem(item, subject, `QA passed on ${subject.commit.slice(0, 12)}: ${counts}. Evidence manifest ${manifestSha256.slice(0, 12)}.`, now);
   }
@@ -103,7 +112,28 @@ async function followUpOf(run: QaRun, judgement: DevJudgement, counts: string, m
     const findings = [...judgement.reasons, ...notes, 'The QA suite is the product contract and lives in another repository: change the code, not the expectations.'];
     return reworkItem(item, findings, { baseRef: subject.commit, baseSha: subject.base }, now, lead ? lead.contract : judgement.reasons);
   }
+  const fix = await suiteFixFor(run, judgement, lead, suite);
+  if (fix) return suiteFixItem(item, fix, now);
   return approvalItem(item, subject, `QA ${judgement.verdict}: ${[...judgement.reasons, ...notes].join(' | ')}${environmentNote}`, now);
+}
+
+/**
+ * A QA blocked only by its suite or its data, as the Lead classified it or because tests cannot run as
+ * written, gets one suite rework per chain (WP-ADR-041). Not within a delivery: the push approval it
+ * leads to cannot wait on a suite change.
+ */
+async function suiteFixFor(run: QaRun, judgement: DevJudgement, lead: LeadResult | null, suite: SuiteResult | null): Promise<SuiteFix | null> {
+  if (judgement.verdict !== 'BLOCKED' || !suite || deliveryOf(run.item)) return null;
+  const blocked: SuiteFailure[] = (suite.blocked ?? []).map((test) => ({ test: test.name, cause: 'automation', reason: 'the suite cannot run it as written', message: test.message }));
+  const classified: SuiteFailure[] = lead && lead.judgement.verdict === 'BLOCKED'
+    ? lead.classification.failures.filter((f) => f.cause === 'data' || f.cause === 'automation').map((f) => ({ test: f.test, cause: f.cause as 'data' | 'automation', reason: f.reason, message: f.message }))
+    : [];
+  // Without a Lead verdict, only a run whose every problem is a test it could not run.
+  if (!lead && (suite.failed > 0 || blocked.length === 0)) return null;
+  const failures = [...classified, ...blocked];
+  if (failures.length === 0 || !fs.existsSync(run.qa.suite.repo)) return null;
+  if ((await suiteFixCount(run.ctx.db, run.item.id)) > 0) return null;
+  return { qa_item: run.item.id, goal: run.item.envelope.goal, suite_repo: run.qa.suite.repo, from_ref: run.qa.suite.ref, allow: suiteTestFolders(run.qa.suite), failures };
 }
 
 /** The Lead classifies the failures of a FAILED run (WP-ADR-034); any other verdict needs no classification. */
@@ -136,8 +166,11 @@ export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease
   if (!adapters) throw new Error('This worker has no QA adapters.');
   const actor = actorOf(ctx);
   const project = await requireProject(ctx.db, item.projectId);
-  const qa = project.profile.qa;
-  if (!qa) throw new Error(`Project ${item.projectId} has no QA profile.`);
+  const pinned = project.profile.qa;
+  if (!pinned) throw new Error(`Project ${item.projectId} has no QA profile.`);
+  // A QA after a suite rework runs the proposed version of the suite instead of the pinned one (WP-ADR-041).
+  const override = suiteOverrideOf(item);
+  const qa = override ? { ...pinned, suite: { ...pinned.suite, ref: override.ref } } : pinned;
   const suiteAdapter = adapters.suites[qa.suite.kind];
   if (!suiteAdapter) throw new Error(`This worker cannot run ${qa.suite.kind} suites.`);
   const subject = item.envelope.subject as Subject;
@@ -255,7 +288,7 @@ async function composeQa(run: QaRun): Promise<void> {
   const judgement = decision.judgement;
 
   const counts = countsOf(finalSuite);
-  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restored ? '' : ' The environment is QUARANTINED.', lead);
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restored ? '' : ' The environment is QUARANTINED.', lead, finalSuite);
   await tx(ctx.db, async (client) => {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
@@ -333,7 +366,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     : null;
   const counts = countsOf(finalSuite);
   // The verdict does not wait for the restore: a rework needs no environment, only the person's restore does.
-  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restore ? ` The environment waits for its restore (${restore.id}).` : '', lead);
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restore ? ` The environment waits for its restore (${restore.id}).` : '', lead, finalSuite);
   await tx(ctx.db, async (client) => {
     if (restore) {
       await setResourceStatus(client, resource.id, 'RESTORING', now, actor, { workItemId: item.id });

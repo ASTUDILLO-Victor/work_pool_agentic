@@ -426,6 +426,11 @@ async function showInbox(pool: Pool): Promise<number> {
       plan?.items.forEach((planned, index) => console.log(`    ${index + 1}. [${planned.risk}] ${planned.goal} (may change ${planned.allow.join(', ')})`));
       if (subject) console.log(`  read it: npm run harness -- spec show ${item.id}`);
       console.log(`  ${subject ? 'approve to start item 1; ' : ''}reject with --revise --note "<changes>" for a new version`);
+    } else if (item.envelope.approves === 'suite' && subject) {
+      const repo = subject.repo.replace(/\\/g, '/');
+      console.log(`  suite change (WP-ADR-041): ${subject.branch} at ${subject.commit.slice(0, 12)}, from the pinned ${subject.base.slice(0, 12)}, in ${repo}`);
+      console.log(`  read it: git -C "${repo}" diff ${subject.base.slice(0, 12)} ${subject.commit.slice(0, 12)}`);
+      console.log('  approving pins this version of the suite, then asks you about the change it let QA judge');
     } else if (delivery && subject) {
       console.log(`  delivery (A4): ${subject.branch} at ${subject.commit.slice(0, 12)}, ${delivery.replayed.length} commit(s) of ${delivery.approval_id} replayed on ${delivery.target} at ${delivery.base.slice(0, 12)}`);
       console.log(`  approving prints the push to ${delivery.push_url}, as a draft merge request into ${delivery.target}`);

@@ -18,12 +18,16 @@ import { handleDev } from './handlers/dev.ts';
 import { handleQa } from './handlers/qa.ts';
 import { handleReview } from './handlers/review.ts';
 import { handleSpec } from './handlers/spec.ts';
+import { suiteFixOf } from './handlers/followups.ts';
+import { handleSuiteFix } from './handlers/suite-fix.ts';
 
 export const WORKER_CAPABILITIES = ['provider:anthropic', 'git', 'docker'];
 export const WORKER_POOLS = ['spec', 'dev', 'review', 'qa', 'delivery'];
 
 type Handler = (ctx: HandlerContext, item: WorkItem, lease: Lease) => Promise<void>;
-const HANDLERS: Partial<Record<WorkItem['type'], Handler>> = { spec: handleSpec, dev: handleDev, rework: handleDev, review: handleReview, qa: handleQa, delivery: handleDelivery };
+// A rework fixes the change (pool dev) or, after a QA blocked on its suite, the suite (pool qa, WP-ADR-041).
+const handleRework: Handler = (ctx, item, lease) => (suiteFixOf(item) ? handleSuiteFix(ctx, item, lease) : handleDev(ctx, item, lease));
+const HANDLERS: Partial<Record<WorkItem['type'], Handler>> = { spec: handleSpec, dev: handleDev, rework: handleRework, review: handleReview, qa: handleQa, delivery: handleDelivery };
 
 export interface WorkerOptions {
   pools: string[];

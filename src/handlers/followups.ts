@@ -23,14 +23,30 @@ export function newItemId(now: Date): string {
   return `WI-${day}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
-/** Rework items in the chain from the root down to this item (inclusive). */
+/**
+ * Rework items of the change in the chain from the root down to this item (inclusive). A suite rework
+ * (WP-ADR-041) fixes the suite, not the change: it does not use up the change's cycles.
+ */
 export async function reworkCount(db: Queryable, itemId: string): Promise<number> {
   const { rows } = await db.query<{ n: number }>(
     `WITH RECURSIVE up AS (
-       SELECT id, parent_id, type FROM work_items WHERE id = $1
+       SELECT id, parent_id, type, envelope FROM work_items WHERE id = $1
        UNION ALL
-       SELECT w.id, w.parent_id, w.type FROM work_items w JOIN up ON w.id = up.parent_id
-     ) SELECT count(*) FILTER (WHERE type = 'rework')::int AS n FROM up`,
+       SELECT w.id, w.parent_id, w.type, w.envelope FROM work_items w JOIN up ON w.id = up.parent_id
+     ) SELECT count(*) FILTER (WHERE type = 'rework' AND NOT envelope ? 'fixes_suite')::int AS n FROM up`,
+    [itemId],
+  );
+  return rows[0]?.n ?? 0;
+}
+
+/** Suite reworks in the chain up to this item: one per chain, so a suite that cannot be fixed goes to the person. */
+export async function suiteFixCount(db: Queryable, itemId: string): Promise<number> {
+  const { rows } = await db.query<{ n: number }>(
+    `WITH RECURSIVE up AS (
+       SELECT id, parent_id, envelope FROM work_items WHERE id = $1
+       UNION ALL
+       SELECT w.id, w.parent_id, w.envelope FROM work_items w JOIN up ON w.id = up.parent_id
+     ) SELECT count(*) FILTER (WHERE envelope ? 'fixes_suite')::int AS n FROM up`,
     [itemId],
   );
   return rows[0]?.n ?? 0;
@@ -233,6 +249,96 @@ export function deliveryItem(approval: WorkItem, request: DeliveryRequest, now: 
     requires: ['git'],
     deliverable: { kind: 'delivery' },
     delivers: request,
+  });
+}
+
+// Suite rework (WP-ADR-041, matrix 7.3): a QA blocked only by its suite or its data gets the suite
+// fixed in a branch of the suite repository, retested on the same commit of the change, and approved
+// by the person on its own before the project pins it.
+
+/** A failed or blocked QA test that is the suite's fault, as the Lead (or the suite itself) put it. */
+export interface SuiteFailure {
+  test: string;
+  cause: 'data' | 'automation';
+  reason: string;
+  message: string;
+}
+
+/** What a suite rework fixes (envelope.fixes_suite). */
+export interface SuiteFix {
+  /** The QA item that was blocked. */
+  qa_item: string;
+  /** The goal of the change under test, for the QA that runs again and the approvals after it. */
+  goal: string;
+  suite_repo: string;
+  /** The pinned version the fix starts from. */
+  from_ref: string;
+  /** Where the agent may write, relative to the suite repository. */
+  allow: string[];
+  failures: SuiteFailure[];
+}
+
+export function suiteFixOf(item: Pick<WorkItem, 'envelope'>): SuiteFix | null {
+  return (item.envelope.fixes_suite as SuiteFix | undefined) ?? null;
+}
+
+/** A QA run on a proposed version of the suite, not the pinned one (envelope.suite_override). */
+export interface SuiteOverride {
+  ref: string;
+  /** The proposed version as a subject: what the person approves. */
+  subject: Subject;
+  fix_item: string;
+  from_ref: string;
+}
+
+export function suiteOverrideOf(item: Pick<WorkItem, 'envelope'>): SuiteOverride | null {
+  return (item.envelope.suite_override as SuiteOverride | undefined) ?? null;
+}
+
+export function suiteFixItem(qa: WorkItem, fix: SuiteFix, now: Date): WorkItemEnvelope {
+  return child(qa, now, 'rework', 'qa', {
+    idempotency_key: `${qa.id}:rework:suite`,
+    goal: `Fix the QA suite where it cannot judge the change: ${fix.failures.length} test(s) blamed on the suite or its data`,
+    inputs: [{ kind: 'suite', repo: fix.suite_repo, ref: fix.from_ref }],
+    requires: ['provider:anthropic', 'git'],
+    deliverable: { kind: 'suite_patch' },
+    subject: qa.envelope.subject,
+    // Admission asks every rework for checks; the real check of a suite fix is running QA again.
+    checks: qa.envelope.checks,
+    fixes_suite: fix,
+  });
+}
+
+/** QA of the same commit of the change, on the proposed version of the suite. */
+export function suiteQaItem(fixItem: WorkItem, project: Project, override: SuiteOverride, now: Date): WorkItemEnvelope {
+  const subject = fixItem.envelope.subject as Subject;
+  return child(fixItem, now, 'qa', 'qa', {
+    // The change's goal again: the approval of the change, at the end, inherits it from here.
+    goal: suiteFixOf(fixItem)?.goal ?? fixItem.envelope.goal,
+    inputs: [{ kind: 'commit', ...subject }, { kind: 'suite', repo: override.subject.repo, ref: override.ref }],
+    requires: qaRequirements(project),
+    resource_id: project.profile.qa!.environment.resourceId,
+    subject,
+    checks: fixItem.envelope.checks,
+    suite_override: override,
+  });
+}
+
+/** The person decides on the suite change alone; approving it pins it and asks about the change next. */
+export function suiteApprovalItem(qa: WorkItem, override: SuiteOverride, note: string, now: Date): WorkItemEnvelope {
+  return child(qa, now, 'approval', 'human', {
+    // Its own key: the approval of the change, which comes after it, is the QA's plain approval.
+    idempotency_key: `${qa.id}:approval:suite`,
+    goal: `Pin the fixed QA suite for: ${qa.envelope.goal}`,
+    inputs: [{ kind: 'commit', ...override.subject }],
+    subject: override.subject,
+    note,
+    approves: 'suite',
+    suite_override: override,
+    // Never a push approval: approving a suite change pushes nothing.
+    delivery: undefined,
+    // The change this suite version let QA judge: its approval comes once the suite is approved.
+    change_subject: qa.envelope.subject,
   });
 }
 

@@ -53,6 +53,26 @@ Las clases se combinan así:
 
 El perfil puede ajustar el agente con `qa.lead`. Por defecto usa esfuerzo medio, 1 USD y 10 minutos. En las dos corridas reales con demo-app tardó unos 30 s y costó entre 0,13 y 0,27 USD.
 
+### Retrabajo de la suite (WP-ADR-041)
+
+A veces un QA queda `BLOCKED` solo por la suite o por sus datos. Pasa cuando el Lead lo clasifica así, o cuando hay pruebas que la suite no puede correr tal como están escritas. En ese caso hay un retrabajo de la suite, en el pool `qa`, como pide la matriz 7.3:
+1. **El arreglo.** Un agente arregla las pruebas en la rama `suite/<id>` del repositorio de la suite.
+   - Puede escribir solo en sus carpetas de pruebas: `test/` en node:test; `api/` y `web/`, `features/` y `steps/`, en k0lmena.
+   - Lee la app en el commit probado y no corre comandos.
+   - No puede aflojar una aserción para aceptar lo que hace la app, salvo que el objetivo del cambio diga que ese es el comportamiento buscado.
+2. **La nueva prueba.** QA vuelve a correr el mismo commit de la app con esa versión de la suite. La rama principal de la suite no se mueve.
+3. **Tu decisión.** Si pasa, te llega una aprobación solo del cambio a la suite, con el comando para leer su diff.
+   - **Si la aprobás,** el proyecto fija esa versión de la suite y recién ahí te llega la aprobación del cambio de la app.
+   - **Si la rechazás,** todo queda como estaba.
+
+**Límites:**
+- **Uno por cadena.** Hay un retrabajo de suite por cadena, y no gasta los ciclos de retrabajo del cambio.
+- **Sin encadenar.** Un QA corrido con la suite propuesta nunca genera más retrabajos: si falla, decidís vos.
+- **Dentro de una entrega no hay retrabajo de suite.**
+- **Lo que no toca.** Un arreglo que escribe fuera de las carpetas de pruebas se descarta. Los datos de la semilla del ambiente, que viven en el repositorio del Harness, quedan para vos.
+
+Corrida real con Opus en demo-app: el objetivo pedía guiones bajos en lugar de guiones y la suite seguía esperando guiones. El agente cambió solo esas tres expectativas, QA pasó 7 de 7 con la suite propuesta, y entre el Lead y el agente costó 0,38 USD.
+
 ## Requisitos
 
 - Node 22.18 o superior (se usa 24). Ejecuta TypeScript directamente, sin compilar.
