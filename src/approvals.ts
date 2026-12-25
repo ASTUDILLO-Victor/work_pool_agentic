@@ -105,6 +105,10 @@ export async function decideApproval(
 ): Promise<DecisionResult> {
   const item = await getWorkItem(db, itemId);
   if (!item || item.type !== 'approval') throw new Error(`${itemId} is not an approval item.`);
+  if (item.status === 'superseded') {
+    const { rows } = await db.query<{ by: string }>("SELECT payload->>'by' AS by FROM events WHERE work_item_id = $1 AND type = 'work_item.superseded' ORDER BY seq DESC LIMIT 1", [itemId]);
+    throw new StaleApprovalError(`${itemId} was superseded by a newer version of the same change (${rows[0]?.by ?? 'see status'}): decide on that one instead (WP-ADR-038).`);
+  }
   const subject = (item.envelope.subject ?? null) as Subject | null;
   const revise = options.revise === true;
   if (revise && (decision !== 'rejected' || !approvesSpec(item))) throw new Error('--revise applies only when rejecting the approval of a spec.');

@@ -181,10 +181,46 @@ export async function submit(db: Queryable, envelope: WorkItemEnvelope, now: Dat
         resourceId: envelope.resource_id ?? null,
         payload: { type: envelope.type, pool: envelope.pool, risk: envelope.risk, parentId: envelope.parent_id ?? null, goal: envelope.goal },
       });
+      const change = envelope.change as { key?: unknown } | undefined;
+      if (typeof change?.key === 'string') await supersedeOlder(client, change.key, now, actor);
       return { id: inserted.rows[0].id, created: true };
     }
     const existing = await client.query<{ id: string }>('SELECT id FROM work_items WHERE idempotency_key = $1', [envelope.idempotency_key]);
     return { id: existing.rows[0]!.id, created: false };
+  });
+}
+
+/**
+ * A newer version of a change supersedes what is still pending of the older ones (section 8, QA.txt
+ * 7.2; WP-ADR-038). Within one change key, the current version is the newest origin. Every item of
+ * another origin that has not started is superseded: queued (an approval in the inbox included),
+ * waiting for its retry, or waiting for a deployment nobody claimed, together with that request.
+ * Nothing in progress is touched: it finishes, and an approval it leaves behind is stale.
+ */
+export async function supersedeOlder(db: Queryable, key: string, now: Date, actor: Actor = SYSTEM): Promise<string[]> {
+  return tx(db, async (client) => {
+    const { rows } = await client.query<WorkItemRow & { by: string; was: string }>(
+      `WITH current AS (
+         SELECT envelope->'change'->>'origin' AS origin FROM work_items
+         WHERE envelope->'change'->>'key' = $1
+         ORDER BY (envelope->'change'->>'at')::timestamptz DESC, created_at DESC, id DESC LIMIT 1
+       ), stale AS (
+         SELECT w.id, w.status AS was FROM work_items w, current
+         WHERE w.envelope->'change'->>'key' = $1 AND w.envelope->'change'->>'origin' <> current.origin
+           AND (w.status IN ('queued', 'retry_scheduled')
+                OR (w.status = 'waiting_dependency' AND NOT EXISTS (
+                      SELECT 1 FROM work_items c WHERE c.parent_id = w.id AND c.status IN ('leased', 'running'))))
+       )
+       UPDATE work_items w SET status = 'superseded', retry_at = NULL, updated_at = $2
+       FROM stale, current
+       WHERE w.id = stale.id AND w.status IN ('queued', 'retry_scheduled', 'waiting_dependency')
+       RETURNING w.*, current.origin AS by, stale.was`,
+      [key, now],
+    );
+    for (const row of rows) {
+      emit(client, { type: 'work_item.superseded', actor, occurredAt: now, projectId: row.project_id, workItemId: row.id, payload: { key, by: row.by, was: row.was } });
+    }
+    return rows.map((row) => row.id);
   });
 }
 

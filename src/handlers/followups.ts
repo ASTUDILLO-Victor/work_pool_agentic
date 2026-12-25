@@ -127,12 +127,32 @@ export function deploymentAskOf(item: WorkItem): DeploymentAsk | null {
   return (item.envelope.deploys as DeploymentAsk | undefined) ?? null;
 }
 
+/**
+ * Which version of which change an item belongs to (WP-ADR-038). `key` names the change (a branch sent
+ * to QA, the delivery of an approval); `origin` is the item where this version entered, and `at` when.
+ * A newer origin for the same key supersedes whatever of the older one has not started.
+ */
+export interface ChangeRef {
+  key: string;
+  origin: string;
+  at: string;
+}
+
+export function changeOf(item: Pick<WorkItem, 'envelope'>): ChangeRef | null {
+  return (item.envelope.change as ChangeRef | undefined) ?? null;
+}
+
+export const newChange = (key: string, origin: string, now: Date): ChangeRef => ({ key, origin, at: now.toISOString() });
+
 function child(parent: WorkItem, now: Date, type: WorkItemEnvelope['type'], pool: string, fields: Partial<WorkItemEnvelope>): WorkItemEnvelope {
   const contract = contractOf(parent);
   const reopened = reopenedOf(parent);
   const specTask = specTaskOf(parent);
   const delivery = deliveryOf(parent);
+  const change = changeOf(parent);
   return {
+    // The whole chain of a version of a change is superseded together by a newer version (WP-ADR-038).
+    ...(change ? { change } : {}),
     ...(contract.length > 0 ? { contract } : {}),
     // Reopened baseline test files stay reopened down the chain, so reviewer and rework see them (WP-ADR-022).
     ...(reopened.length > 0 ? { reopened } : {}),
@@ -197,7 +217,11 @@ export function qaItem(parent: WorkItem, project: Project, subject: Subject, now
 
 /** Delivery of an approved change of a project whose base branch mirrors a team's branch (WP-ADR-032). */
 export function deliveryItem(approval: WorkItem, request: DeliveryRequest, now: Date): WorkItemEnvelope {
+  const id = newItemId(now);
   return child(approval, now, 'delivery', 'delivery', {
+    id,
+    // A delivery on a newer base supersedes what is pending of the one before, its push approval included.
+    change: newChange(`delivery:${approval.id}`, id, now),
     // Once per approved change and base: a newer base allows another delivery of the same change.
     idempotency_key: `${approval.id}:delivery:${request.queued_on}`,
     inputs: [{ kind: 'approval', id: approval.id, commit: request.commit }],
@@ -222,6 +246,8 @@ export function deployRequestItem(qa: WorkItem, id: string, ask: DeploymentAsk, 
     budget: { minutes_max: deployMinutes, on_exceed: 'escalate' },
     resource_id: ask.resource_id,
     deploys: ask,
+    // A restore puts the environment back whatever happens to the change: nothing supersedes it (WP-ADR-038).
+    ...(ask.purpose === 'restore' ? { change: undefined } : {}),
   });
 }
 

@@ -26,6 +26,11 @@ Un fallo de infraestructura no es culpa del cambio. Pasa, por ejemplo, cuando el
 - **Excepción:** el QA de un ambiente que despliega una persona no se reintenta solo.
 - **Estado y cola:** `status <id>` muestra cuándo vuelve, y el worker, o `sweep`, lo devuelve a la cola.
 
+Una versión más nueva del mismo cambio reemplaza a la anterior (WP-ADR-038). Pasa al mandar otra vez la misma rama a QA con un commit más nuevo, o al volver a entregar una aprobación sobre una base más nueva.
+- **Qué se reemplaza:** todo lo que de la versión vieja no arrancó queda `superseded`. Eso incluye lo encolado, lo que espera un reintento, el QA que espera un despliegue que nadie reclamó, y su aprobación en la bandeja.
+- **Qué no se toca:** lo que está en curso termina, pero su aprobación nace reemplazada. Una restauración nunca se reemplaza.
+- **Al decidir:** una aprobación reemplazada no se puede decidir, y el mensaje dice cuál es la versión vigente. Así, la aprobación de un push sobre una base vieja ya no se puede aprobar por error.
+
 ## Clasificación de fallos de QA (WP-ADR-034)
 
 Un QA puede fallar con la versión correcta desplegada y el ambiente sano. En ese caso, antes de decidir, un Lead clasifica cada prueba fallida en una de las cuatro clases de `estandares-qa.md`. El Lead es un agente Opus de solo lectura y no corre comandos. Lee el diff, la aplicación en el commit probado, la suite en su versión fijada, los mensajes y los logs.

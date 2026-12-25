@@ -14,7 +14,7 @@ import { formatReport, runDoctor } from './doctor.ts';
 import { verifyChain, type Actor } from './events.ts';
 import { branchExists, diffText, existsAt, fileAt, filesAt, headSha, sha256 } from './git.ts';
 import type { HandlerContext } from './handlers/context.ts';
-import { deliveryOf, newItemId, specTaskOf, type Subject } from './handlers/followups.ts';
+import { deliveryOf, newChange, newItemId, specTaskOf, type Subject } from './handlers/followups.ts';
 import { queueDelivery, verifyDelivery } from './delivery.ts';
 import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/plan.ts';
 import { expireLeases } from './leases.ts';
@@ -313,7 +313,7 @@ async function submitQa(pool: Pool, args: string[]): Promise<number> {
   const subject: Subject = { repo, branch, base, commit, diff_sha256: sha256(diffText(repo, base, commit)) };
   const now = new Date();
   const id = newItemId(now);
-  await submit(pool, {
+  const queued = await submit(pool, {
     id,
     type: 'qa',
     pool: 'qa',
@@ -321,6 +321,8 @@ async function submitQa(pool: Pool, args: string[]): Promise<number> {
     risk: project.profile.dev.risk,
     priority: 'P1',
     idempotency_key: `${projectId}:qa:${commit}:${qa.suite.ref}`,
+    // The same branch sent again at a newer commit supersedes what is pending of this one (WP-ADR-038).
+    change: newChange(`qa:${projectId}:${branch}`, id, now),
     goal,
     inputs: [{ kind: 'commit', ...subject }],
     scope: { allow: project.profile.dev.scopeAllow, deny: project.profile.dev.scopeDeny },
@@ -331,7 +333,13 @@ async function submitQa(pool: Pool, args: string[]): Promise<number> {
     subject,
     checks: project.profile.dev.checks,
   }, now, person());
+  if (!queued.created) {
+    console.log(`${branch} at ${commit.slice(0, 12)} is already queued for QA with this suite: ${queued.id}.`);
+    return 0;
+  }
   console.log(`Queued ${id} (qa) for ${branch} at ${commit.slice(0, 12)}.`);
+  const superseded = (await pool.query<{ id: string }>("SELECT work_item_id AS id FROM events WHERE type = 'work_item.superseded' AND payload->>'by' = $1 ORDER BY seq", [id])).rows;
+  if (superseded.length > 0) console.log(`It supersedes what was still pending of ${branch} at an older commit: ${superseded.map((row) => row.id).join(', ')}.`);
   return 0;
 }
 
