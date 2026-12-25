@@ -7,7 +7,7 @@ import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { deliverPending, type Notifier } from './notify.ts';
 import { claimNext, completeItem, releaseDueRetries, type WorkItem } from './queue.ts';
-import { markStopped, registerWorker, setCurrentItem, stopRequested, touchWorker } from './workers.ts';
+import { markStopped, registerWorker, setCapabilities, setCurrentItem, stopRequested, touchWorker } from './workers.ts';
 import { expireLeases, expireLeasesOfHolder, type Lease } from './leases.ts';
 import { expireDeploymentRequests } from './qa/deploy-manual.ts';
 import { recoverExpiredLease } from './recovery.ts';
@@ -27,7 +27,14 @@ const HANDLERS: Partial<Record<WorkItem['type'], Handler>> = { spec: handleSpec,
 
 export interface WorkerOptions {
   pools: string[];
+  /** What the worker claims items with: detected, possibly narrowed by a person (WP-ADR-040). */
   capabilities: string[];
+  /** The versions behind them, kept in the registry. */
+  versions?: Record<string, string>;
+  /** Detects the capabilities again: the Docker service may start after the worker, a session may end. */
+  redetect?: () => { capabilities: string[]; versions: Record<string, string> };
+  /** How often `redetect` runs. Default 5 minutes. */
+  redetectEveryMs?: number;
   /** once: at most one item; until-idle: until nothing is eligible; forever: keep polling. */
   mode: 'once' | 'until-idle' | 'forever';
   pollMs: number;
@@ -90,7 +97,9 @@ export async function runWorker(ctx: HandlerContext, options: WorkerOptions): Pr
     const { rows } = await lockClient.query<{ ok: boolean }>('SELECT pg_try_advisory_lock(hashtext($1)) AS ok', [lockKey]);
     if (!rows[0]?.ok) throw new Error(`Another instance of worker ${ctx.workerId} is running.`);
 
-    await registerWorker(ctx.db, { workerId: ctx.workerId, host: os.hostname(), pid: process.pid }, ctx.now());
+    let capabilities = [...options.capabilities];
+    let detectedAt = ctx.now().getTime();
+    await registerWorker(ctx.db, { workerId: ctx.workerId, host: os.hostname(), pid: process.pid, capabilities, versions: options.versions ?? {} }, ctx.now());
     // Alive even in the middle of a long item; a failed beat is harmless, the next one retries.
     const beat = setInterval(() => void touchWorker(ctx.db, ctx.workerId, ctx.now()).catch(() => undefined), ctx.heartbeatMs);
 
@@ -110,7 +119,16 @@ export async function runWorker(ctx: HandlerContext, options: WorkerOptions): Pr
           for (const id of await releaseDueRetries(ctx.db, ctx.now(), actorOf(ctx))) ctx.log(`${id}: its retry is due: back in the queue`);
           for (const expired of await expireDeploymentRequests(ctx.db, ctx.now(), actorOf(ctx))) ctx.log(`${expired.id}: nobody claimed the deployment in time; its QA waits for you in ${expired.approvalId}`);
           await notify(ctx, options.notifiers);
-          const claimed = await claimNext(ctx.db, { workerId: ctx.workerId, capabilities: options.capabilities, pools: options.pools, ttlSeconds: ctx.ttlSeconds, now: ctx.now() });
+          if (options.redetect && ctx.now().getTime() - detectedAt >= (options.redetectEveryMs ?? 5 * 60_000)) {
+            detectedAt = ctx.now().getTime();
+            const fresh = options.redetect();
+            const gained = fresh.capabilities.filter((c) => !capabilities.includes(c));
+            const lost = capabilities.filter((c) => !fresh.capabilities.includes(c));
+            if (gained.length + lost.length > 0) ctx.log(`capabilities changed:${gained.length ? ` now has ${gained.join(', ')}` : ''}${lost.length ? ` lost ${lost.join(', ')}` : ''}`);
+            capabilities = fresh.capabilities;
+            await setCapabilities(ctx.db, ctx.workerId, capabilities, fresh.versions);
+          }
+          const claimed = await claimNext(ctx.db, { workerId: ctx.workerId, capabilities, pools: options.pools, ttlSeconds: ctx.ttlSeconds, now: ctx.now() });
           if (errorStreak > 0) ctx.log(`recovered after ${errorStreak} error(s)`);
           errorStreak = 0;
           if (!claimed) {

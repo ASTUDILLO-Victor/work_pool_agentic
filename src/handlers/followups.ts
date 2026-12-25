@@ -203,11 +203,16 @@ export function reworkItem(parent: WorkItem, findings: string[], from: { baseRef
   });
 }
 
+/** What a QA worker needs: git for the suite, and Docker only when the harness deploys the environment itself (WP-ADR-040). */
+export function qaRequirements(project: Project): string[] {
+  return project.profile.qa?.environment.manual ? ['git'] : ['docker', 'git'];
+}
+
 export function qaItem(parent: WorkItem, project: Project, subject: Subject, now: Date): WorkItemEnvelope {
   const qa = project.profile.qa!;
   return child(parent, now, 'qa', 'qa', {
     inputs: [{ kind: 'commit', ...subject }],
-    requires: ['docker', 'git'],
+    requires: qaRequirements(project),
     resource_id: qa.environment.resourceId,
     subject,
     // QA does not run them, but a QA failure hands them to its rework, which cannot be admitted without checks.

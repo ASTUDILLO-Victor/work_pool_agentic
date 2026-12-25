@@ -25,6 +25,9 @@ export interface WorkerRow {
   processed: number;
   stopRequestedAt: Date | null;
   stoppedAt: Date | null;
+  /** What it claims items with, as it detected it (WP-ADR-040). */
+  capabilities: string[];
+  versions: Record<string, string>;
 }
 
 export type WorkerState = 'alive' | 'stopping' | 'stopped' | 'silent';
@@ -45,6 +48,8 @@ interface Row {
   processed: number;
   stop_requested_at: Date | null;
   stopped_at: Date | null;
+  capabilities: string[] | null;
+  versions: Record<string, string> | null;
 }
 
 const toWorker = (row: Row): WorkerRow => ({
@@ -57,17 +62,46 @@ const toWorker = (row: Row): WorkerRow => ({
   processed: row.processed,
   stopRequestedAt: row.stop_requested_at,
   stoppedAt: row.stopped_at,
+  capabilities: row.capabilities ?? [],
+  versions: row.versions ?? {},
 });
 
 /** A new run of a worker id starts clean: no stop request, nothing processed yet. */
-export async function registerWorker(db: Queryable, worker: { workerId: string; host: string; pid: number }, now: Date): Promise<void> {
+export async function registerWorker(db: Queryable, worker: { workerId: string; host: string; pid: number; capabilities?: string[]; versions?: Record<string, string> }, now: Date): Promise<void> {
   await db.query(
-    `INSERT INTO workers (worker_id, host, pid, started_at, last_seen_at, current_item, processed, stop_requested_at, stopped_at)
-     VALUES ($1, $2, $3, $4, $4, NULL, 0, NULL, NULL)
+    `INSERT INTO workers (worker_id, host, pid, started_at, last_seen_at, current_item, processed, stop_requested_at, stopped_at, capabilities, versions)
+     VALUES ($1, $2, $3, $4, $4, NULL, 0, NULL, NULL, $5, $6)
      ON CONFLICT (worker_id) DO UPDATE SET host = EXCLUDED.host, pid = EXCLUDED.pid, started_at = EXCLUDED.started_at,
-       last_seen_at = EXCLUDED.last_seen_at, current_item = NULL, processed = 0, stop_requested_at = NULL, stopped_at = NULL`,
-    [worker.workerId, worker.host, worker.pid, now],
+       last_seen_at = EXCLUDED.last_seen_at, current_item = NULL, processed = 0, stop_requested_at = NULL, stopped_at = NULL,
+       capabilities = EXCLUDED.capabilities, versions = EXCLUDED.versions`,
+    [worker.workerId, worker.host, worker.pid, now, worker.capabilities ?? [], worker.versions ?? {}],
   );
+}
+
+/** A worker that detected its capabilities again (the Docker service started, a session expired). */
+export async function setCapabilities(db: Queryable, workerId: string, capabilities: string[], versions: Record<string, string>): Promise<void> {
+  await db.query('UPDATE workers SET capabilities = $2, versions = $3 WHERE worker_id = $1', [workerId, capabilities, versions]);
+}
+
+export interface UncoveredRequirement {
+  requires: string[];
+  /** What no live worker has among them. */
+  lacking: string[];
+  items: string[];
+}
+
+/**
+ * Queued items no live worker can take, grouped by what they require: they would wait forever. Only
+ * the pools workers serve: an approval or a deployment request waits for a person, not a capability.
+ */
+export async function uncoveredRequirements(db: Queryable, now: Date): Promise<UncoveredRequirement[]> {
+  const alive = (await listWorkers(db)).filter((w) => workerState(w, now) === 'alive');
+  const { rows } = await db.query<{ requires: string[]; items: string[] }>(
+    "SELECT requires, array_agg(id ORDER BY created_at) AS items FROM work_items WHERE status = 'queued' AND pool NOT IN ('human', 'ops') GROUP BY requires",
+  );
+  return rows
+    .filter((row) => !alive.some((w) => row.requires.every((need) => w.capabilities.includes(need))))
+    .map((row) => ({ requires: row.requires, lacking: row.requires.filter((need) => !alive.some((w) => w.capabilities.includes(need))), items: row.items }));
 }
 
 export async function touchWorker(db: Queryable, workerId: string, now: Date): Promise<void> {

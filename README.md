@@ -202,6 +202,13 @@ npm run harness -- notify test                 # aviso de prueba por los canales
   - la cadena de eventos ya estaba serializada.
 - **Costo:** cada worker puede tener una corrida de Opus en curso, así que con N workers el gasto por hora puede ser N veces mayor.
 
+**Capacidades (WP-ADR-040).** Cada worker toma solo los items que puede cumplir.
+- **Qué detecta:** al arrancar y cada 5 minutos revisa tres cosas: `git`, `docker` (que el servicio responda) y `provider:anthropic` (que Claude Code tenga sesión).
+- **Arranque sin Docker:** un worker que arranca con Docker apagado no toma QA de Compose hasta que Docker responda.
+- **Cómo restringir:** `--capabilities git` restringe la lista, por ejemplo para que un worker no haga corridas de agentes. No se puede declarar algo que no se detectó.
+- **Qué muestra `worker status`:** las capacidades de cada worker con sus versiones, y los items de la cola que ningún worker vivo puede tomar.
+- **QA manual:** el QA de un ambiente que despliega una persona pide solo `git`.
+
 - Con el worker corriendo, alcanza con `submit`: el worker toma el item en segundos. Te avisa en estos casos:
   - algo llega a la bandeja, sea una aprobación o un pedido de despliegue;
   - un item termina en `INFRA_FAILURE` o `BLOCKED`;

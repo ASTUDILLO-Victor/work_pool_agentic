@@ -7,14 +7,15 @@ import { decideApproval, decider, inbox, mergeBase, staleReason } from './approv
 import { composeBase, createBackup, restoreBackup, verifyBackup } from './backup.ts';
 import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
 import { notifiersFor } from './notify.ts';
-import { listWorkers, requestStop, workerIds, workerState } from './workers.ts';
+import { listWorkers, requestStop, uncoveredRequirements, workerIds, workerState } from './workers.ts';
+import { detectCapabilities, effectiveCapabilities } from './capabilities.ts';
 import { migrate } from './db/migrate.ts';
 import { createPool, type Pool } from './db/pool.ts';
 import { formatReport, runDoctor } from './doctor.ts';
 import { verifyChain, type Actor } from './events.ts';
 import { branchExists, diffText, existsAt, fileAt, filesAt, headSha, sha256 } from './git.ts';
 import type { HandlerContext } from './handlers/context.ts';
-import { deliveryOf, newChange, newItemId, specTaskOf, type Subject } from './handlers/followups.ts';
+import { deliveryOf, newChange, newItemId, qaRequirements, specTaskOf, type Subject } from './handlers/followups.ts';
 import { queueDelivery, verifyDelivery } from './delivery.ts';
 import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/plan.ts';
 import { expireLeases } from './leases.ts';
@@ -31,7 +32,7 @@ import { verifyEvidence } from './qa/evidence.ts';
 import { K0lmenaSuiteAdapter } from './qa/suite-k0lmena.ts';
 import { NodeTestSuiteAdapter } from './qa/suite-node-test.ts';
 import { getWorkItem, listItems, releaseDueRetries, RISKS, submit, type Risk, type WorkItem, type WorkItemEnvelope } from './queue.ts';
-import { runWorker, WORKER_CAPABILITIES, WORKER_POOLS } from './worker.ts';
+import { runWorker, WORKER_POOLS } from './worker.ts';
 
 const USAGE = `Usage: npm run harness -- <command>
 
@@ -74,10 +75,13 @@ Work
                              pass and their assertions may not drop. Forbidden zones never open.
   submit qa --project <id> --branch <name> --goal "<what the change is meant to do>"
                              Queue QA for the head of an existing branch. The goal guides any rework.
-  worker [--once | --until-idle] [--pools spec,dev,review,qa,delivery] [--id <id>] [--log-file <path>]
+  worker [--once | --until-idle] [--pools spec,dev,review,qa,delivery] [--id <id>] [--capabilities a,b] [--log-file <path>]
                              Process items. Without a mode it keeps polling until Ctrl+C. The id defaults
-                             to HARNESS_WORKER_ID or <host>-worker; two workers never share one.
-  worker start [--count N] [--id <id>] [--pools ...]
+                             to HARNESS_WORKER_ID or <host>-worker; two workers never share one. It claims
+                             only what this machine can do: git, docker (the service answers) and
+                             provider:anthropic (Claude Code has a session), detected at start and every
+                             5 minutes; --capabilities narrows that list, never widens it (WP-ADR-040).
+  worker start [--count N] [--id <id>] [--pools ...] [--capabilities a,b]
                              Run N workers (default 1, at most 8) in the background, as <id>-1 ... <id>-N,
                              each logging to <data>/logs/<its id>-<date>.log (WP-ADR-026 and 035).
   worker stop [--id <id>]    Ask running workers, or only that one, to stop after their current item.
@@ -328,7 +332,7 @@ async function submitQa(pool: Pool, args: string[]): Promise<number> {
     goal,
     inputs: [{ kind: 'commit', ...subject }],
     scope: { allow: project.profile.dev.scopeAllow, deny: project.profile.dev.scopeDeny },
-    requires: ['docker', 'git'],
+    requires: qaRequirements(project),
     deliverable: { kind: 'verdict' },
     budget: { minutes_max: 30, on_exceed: 'abort' },
     resource_id: qa.environment.resourceId,
@@ -647,7 +651,27 @@ async function worker(config: HarnessConfig, args: string[]): Promise<number> {
     // Notifications are part of running unattended; the bounded modes stay quiet as before.
     const notifiers = mode === 'forever' ? notifiersFor(config.notify, config.dataDir) : undefined;
     log(`worker ${ctx.workerId} started (pid ${process.pid}, ${mode}${notifiers ? `, notifications: ${notifiers.map((n) => n.name).join(', ')}` : ''})`);
-    const result = await runWorker(ctx, { pools: list(option(args, '--pools')) ?? WORKER_POOLS, capabilities: WORKER_CAPABILITIES, mode, pollMs: 5000, signal: controller.signal, ...(notifiers ? { notifiers } : {}) });
+    // Only what this machine can really do; --capabilities may narrow it, never widen it (WP-ADR-040).
+    const declared = list(option(args, '--capabilities'));
+    const detect = () => {
+      const detected = detectCapabilities();
+      const { capabilities, warnings } = effectiveCapabilities(detected, declared);
+      return { capabilities, versions: detected.versions, missing: detected.missing, warnings };
+    };
+    const first = detect();
+    for (const warning of first.warnings) log(`warning: ${warning}`);
+    const missing = Object.entries(first.missing).map(([name, why]) => `${name} (${why})`);
+    log(`capabilities: ${first.capabilities.join(', ') || 'none'}${missing.length ? `; missing: ${missing.join(', ')}` : ''}`);
+    const result = await runWorker(ctx, {
+      pools: list(option(args, '--pools')) ?? WORKER_POOLS,
+      capabilities: first.capabilities,
+      versions: first.versions,
+      ...(mode === 'forever' ? { redetect: detect } : {}),
+      mode,
+      pollMs: 5000,
+      signal: controller.signal,
+      ...(notifiers ? { notifiers } : {}),
+    });
     log(`Worker ${ctx.workerId} processed ${result.processed} item(s).`);
     return 0;
   }, 8);
@@ -665,11 +689,12 @@ async function workerStart(config: HarnessConfig, pool: Pool, args: string[]): P
     return 1;
   }
   const pools = option(args, '--pools');
+  const declared = option(args, '--capabilities');
   const day = new Date().toISOString().slice(0, 10);
   const children = ids.map((id) => {
     const logFile = path.join(config.dataDir, 'logs', `${id}-${day}.log`);
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    const child = spawn(process.execPath, [path.join(REPO_ROOT, 'src', 'cli.ts'), 'worker', '--id', id, '--log-file', logFile, ...(pools ? ['--pools', pools] : [])], {
+    const child = spawn(process.execPath, [path.join(REPO_ROOT, 'src', 'cli.ts'), 'worker', '--id', id, '--log-file', logFile, ...(pools ? ['--pools', pools] : []), ...(declared ? ['--capabilities', declared] : [])], {
       cwd: REPO_ROOT,
       detached: true,
       stdio: 'ignore',
@@ -708,6 +733,14 @@ async function workerStatus(config: HarnessConfig, pool: Pool): Promise<number> 
   for (const w of workers) {
     const seen = Math.round((now.getTime() - w.lastSeenAt.getTime()) / 1000);
     console.log(`${w.workerId.padEnd(28)} ${workerState(w, now).padEnd(9)} pid ${String(w.pid).padEnd(7)} processed ${String(w.processed).padEnd(4)} seen ${seen}s ago${w.currentItem ? `  working on ${w.currentItem}` : ''}`);
+    if (workerState(w, now) !== 'stopped') {
+      const versions = Object.entries(w.versions).map(([tool, version]) => `${tool} ${version}`).join(', ');
+      console.log(`${' '.repeat(29)}can: ${w.capabilities.join(', ') || 'nothing'}${versions ? `  (${versions})` : ''}`);
+    }
+  }
+  // Queued work that no live worker can take would wait forever without anyone noticing.
+  for (const gap of await uncoveredRequirements(pool, now)) {
+    console.log(`Waiting for a capability: ${gap.items.length} item(s) need ${gap.lacking.join(' and ') || gap.requires.join(', ')}, which no live worker has (${gap.items.slice(0, 3).join(', ')}${gap.items.length > 3 ? ', ...' : ''}).`);
   }
   const cursor = await pool.query<{ last_seq: string; updated_at: Date }>("SELECT last_seq, updated_at FROM notifier_cursor WHERE id = 'default'");
   const head = await pool.query<{ seq: string | null }>('SELECT max(seq) AS seq FROM events');
