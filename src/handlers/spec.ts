@@ -12,6 +12,7 @@ import type { Lease } from '../leases.ts';
 import { DEFAULT_SPEC_SETTINGS, requireProject } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
 import { completeItem, markRunning, setBranch, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
+import { retryOrClose } from '../retries.ts';
 import { nextRunId, recordRun } from '../runs.ts';
 import { locateOpenSpec, newChange, OPENSPEC_ENV, parseScenarios, parseTasks, specFiles, validateChange, validateCheck, type Scenario } from '../spec/openspec.ts';
 import { checkPlan, PLAN_FILE, raiseRisks, type SpecPlan } from '../spec/plan.ts';
@@ -139,7 +140,7 @@ export async function handleSpec(ctx: HandlerContext, item: WorkItem, lease: Lea
     ? { plan: null, problems: [planFile.problem] }
     : checkPlan(planFile.value, { tasks, scenarios, scopeAllow: project.profile.dev.scopeAllow, scopeDeny: project.profile.dev.scopeDeny });
   const raised = checked.plan ? raiseRisks(checked.plan, tasks) : { plan: null, raised: [] };
-  const judgement = deriveSpecVerdict({ runStatus: outcome.status, envelope: outcome.envelope, outOfScope: [...stray, ...altered], missingFiles, validation, planProblems: checked.problems });
+  const computed = deriveSpecVerdict({ runStatus: outcome.status, envelope: outcome.envelope, outOfScope: [...stray, ...altered], missingFiles, validation, planProblems: checked.problems });
 
   await recordRun(ctx.db, {
     runId: request.runId,
@@ -149,8 +150,13 @@ export async function handleSpec(ctx: HandlerContext, item: WorkItem, lease: Lea
     provider: ctx.provider.name,
     startedAt,
     finishedAt,
-    notes: { verdict: judgement.verdict, reasons: judgement.reasons, change, changed, outOfScope: [...stray, ...altered], validation, plan: planFile.value, raised: raised.raised },
+    notes: { verdict: computed.verdict, reasons: computed.reasons, change, changed, outOfScope: [...stray, ...altered], validation, plan: planFile.value, raised: raised.raised },
   }, request, outcome);
+
+  // A timeout or a usage limit is not the spec's fault: another attempt, later, from a fresh worktree (WP-ADR-037).
+  const decision = await retryOrClose(ctx, item, lease, computed, { usageLimit: outcome.status === 'usage_limit' });
+  if (decision.scheduled) return;
+  const judgement = decision.judgement;
 
   // The plan lives in the harness (the approval envelope and the run notes), never in the repository.
   fs.rmSync(path.join(root, PLAN_FILE), { force: true });

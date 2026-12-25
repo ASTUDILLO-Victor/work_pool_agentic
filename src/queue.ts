@@ -62,6 +62,8 @@ export interface WorkItem {
   resourceId: string | null;
   branch: string | null;
   envelope: WorkItemEnvelope;
+  /** When a retry_scheduled item goes back to the queue (WP-ADR-037). */
+  retryAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -90,6 +92,7 @@ interface WorkItemRow {
   resource_id: string | null;
   branch: string | null;
   envelope: WorkItemEnvelope;
+  retry_at: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -110,6 +113,7 @@ function toWorkItem(row: WorkItemRow): WorkItem {
     resourceId: row.resource_id,
     branch: row.branch,
     envelope: row.envelope,
+    retryAt: row.retry_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -406,6 +410,35 @@ export async function closeWaitingItem(db: Queryable, itemId: string, completion
     const item = toWorkItem(rows[0]);
     emit(client, { type: 'work_item.completed', actor, occurredAt: now, projectId: item.projectId, workItemId: itemId, payload: { status: completion.status, verdict: completion.verdict, ...completion.details } });
     return item;
+  });
+}
+
+/**
+ * Parks an item that failed for a reason outside the change until `retryAt` (section 5.3, WP-ADR-037),
+ * releasing its work lease. The attempt counts: after the last one, the item closes as before.
+ */
+export async function scheduleRetry(db: Queryable, itemId: string, token: number, retryAt: Date, reasons: string[], now: Date, actor: Actor = SYSTEM): Promise<void> {
+  await tx(db, async (client) => {
+    const { rows } = await client.query<WorkItemRow>(
+      `UPDATE work_items w SET status = 'retry_scheduled', retry_at = $3, updated_at = $4
+       WHERE w.id = $1 AND w.status IN ('leased', 'running') AND ${FENCED} RETURNING *`,
+      [itemId, token, retryAt, now],
+    );
+    if (!rows[0]) throw new StaleFencingTokenError(`work:${itemId}`, token);
+    await client.query("UPDATE leases SET status = 'released', ended_at = $3, end_reason = 'retry scheduled' WHERE kind = 'work' AND target_id = $1 AND fencing_token = $2", [itemId, token, now]);
+    emit(client, { type: 'work_item.retry_scheduled', actor, occurredAt: now, projectId: rows[0].project_id, workItemId: itemId, payload: { attempt: rows[0].attempts, at: retryAt.toISOString(), reasons } });
+  });
+}
+
+/** Puts back in the queue every retry whose time has come. Run by the worker loop and by `sweep`. */
+export async function releaseDueRetries(db: Queryable, now: Date, actor: Actor = SYSTEM): Promise<string[]> {
+  return tx(db, async (client) => {
+    const { rows } = await client.query<WorkItemRow>(
+      "UPDATE work_items SET status = 'queued', retry_at = NULL, updated_at = $1 WHERE status = 'retry_scheduled' AND retry_at <= $1 RETURNING *",
+      [now],
+    );
+    for (const row of rows) emit(client, { type: 'work_item.retry_due', actor, occurredAt: now, projectId: row.project_id, workItemId: row.id, payload: { attempt: row.attempts + 1 } });
+    return rows.map((row) => row.id);
   });
 }
 

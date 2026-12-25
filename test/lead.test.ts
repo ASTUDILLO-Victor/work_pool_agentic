@@ -202,10 +202,12 @@ describe('the Lead in the QA flow', () => {
     assert.ok(findings.some((f) => f.startsWith(`Not part of this rework: QA test "${SEED.name}" (data)`)));
   });
 
-  test('an environment cause is an infrastructure failure, for the person', async () => {
+  test('an environment cause is an infrastructure failure: no rework, and QA runs again later (WP-ADR-037)', async () => {
     const { item, next } = await runQa([SEED], answering([[SEED.name, 'environment: financiero answered 502 in the logs']]));
-    assert.equal(item.verdict, 'INFRA_FAILURE');
-    assert.equal(next.type, 'approval');
+    assert.equal(item.status, 'retry_scheduled');
+    assert.equal(next, undefined, 'no rework, and no approval before the last attempt');
+    const { rows } = await pool.query("SELECT payload FROM events WHERE work_item_id = 'QA-1' AND type = 'work_item.retry_scheduled'");
+    assert.deepEqual(rows[0].payload.reasons, [`QA test "${SEED.name}" failed because of the environment: financiero answered 502 in the logs`]);
   });
 
   test('a Lead run that fails changes nothing: every failure is a product failure, as before', async () => {

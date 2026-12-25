@@ -9,6 +9,7 @@ import type { Lease } from '../leases.ts';
 import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
 import { completeItem, markRunning, setBranch, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
+import { retryOrClose } from '../retries.ts';
 import { nextRunId, recordRun } from '../runs.ts';
 import { actorOf, checkPermissions, commandLine, projectContext, runChecks, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, reviewItem, reworkCount, reworkItem, type Subject } from './followups.ts';
@@ -96,7 +97,7 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
   const diffLines = diffLineCount(root);
   const weakenedTests = weakenedTestFiles(root, baseSha, changed, settings.testFiles ?? []);
   const checkResults = await withHeartbeat(ctx, lease, () => runChecks(root, checks, settings.timeoutMinutes * 60_000, runsDir(ctx, item.id)));
-  const judgement = deriveDevVerdict({
+  const computed = deriveDevVerdict({
     runStatus: outcome.status,
     envelope: outcome.envelope,
     checks: checkResults,
@@ -115,8 +116,13 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
     provider: ctx.provider.name,
     startedAt,
     finishedAt,
-    notes: { verdict: judgement.verdict, reasons: judgement.reasons, checks: checkResults.map(({ outputTail: _, ...rest }) => rest), changed, outOfScope: strayFiles, diffLines, weakenedTests },
+    notes: { verdict: computed.verdict, reasons: computed.reasons, checks: checkResults.map(({ outputTail: _, ...rest }) => rest), changed, outOfScope: strayFiles, diffLines, weakenedTests },
   }, request, outcome);
+
+  // A timeout or a usage limit is not the change's fault: another attempt, later (WP-ADR-037).
+  const decision = await retryOrClose(ctx, item, lease, computed, { usageLimit: outcome.status === 'usage_limit' });
+  if (decision.scheduled) return;
+  const judgement = decision.judgement;
 
   let subject: Subject | null = null;
   if (isPassing(judgement.verdict)) {

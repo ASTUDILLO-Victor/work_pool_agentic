@@ -20,6 +20,12 @@ submit dev ─► dev     un agente (Opus) cambia el código en su propio worktr
 
 Un fallo de checks, revisión o QA de producto crea un retrabajo con los hallazgos textuales, hasta dos ciclos; después decide la persona. Las fallas de QA de producto viajan por la cadena como contrato del producto. El Harness nunca hace merge ni push.
 
+Un fallo de infraestructura no es culpa del cambio. Pasa, por ejemplo, cuando el proveedor no responde o se agota su cuota, cuando se cae Docker o la base, o con un error inesperado. En esos casos el item queda en `retry_scheduled` y vuelve a correr más tarde (WP-ADR-037):
+- **Espera:** la segunda vez corre a los 5 minutos y la tercera a los 20. Si se agotó la cuota, a los 30 y a los 90 minutos.
+- **Al tercer intento fallido** cierra como antes y decide la persona.
+- **Excepción:** el QA de un ambiente que despliega una persona no se reintenta solo.
+- **Estado y cola:** `status <id>` muestra cuándo vuelve, y el worker, o `sweep`, lo devuelve a la cola.
+
 ## Clasificación de fallos de QA (WP-ADR-034)
 
 Un QA puede fallar con la versión correcta desplegada y el ambiente sano. En ese caso, antes de decidir, un Lead clasifica cada prueba fallida en una de las cuatro clases de `estandares-qa.md`. El Lead es un agente Opus de solo lectura y no corre comandos. Lee el diff, la aplicación en el commit probado, la suite en su versión fijada, los mensajes y los logs.

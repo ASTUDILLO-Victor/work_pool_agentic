@@ -153,11 +153,16 @@ describe('QA items', () => {
     assert.equal(children[0]?.type, 'approval');
   });
 
-  test('a failed deployment or an environment that dies during the tests is an infrastructure failure', async () => {
+  test('a failed deployment or an environment that dies during the tests is an infrastructure failure, tried again later', async () => {
+    // An infrastructure failure is retried (WP-ADR-037): the first attempt waits, with its reason, instead of closing.
+    const retryReasons = async (id: string) => (await pool.query("SELECT payload FROM events WHERE work_item_id = $1 AND type = 'work_item.retry_scheduled'", [id])).rows[0]?.payload.reasons as string[];
     const failedDeploy = await runQa(new FakeDeploy({ failDeployOf: subject().commit }), new FakeSuite(), 'QA-1');
-    assert.equal(failedDeploy.item.verdict, 'INFRA_FAILURE');
+    assert.equal(failedDeploy.item.status, 'retry_scheduled');
+    assert.deepEqual(await retryReasons('QA-1'), ['the deployment of the candidate failed']);
+    assert.deepEqual(failedDeploy.children, [], 'no rework and no approval yet');
     const unhealthy = await runQa(new FakeDeploy({ unhealthyAfter: true }), new FakeSuite({ failed: 2, passed: 1, exitCode: 1 }), 'QA-2');
-    assert.equal(unhealthy.item.verdict, 'INFRA_FAILURE', 'test failures are not blamed on the product when the environment is down');
+    assert.equal(unhealthy.item.status, 'retry_scheduled', 'test failures are not blamed on the product when the environment is down');
+    assert.match((await retryReasons('QA-2'))[0]!, /not healthy after the tests/);
   });
 
   test('failing tests on a healthy, verified environment send the change to rework with the failures', async () => {

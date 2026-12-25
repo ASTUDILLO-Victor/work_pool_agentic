@@ -6,11 +6,12 @@
 import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { deliverPending, type Notifier } from './notify.ts';
-import { claimNext, completeItem, type WorkItem } from './queue.ts';
+import { claimNext, completeItem, releaseDueRetries, type WorkItem } from './queue.ts';
 import { markStopped, registerWorker, setCurrentItem, stopRequested, touchWorker } from './workers.ts';
 import { expireLeases, expireLeasesOfHolder, type Lease } from './leases.ts';
 import { expireDeploymentRequests } from './qa/deploy-manual.ts';
 import { recoverExpiredLease } from './recovery.ts';
+import { mayRetry, retryOrClose } from './retries.ts';
 import { actorOf, type HandlerContext } from './handlers/context.ts';
 import { handleDelivery } from './handlers/delivery.ts';
 import { handleDev } from './handlers/dev.ts';
@@ -70,7 +71,12 @@ async function processItem(ctx: HandlerContext, item: WorkItem, lease: Lease): P
     const message = (error as Error).message;
     ctx.log(`${item.id}: failed unexpectedly: ${message}`);
     try {
-      await completeItem(ctx.db, item.id, lease.fencingToken, { status: 'failed', verdict: 'INFRA_FAILURE', details: { error: message } }, ctx.now(), actorOf(ctx));
+      // An unexpected error is an infrastructure failure: tried again later, unless trying again cannot help (WP-ADR-037).
+      const failure = { verdict: 'INFRA_FAILURE' as const, status: 'failed' as const, reasons: [`failed unexpectedly: ${message}`] };
+      const decision = handler && (await mayRetry(ctx.db, item)) ? await retryOrClose(ctx, item, lease, failure) : { scheduled: false as const, judgement: failure };
+      if (!decision.scheduled) {
+        await completeItem(ctx.db, item.id, lease.fencingToken, { status: 'failed', verdict: 'INFRA_FAILURE', details: { error: message, reasons: decision.judgement.reasons } }, ctx.now(), actorOf(ctx));
+      }
     } catch {
       // The lease was lost or the item was already closed: nothing more to record from here.
     }
@@ -101,6 +107,7 @@ export async function runWorker(ctx: HandlerContext, options: WorkerOptions): Pr
             break;
           }
           await expireLeases(ctx.db, ctx.now(), actorOf(ctx));
+          for (const id of await releaseDueRetries(ctx.db, ctx.now(), actorOf(ctx))) ctx.log(`${id}: its retry is due: back in the queue`);
           for (const expired of await expireDeploymentRequests(ctx.db, ctx.now(), actorOf(ctx))) ctx.log(`${expired.id}: nobody claimed the deployment in time; its QA waits for you in ${expired.approvalId}`);
           await notify(ctx, options.notifiers);
           const claimed = await claimNext(ctx.db, { workerId: ctx.workerId, capabilities: options.capabilities, pools: options.pools, ttlSeconds: ctx.ttlSeconds, now: ctx.now() });

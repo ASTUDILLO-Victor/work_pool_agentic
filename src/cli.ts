@@ -30,7 +30,7 @@ import { recoverLeases, recoverResource, resourceOverview } from './recovery.ts'
 import { verifyEvidence } from './qa/evidence.ts';
 import { K0lmenaSuiteAdapter } from './qa/suite-k0lmena.ts';
 import { NodeTestSuiteAdapter } from './qa/suite-node-test.ts';
-import { getWorkItem, listItems, RISKS, submit, type Risk, type WorkItem, type WorkItemEnvelope } from './queue.ts';
+import { getWorkItem, listItems, releaseDueRetries, RISKS, submit, type Risk, type WorkItem, type WorkItemEnvelope } from './queue.ts';
 import { runWorker, WORKER_CAPABILITIES, WORKER_POOLS } from './worker.ts';
 
 const USAGE = `Usage: npm run harness -- <command>
@@ -135,7 +135,8 @@ Integrity
   events verify              Recompute the hash chain of the event ledger.
   evidence verify <item id>  Recompute the hashes of a QA evidence package.
   sweep                      Expire leases past their deadline, cancel deployment requests nobody
-                             claimed in time, and list them.`;
+                             claimed in time, put back in the queue the retries that are due
+                             (WP-ADR-037), and list them. A running worker does all this on its own.`;
 
 const option = (args: string[], name: string): string | undefined => {
   const index = args.indexOf(name);
@@ -362,7 +363,8 @@ async function status(pool: Pool, args: string[]): Promise<number> {
     const level = step.parentId ? (depth.get(step.parentId) ?? 0) + 1 : 0;
     depth.set(step.id, level);
     const done = await lastCompletion(pool, step.id);
-    console.log(`${'  '.repeat(level)}${step.type.padEnd(8)} ${step.id}  ${step.status}${step.verdict ? ` ${step.verdict}` : ''}${step.branch ? `  [${step.branch}]` : ''}`);
+    const retry = step.status === 'retry_scheduled' && step.retryAt ? ` (attempt ${step.attempts} failed; next at ${at(step.retryAt)} UTC)` : '';
+    console.log(`${'  '.repeat(level)}${step.type.padEnd(8)} ${step.id}  ${step.status}${retry}${step.verdict ? ` ${step.verdict}` : ''}${step.branch ? `  [${step.branch}]` : ''}`);
     const reasons = Array.isArray(done?.reasons) ? (done.reasons as string[]) : [];
     for (const reason of reasons.slice(0, 5)) console.log(`${'  '.repeat(level)}         - ${reason.split('\n')[0]}`);
     if (step.type === 'approval' && typeof step.envelope.note === 'string') console.log(`${'  '.repeat(level)}         note: ${step.envelope.note}`);
@@ -882,7 +884,9 @@ async function main(argv: string[]): Promise<number> {
         for (const lease of overdue) console.log(`overdue  lease ${lease.leaseId} on ${lease.kind}:${lease.targetId} (holder ${lease.holder.id})`);
         const requests = await expireDeploymentRequests(pool, new Date(), person());
         for (const request of requests) console.log(`expired  deployment request ${request.id}: nobody claimed it; its QA waits for you in ${request.approvalId}`);
-        if (expired.length + overdue.length + requests.length === 0) console.log('Nothing to expire.');
+        const retries = await releaseDueRetries(pool, new Date(), person());
+        for (const id of retries) console.log(`retry    ${id}: its retry is due, back in the queue`);
+        if (expired.length + overdue.length + requests.length + retries.length === 0) console.log('Nothing to expire.');
         return 0;
       });
   }

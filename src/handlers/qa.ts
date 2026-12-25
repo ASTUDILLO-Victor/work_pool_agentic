@@ -21,6 +21,7 @@ import { completeItem, markRunning, returnToQueue, submit, suspendItem, type Wor
 import { actorOf, withHeartbeat, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, newItemId, reworkCount, reworkItem, type Subject } from './followups.ts';
 import { classifyFailures, FAILURE_CAUSES, type LeadResult } from './lead.ts';
+import { retryOrClose } from '../retries.ts';
 import { deriveQaVerdict, type DevJudgement } from './verdicts.ts';
 
 async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: string; resourceId: string; purpose: 'candidate' | 'restore'; adapter: string; commit: string; verification: Verification; minimum: VerificationLevel; result: DeployResult; startedAt: Date; finishedAt: Date }): Promise<void> {
@@ -243,9 +244,15 @@ async function composeQa(run: QaRun): Promise<void> {
 
   // The environment is already free when the Lead reads the failures: classifying takes minutes, not the environment.
   const lead = await classify(run, computed, finalSuite, verification.level, logs, [lease]);
-  const judgement = lead?.judgement ?? computed;
-  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, judgement, computed, healthyAfter), lead);
+  const classified = lead?.judgement ?? computed;
+  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter), lead);
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
+
+  // The environment is back (or quarantined, and a retry waits until a person recovers it): an
+  // infrastructure failure runs again later instead of landing in the inbox (WP-ADR-037).
+  const decision = await retryOrClose(ctx, item, lease, classified);
+  if (decision.scheduled) return;
+  const judgement = decision.judgement;
 
   const counts = countsOf(finalSuite);
   const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restored ? '' : ' The environment is QUARANTINED.', lead);

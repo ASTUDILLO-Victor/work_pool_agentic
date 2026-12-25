@@ -9,6 +9,7 @@ import type { Lease } from '../leases.ts';
 import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
 import { completeItem, markRunning, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
+import { retryOrClose } from '../retries.ts';
 import { nextRunId, recordRun } from '../runs.ts';
 import { actorOf, checkPermissions, projectContext, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
 import { approvalItem, MAX_REWORK_CYCLES, qaItem, reworkCount, reworkItem, type Subject } from './followups.ts';
@@ -56,7 +57,7 @@ export async function handleReview(ctx: HandlerContext, item: WorkItem, lease: L
   const startedAt = ctx.now();
   ctx.log(`${item.id}: review run started (effort ${request.effort})`);
   const outcome = await withHeartbeat(ctx, lease, () => ctx.provider.run(request));
-  const judgement: DevJudgement = deriveReviewVerdict(outcome.status, outcome.envelope);
+  const computed: DevJudgement = deriveReviewVerdict(outcome.status, outcome.envelope);
 
   await recordRun(ctx.db, {
     runId: request.runId,
@@ -66,8 +67,16 @@ export async function handleReview(ctx: HandlerContext, item: WorkItem, lease: L
     provider: ctx.provider.name,
     startedAt,
     finishedAt: ctx.now(),
-    notes: { verdict: judgement.verdict, reasons: judgement.reasons, diffChars: diff.length },
+    notes: { verdict: computed.verdict, reasons: computed.reasons, diffChars: diff.length },
   }, request, outcome);
+
+  // A timeout or a usage limit is no judgement on the change: another attempt, later (WP-ADR-037).
+  const decision = await retryOrClose(ctx, item, lease, computed, { usageLimit: outcome.status === 'usage_limit' });
+  if (decision.scheduled) {
+    removeWorktree(subject.repo, worktree);
+    return;
+  }
+  const judgement = decision.judgement;
 
   const now = ctx.now();
   let followUp: WorkItemEnvelope;
