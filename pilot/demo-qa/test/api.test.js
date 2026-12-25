@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-const APP_URL = (process.env.APP_URL ?? 'http://127.0.0.1:58080').replace(/\/$/, '');
+const APP_URL = (process.env.APP_URL ?? 'http://127.0.0.1:45080').replace(/\/$/, '');
 const get = (path) => fetch(`${APP_URL}${path}`);
 
 describe('health', () => {

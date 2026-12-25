@@ -156,12 +156,12 @@ describe('k0lmena environment', () => {
       const saved = { ...process.env };
       Object.assign(process.env, { TAGS: '@left-in-a-terminal', API_KEY: 'worker-key', CLAUDE_PLUGIN_ROOT: 'x', npm_config_loglevel: 'silent' });
       try {
-        const env = k0lmenaEnvironment(engine, 'C:/suite', { kind: 'k0lmena', repo: 'r', ref: 'c', profile: 'api' }, 'http://127.0.0.1:58080');
+        const env = k0lmenaEnvironment(engine, 'C:/suite', { kind: 'k0lmena', repo: 'r', ref: 'c', profile: 'api' }, 'http://127.0.0.1:45080');
         assert.equal(env.TAGS, '');
         assert.equal(env.API_KEY, undefined);
         assert.equal(env.CLAUDE_PLUGIN_ROOT, undefined);
         assert.equal(env.npm_config_loglevel, undefined);
-        assert.deepEqual([env.API_BASEURL, env.BASEURL, env.APP_URL], ['http://127.0.0.1:58080', 'http://127.0.0.1:58080', 'http://127.0.0.1:58080']);
+        assert.deepEqual([env.API_BASEURL, env.BASEURL, env.APP_URL], ['http://127.0.0.1:45080', 'http://127.0.0.1:45080', 'http://127.0.0.1:45080']);
         assert.deepEqual([env.K0LMENIA_PROYECTO, env.BROWSER, env.PARALLEL, env.EVIDENCE, env.CI], ['C:/suite', 'chromium', '0', 'captura', '1']);
       } finally {
         for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];

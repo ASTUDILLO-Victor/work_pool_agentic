@@ -14,5 +14,5 @@ Para correrla a mano contra el ambiente levantado:
 
 ```
 cd herramientas/k0lmena
-API_BASEURL=http://127.0.0.1:58103 npx cucumber-js --profile api
+API_BASEURL=http://127.0.0.1:45103 npx cucumber-js --profile api
 ```

@@ -8,7 +8,7 @@ services:
       APP_ENV: qa
       PORT: "3000"
     ports:
-      - "127.0.0.1:${QA_PORT:-58080}:3000"
+      - "127.0.0.1:${QA_PORT:-45080}:3000"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 3s

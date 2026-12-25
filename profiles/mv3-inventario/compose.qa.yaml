@@ -117,7 +117,7 @@ services:
         ipv4_address: 172.31.203.10
       edge: {}
     ports:
-      - "127.0.0.1:${QA_PORT:-58103}:5003"
+      - "127.0.0.1:${QA_PORT:-45103}:5003"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5003/openapi.json').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 2s

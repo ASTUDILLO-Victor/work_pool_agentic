@@ -20,7 +20,10 @@ import { syncMirror, type MirrorSync, type Upstream } from './upstream.ts';
 
 export const MV3_INVENTARIO = 'mv3-inventario';
 const ENVIRONMENT = 'qa-mv3-inventario';
-const QA_PORT = 58103;
+// Below the Windows dynamic range (49152–65535), where winnat may reserve a port after a reboot and
+// Docker then silently fails to publish it, as happened to PostgreSQL's 55432 (WP-ADR-039).
+export const MV3_QA_PORT = 45103;
+const QA_PORT = MV3_QA_PORT;
 const BASE_BRANCH = 'development';
 
 // Curated from Murano's CONSTITUCION and the CLAUDE.md of the developer's copy (which is not

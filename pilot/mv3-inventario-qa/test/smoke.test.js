@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { before, describe, test } from 'node:test';
 
-const APP_URL = (process.env.APP_URL ?? 'http://127.0.0.1:58103').replace(/\/$/, '');
+const APP_URL = (process.env.APP_URL ?? 'http://127.0.0.1:45103').replace(/\/$/, '');
 let spec;
 
 before(async () => {

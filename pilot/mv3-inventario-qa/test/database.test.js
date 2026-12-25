@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { describe, test } from 'node:test';
 
-const APP_URL = (process.env.APP_URL ?? 'http://127.0.0.1:58103').replace(/\/$/, '');
+const APP_URL = (process.env.APP_URL ?? 'http://127.0.0.1:45103').replace(/\/$/, '');
 const QA_TOKEN_KEY = 'harness-qa-db-key-not-a-secret';
 const QA_SESSION = { codUsuario: 1, codEmpresa: 1, hashUsuario: 'harness-qa', keyAutorizacion: 'QA' };
 // The list validation requires every filter, even when empty; codBodega takes "null".

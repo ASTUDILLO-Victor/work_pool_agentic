@@ -15,7 +15,8 @@ import { DEFAULT_K0LMENA_DIR } from './qa/suite-k0lmena.ts';
 
 export const PILOT_PROJECT = 'demo-app';
 export const PILOT_ENVIRONMENT = 'qa-demo-app';
-export const PILOT_QA_PORT = 58080;
+// Below the Windows dynamic range (49152–65535), where winnat may reserve a port (WP-ADR-039).
+export const PILOT_QA_PORT = 45080;
 
 const PILOT_CONTEXT = [
   'Project demo-app: a small HTTP API in Node 24 with ES modules and no dependencies.',

@@ -218,6 +218,7 @@ npm run harness -- resource recover <ambiente> [--note "..."]   # vuelve a despl
 npm run harness -- resource recover <ambiente> --commit <sha>   # ambiente manual: lo restauraste vos por el runbook
 npm run harness -- resource recover <ambiente> --force --note "<qué revisaste>"
 npm run harness -- lease recover <lease> | --worker <id>  --note "<qué revisaste>"
+npm run harness -- resource port <ambiente> <puerto>           # mueve un ambiente a otro puerto (WP-ADR-039)
 ```
 
 - **Un ambiente en cuarentena** no toma más QA hasta que alguien lo revise. Pasa a cuarentena cuando la restauración no se verifica, cuando una corrida se cortó o cuando murió el worker que lo tenía.
@@ -228,6 +229,10 @@ npm run harness -- lease recover <lease> | --worker <id>  --note "<qué revisast
   Después lo verifica al nivel que exige el riesgo del proyecto. Solo si la verificación pasa queda `AVAILABLE`. Si no, sigue en cuarentena con el motivo, que muestra `resource status`.
 - **`--force`** lo libera sin prueba, con tu nota. Queda registrado como tu decisión.
 - **`lease recover`** es para un worker que murió y no vuelve a arrancar con el mismo id; un worker que reinicia con su id recupera lo suyo solo. Sus items vuelven a la cola y su ambiente pasa a cuarentena, porque nadie puede decir cómo lo dejó la corrida cortada. Mientras ese worker siga reportándose vivo, el comando se rechaza.
+- **`resource port`** mueve un ambiente que despliega el Harness a otro puerto, cuando no está en uso. Cambia juntos el puerto del perfil y la URL del ambiente, y el próximo despliegue publica el puerto nuevo.
+  - Los puertos de QA van debajo del rango dinámico de Windows (49152–65535), porque Windows puede reservar un puerto de ese rango después de un reinicio, y entonces Docker no lo publica y no avisa.
+  - El piloto usa el 45080 e `inventario` el 45103. Antes usaban el 58080 y el 58103.
+  - Un ambiente registrado antes del cambio conserva su puerto viejo hasta que se lo mueve con este comando.
 
 ## Respaldo y mudanza (WP-ADR-025)
 

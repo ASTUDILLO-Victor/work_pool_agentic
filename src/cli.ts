@@ -22,7 +22,7 @@ import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
 import { initPilot } from './pilot.ts';
 import { reopenFiles } from './scope.ts';
 import { DEFAULT_SPEC_SETTINGS, requireProject } from './projects.ts';
-import { refreshBaseline } from './qa/resources.ts';
+import { changeEnvironmentPort, refreshBaseline } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
 import { cancelDeployment, claimDeployment, expireDeploymentRequests, openDeployments, reportDeployment, type OpenDeployment } from './qa/deploy-manual.ts';
@@ -119,6 +119,8 @@ Recovery (WP-ADR-036)
                              (Compose) and verifies it; for one a person deploys, restore it by its
                              runbook and give --commit. AVAILABLE only if verified; --force releases it on
                              your word, and needs --note with what you checked.
+  resource port <id> <port>  Move an environment the harness deploys to another host port, below the
+                             Windows dynamic range (49152–65535), when it is not in use (WP-ADR-039).
   lease recover <lease id> | --worker <id>  --note "<what you checked>"
                              Recover the expired leases of a worker that died and is not coming back with
                              the same id: its items go back to the queue, its environment to quarantine.
@@ -846,6 +848,13 @@ async function main(argv: string[]): Promise<number> {
     case 'resource':
       if (sub === 'status') return withPool(config, (pool) => resourceStatus(pool, rest));
       if (sub === 'recover') return withPool(config, (pool) => resourceRecover(config, pool, rest));
+      if (sub === 'port' && rest[0] && rest[1]) {
+        return withPool(config, async (pool) => {
+          const moved = await changeEnvironmentPort(pool, rest[0]!, Number(rest[1]), new Date(), person());
+          console.log(`${rest[0]} now answers at ${moved.url} (was port ${moved.from ?? 'none'}). Its next deployment publishes the new port.`);
+          return 0;
+        });
+      }
       break;
     case 'lease':
       if (sub === 'recover') return withPool(config, (pool) => leaseRecover(pool, rest));
