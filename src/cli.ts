@@ -26,6 +26,7 @@ import { refreshBaseline } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
 import { cancelDeployment, claimDeployment, expireDeploymentRequests, openDeployments, reportDeployment, type OpenDeployment } from './qa/deploy-manual.ts';
+import { recoverLeases, recoverResource, resourceOverview } from './recovery.ts';
 import { verifyEvidence } from './qa/evidence.ts';
 import { K0lmenaSuiteAdapter } from './qa/suite-k0lmena.ts';
 import { NodeTestSuiteAdapter } from './qa/suite-node-test.ts';
@@ -109,6 +110,19 @@ Operator (QA environments a person deploys, WP-ADR-033; the inbox lists their re
                              The deployment could not be done. A failed restore quarantines the environment.
   deploy cancel <request id> --note "<why>"
                              Only before it is claimed, and never a restore: its QA ends BLOCKED.
+
+Recovery (WP-ADR-036)
+  resource status [<id>]     QA environments: status, baseline, open lease and the latest note (why one
+                             is quarantined, who recovered it).
+  resource recover <id> [--commit <sha>] [--note "<text>"] [--force]
+                             Bring a quarantined environment back: the harness deploys its baseline again
+                             (Compose) and verifies it; for one a person deploys, restore it by its
+                             runbook and give --commit. AVAILABLE only if verified; --force releases it on
+                             your word, and needs --note with what you checked.
+  lease recover <lease id> | --worker <id>  --note "<what you checked>"
+                             Recover the expired leases of a worker that died and is not coming back with
+                             the same id: its items go back to the queue, its environment to quarantine.
+                             Refused while that worker reports itself alive.
 
 Move and backup (WP-ADR-025)
   backup <folder>            Dump the database and copy the data directory into a new folder there.
@@ -496,6 +510,52 @@ async function deploy(pool: Pool, sub: string | undefined, args: string[]): Prom
   }
 }
 
+async function resourceStatus(pool: Pool, args: string[]): Promise<number> {
+  const overview = await resourceOverview(pool, args[0]);
+  if (overview.length === 0) {
+    console.log(args[0] ? `No environment ${args[0]}.` : 'No QA environment registered.');
+    return args[0] ? 1 : 0;
+  }
+  for (const { resource, lease, note, noteAt } of overview) {
+    console.log(`${resource.id.padEnd(22)} ${resource.status.padEnd(12)} ${resource.projectId}  ${resource.url}`);
+    console.log(`  baseline ${resource.baselineSha?.slice(0, 12) ?? 'none'}, deployed ${resource.deployedSha?.slice(0, 12) ?? 'nothing known'}`);
+    if (lease) console.log(`  lease ${lease.leaseId} ${lease.status}${lease.overdue ? ' (overdue)' : ''}: ${lease.holder.kind} ${lease.holder.id}, for ${lease.ownerItemId ?? 'no item'}${lease.status === 'expired' ? `  -> lease recover ${lease.leaseId} --note "..."` : ''}`);
+    if (note) console.log(`  note (${noteAt ? at(noteAt) : '?'} UTC): ${note}`);
+    if (resource.status === 'QUARANTINED') console.log(`  recover it: npm run harness -- resource recover ${resource.id}`);
+  }
+  return 0;
+}
+
+async function resourceRecover(config: HarnessConfig, pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id) throw new Error('resource recover needs the id of a quarantined environment.');
+  const commit = option(args, '--commit');
+  const note = option(args, '--note');
+  const result = await recoverResource(pool, id, {
+    person: os.userInfo().username,
+    ...(commit ? { commit } : {}),
+    ...(note ? { note } : {}),
+    force: args.includes('--force'),
+    deploy: new ComposeDeployAdapter(),
+    dataDir: config.dataDir,
+    now: () => new Date(),
+    log: (message) => console.log(message),
+  });
+  if (result.forced) console.log(`${id} is AVAILABLE on your word, without verification. Recorded with your note.`);
+  else if (result.ok) console.log(`${id} is AVAILABLE: the baseline ${result.resource.baselineSha?.slice(0, 12) ?? '(none)'} is ${result.verification.level} and answers.`);
+  else console.log(`${id} stays QUARANTINED: ${result.reasons.join('; ')}.`);
+  return result.ok ? 0 : 1;
+}
+
+async function leaseRecover(pool: Pool, args: string[]): Promise<number> {
+  const worker = option(args, '--worker');
+  const id = args[0] && !args[0].startsWith('--') ? Number(args[0]) : undefined;
+  if (id !== undefined && !Number.isInteger(id)) throw new Error(`${args[0]} is not a lease id.`);
+  const notes = await recoverLeases(pool, { ...(id !== undefined ? { leaseId: id } : {}), ...(worker ? { holderId: worker } : {}) }, option(args, '--note') ?? '', new Date(), person());
+  for (const note of notes) console.log(note);
+  return 0;
+}
+
 async function restore(config: HarnessConfig, backupDir: string): Promise<number> {
   const result = await restoreBackup(config, () => createPool(config.databaseUrl), path.resolve(backupDir), new Date(), person(), (message) => console.log(message));
   console.log(`Relocated rows: ${Object.entries(result.relocated).map(([table, n]) => `${table} ${n}`).join(', ')}. Migrations applied: ${result.migrations.length}.`);
@@ -773,6 +833,13 @@ async function main(argv: string[]): Promise<number> {
       break;
     case 'deploy':
       return withPool(config, (pool) => deploy(pool, sub, rest));
+    case 'resource':
+      if (sub === 'status') return withPool(config, (pool) => resourceStatus(pool, rest));
+      if (sub === 'recover') return withPool(config, (pool) => resourceRecover(config, pool, rest));
+      break;
+    case 'lease':
+      if (sub === 'recover') return withPool(config, (pool) => leaseRecover(pool, rest));
+      break;
     case 'backup':
       if (sub === 'verify' && rest[0]) {
         const problems = verifyBackup(path.resolve(rest[0]));

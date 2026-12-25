@@ -6,11 +6,11 @@
 import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { deliverPending, type Notifier } from './notify.ts';
-import { claimNext, completeItem, recoverWorkItem, type WorkItem } from './queue.ts';
+import { claimNext, completeItem, type WorkItem } from './queue.ts';
 import { markStopped, registerWorker, setCurrentItem, stopRequested, touchWorker } from './workers.ts';
-import { expireLeases, expireLeasesOfHolder, recoverLease, type Lease } from './leases.ts';
+import { expireLeases, expireLeasesOfHolder, type Lease } from './leases.ts';
 import { expireDeploymentRequests } from './qa/deploy-manual.ts';
-import { setResourceStatus } from './qa/resources.ts';
+import { recoverExpiredLease } from './recovery.ts';
 import { actorOf, type HandlerContext } from './handlers/context.ts';
 import { handleDelivery } from './handlers/delivery.ts';
 import { handleDev } from './handlers/dev.ts';
@@ -54,16 +54,9 @@ async function alert(ctx: HandlerContext, notifiers: Notifier[] | undefined, bod
 export async function recoverOwnLeases(ctx: HandlerContext): Promise<string[]> {
   const actor = actorOf(ctx);
   const notes: string[] = [];
+  // Nobody can say how an interrupted run left an environment: it goes to quarantine for a person to check.
   for (const lease of await expireLeasesOfHolder(ctx.db, ctx.workerId, ctx.now(), actor)) {
-    if (lease.kind === 'work') {
-      const item = await recoverWorkItem(ctx.db, lease.leaseId, 'the previous instance of this worker ended', ctx.now(), 3, actor);
-      notes.push(`recovered ${item.id}: back to ${item.status}`);
-    } else {
-      await recoverLease(ctx.db, lease.leaseId, 'the previous instance of this worker ended', ctx.now(), actor);
-      // Nobody can say how the interrupted run left the environment: a person has to check it.
-      await setResourceStatus(ctx.db, lease.targetId, 'QUARANTINED', ctx.now(), actor, { note: 'a QA run was interrupted when its worker ended; check the environment' });
-      notes.push(`quarantined ${lease.targetId}: its QA run was interrupted`);
-    }
+    notes.push(await recoverExpiredLease(ctx.db, lease, 'the previous instance of this worker ended', ctx.now(), actor));
   }
   return notes;
 }

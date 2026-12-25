@@ -199,6 +199,25 @@ npm run harness -- notify test                 # aviso de prueba por los canales
 - **Canales:** `<datos>/notifications.log` siempre. `HARNESS_NOTIFY=windows` en `harness.env` suma el aviso del escritorio de Windows.
 - **Arrancar con la sesión de Windows** (opcional, fuera del código): un acceso directo en `shell:startup` que ejecute `npm run harness -- worker start` desde esta carpeta.
 
+## Recuperación (WP-ADR-036)
+
+```
+npm run harness -- resource status [<ambiente>]                 # estado, baseline, lease abierto y la última nota
+npm run harness -- resource recover <ambiente> [--note "..."]   # vuelve a desplegar el baseline y lo verifica
+npm run harness -- resource recover <ambiente> --commit <sha>   # ambiente manual: lo restauraste vos por el runbook
+npm run harness -- resource recover <ambiente> --force --note "<qué revisaste>"
+npm run harness -- lease recover <lease> | --worker <id>  --note "<qué revisaste>"
+```
+
+- **Un ambiente en cuarentena** no toma más QA hasta que alguien lo revise. Pasa a cuarentena cuando la restauración no se verifica, cuando una corrida se cortó o cuando murió el worker que lo tenía.
+- **`resource recover`** lo reserva a tu nombre mientras trabaja y después restaura el baseline:
+  - con Compose, el Harness lo vuelve a desplegar;
+  - con despliegue manual, lo restaurás vos y pasás el commit.
+
+  Después lo verifica al nivel que exige el riesgo del proyecto. Solo si la verificación pasa queda `AVAILABLE`. Si no, sigue en cuarentena con el motivo, que muestra `resource status`.
+- **`--force`** lo libera sin prueba, con tu nota. Queda registrado como tu decisión.
+- **`lease recover`** es para un worker que murió y no vuelve a arrancar con el mismo id; un worker que reinicia con su id recupera lo suyo solo. Sus items vuelven a la cola y su ambiente pasa a cuarentena, porque nadie puede decir cómo lo dejó la corrida cortada. Mientras ese worker siga reportándose vivo, el comando se rechaza.
+
 ## Respaldo y mudanza (WP-ADR-025)
 
 ```
