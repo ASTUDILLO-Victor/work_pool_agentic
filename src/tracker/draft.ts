@@ -1,11 +1,13 @@
 // The draft of a ticket (WP-ADR-031): a folder with draft.md and its attachments. The person reads
 // and may edit it; the approval is bound to the hash of its text and of every attachment, so what the
-// tracker receives is exactly what was approved. The body follows the team's Redmine template
-// (AmbienteQA, plantilla-bug-redmine.md), which is written in Spanish, as its tickets are.
+// tracker receives is exactly what was approved. Its text comes from a template of the project
+// (WP-ADR-046): the language, the sections and the markup are the project's, not the harness's.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { REPO_ROOT } from '../config.ts';
 import { canonicalJson } from '../events.ts';
+import { renderTemplate, templateProblems } from './template.ts';
 import { DRAFT_PRIORITIES, type DraftPriority, type TicketAttachment, type TicketDraft } from './types.ts';
 
 export const DRAFT_FILE = 'draft.md';
@@ -128,72 +130,100 @@ const MAX_MESSAGE_CHARS = 4_000;
 /** Failures listed in one draft; a run with more names how many it left out. */
 export const MAX_TESTS_PER_DRAFT = 20;
 
-const quoted = (test: string): string => `«${oneLine(test)}»`;
-const pre = (message: string): string[] => ['<pre>', clip(message.replace(/\r\n?/g, '\n').trim(), MAX_MESSAGE_CHARS).replace(/<\/pre>/gi, '</ pre>'), '</pre>'];
+/** The template a project gets when it declares none: English, with Textile headings (Redmine and Jira read them). */
+export const DEFAULT_TICKET_TEMPLATE = path.join(REPO_ROOT, 'templates', 'tickets', 'qa-failures.en.textile');
+
+/** A message is shown inside a preformatted block: it must not be able to close it, whatever the markup. */
+const insideBlock = (message: string): string => clip(message.replace(/\r\n?/g, '\n').trim(), MAX_MESSAGE_CHARS).replace(/<\/pre>/gi, '</ pre>').replace(/```/g, '` ` `').replace(/\{noformat\}|\{code\}/gi, (tag) => `{ ${tag.slice(1)}`);
 
 /**
- * The draft of the product failures one QA run found, filled only with what the harness verified.
- * One draft per run, not one per test: several tests often fail for a single defect, and only a
- * person can tell. What the harness cannot know (the module option, steps through the interface,
- * whether the failures share a cause) goes under "Información faltante", as the template asks, for
- * the person to complete before approving.
+ * What a ticket template can use (WP-ADR-046). Only what the harness verified: the names say what
+ * each value is, and the README lists them.
  */
-export function draftFromQaFailures(facts: QaFindingFacts): TicketDraft {
-  if (facts.failures.length === 0) throw new DraftError('A draft needs at least one failed test.');
-  const listed = facts.failures.slice(0, MAX_TESTS_PER_DRAFT);
-  const total = facts.failures.length;
-  const more = total - listed.length;
-  const first = listed[0]!;
-  const one = total === 1;
-  const commit = facts.commit.slice(0, 12);
-  const stamp = facts.at.toISOString().slice(0, 16).replace('T', ' ');
-  const hypotheses = listed.filter((failure) => failure.leadReason);
-  const description = [
-    'h2. Resumen',
-    one
-      ? `La prueba de QA ${quoted(first.test)} falla sobre el commit ${commit} de la rama ${facts.branch}.`
-      : `${total} pruebas de QA fallan sobre el commit ${commit} de la rama ${facts.branch}.`,
-    '',
-    'h2. Ambiente',
-    `* Ambiente: QA del Harness (${facts.resourceId}), desplegado desde el commit ${facts.commit}`,
-    `* Verificación de la versión desplegada: ${facts.level}`,
-    `* Suite de QA: ${facts.suiteKind}, versión ${facts.suiteRef.slice(0, 12)}`,
-    `* Fecha y hora: ${stamp} UTC`,
-    '',
-    'h2. Precondiciones y datos',
-    '* Los datos de prueba del ambiente de QA; ningún dato real.',
-    '',
-    'h2. Pasos para reproducir',
-    `# Desplegar el commit ${commit} en un ambiente de QA.`,
-    one ? `# Ejecutar la prueba ${quoted(first.test)} de la suite de QA.` : '# Ejecutar las pruebas de la suite de QA que se listan en el resultado actual.',
-    '',
-    'h2. Resultado actual',
-    ...(one ? pre(first.message) : listed.flatMap((failure) => [`* ${quoted(failure.test)}`, ...pre(failure.message)])),
-    ...(more > 0 ? [`* y ${more} prueba(s) más, en la salida adjunta de la suite.`] : []),
-    '',
-    'h2. Resultado esperado',
-    `El que afirma${one ? '' : ' cada'} prueba, que es el contrato del producto en la suite de QA (versión ${facts.suiteRef.slice(0, 12)}).`,
-    '',
-    'h2. Evidencia',
-    ...facts.attachments.map((name) => `* Adjunto: ${name}`),
-    `* Paquete de evidencia del Harness: ${facts.qaItem}${facts.evidenceManifestSha256 ? `, manifiesto ${facts.evidenceManifestSha256.slice(0, 12)}` : ''}`,
-    '',
-    'h2. Análisis',
-    '* Clase de fallo: Error del ERP',
-    `* Hechos observados: ${one ? 'la prueba falla con el mensaje' : 'las pruebas fallan con los mensajes'} de arriba; la versión desplegada se verificó (${facts.level}) y el ambiente respondió antes y después de las pruebas.`,
-    ...(hypotheses.length === 0
-      ? ['* Hipótesis: ninguna; ningún agente clasificó la causa']
-      : [
-        '* Hipótesis (clasificación del Lead de QA, un agente; no confirmada por una persona):',
-        ...hypotheses.map((failure) => `** ${one ? '' : `${quoted(failure.test)}: `}${oneLine(failure.leadReason!)}`),
-      ]),
-    '* Relación con otros tickets o fixes: ninguna conocida',
-    '',
-    'h2. Información faltante',
-    '* FI-01: módulo y opción del ERP afectados, para completar el asunto.',
-    '* FI-02: pasos desde la interfaz, si el defecto también se ve en pantalla.',
-    ...(one ? [] : [`* FI-03: si las ${total} fallas tienen una misma causa; si son defectos distintos, van en tickets separados.`]),
-  ].join('\n');
-  const what = one ? `falla ${quoted(first.test)}` : `fallan ${total} pruebas (${quoted(first.test)} y ${total - 1} más)`;
-  return { subject: clip(`${oneLine(facts.module)} - QA: ${what}`, MAX_SUBJECT_CHARS), priority: 'normal', description };
+export function ticketData(facts: QaFindingFacts): Record<string, unknown> {
+  const listed = facts.failures.slice(0, MAX_TESTS_PER_DRAFT).map((failure) => ({
+    test: oneLine(failure.test),
+    message: insideBlock(failure.message),
+    reason: failure.leadReason === null ? '' : oneLine(failure.leadReason),
+  }));
+  const count = facts.failures.length;
+  const hypotheses = listed.filter((failure) => failure.reason !== '');
+  return {
+    module: oneLine(facts.module),
+    qaItem: facts.qaItem,
+    commit: facts.commit.slice(0, 12),
+    commitFull: facts.commit,
+    branch: facts.branch,
+    level: facts.level,
+    environment: facts.resourceId,
+    suiteKind: facts.suiteKind,
+    suiteRef: facts.suiteRef.slice(0, 12),
+    date: facts.at.toISOString().slice(0, 16).replace('T', ' '),
+    manifest: facts.evidenceManifestSha256 ? facts.evidenceManifestSha256.slice(0, 12) : '',
+    count,
+    one: count === 1,
+    many: count > 1,
+    others: count - 1,
+    more: count - listed.length,
+    first: listed[0] ?? { test: '', message: '', reason: '' },
+    failures: listed,
+    hypotheses,
+    hasHypotheses: hypotheses.length > 0,
+    attachments: facts.attachments.map((name) => ({ name })),
+    hasAttachments: facts.attachments.length > 0,
+  };
 }
+
+/** Data of the shape ticketData gives, with nothing empty: what a template is checked against. */
+export const SAMPLE_TICKET_DATA: Record<string, unknown> = ticketData({
+  module: 'Module',
+  failures: [
+    { test: 'first test', message: 'expected 1, got 2', leadReason: 'reason one' },
+    ...Array.from({ length: MAX_TESTS_PER_DRAFT }, (_, index) => ({ test: `test ${index + 2}`, message: 'boom', leadReason: 'reason' })),
+  ],
+  qaItem: 'WI-00000000-000000',
+  commit: '0'.repeat(40),
+  branch: 'main',
+  level: 'MACHINE_VERIFIED',
+  resourceId: 'qa-environment',
+  suiteKind: 'node-test',
+  suiteRef: '1'.repeat(40),
+  evidenceManifestSha256: '2'.repeat(64),
+  attachments: ['suite-output.txt'],
+  at: new Date(0),
+});
+
+/** Why a template cannot produce a draft, in words a person can act on. Empty when it can. */
+export function ticketTemplateProblems(template: string): string[] {
+  const problems = templateProblems(template, SAMPLE_TICKET_DATA);
+  if (problems.length > 0) return problems;
+  try {
+    parseDraft(renderTemplate(template, SAMPLE_TICKET_DATA));
+    return [];
+  } catch (error) {
+    return [(error as Error).message.replace(/^The draft cannot be read: /, 'what it renders is not a draft: ')];
+  }
+}
+
+/**
+ * The draft of the product failures one QA run found, written with the project's template and filled
+ * only with what the harness verified. One draft per run, not one per test: several tests often fail
+ * for a single defect, and only a person can tell. The template leaves for the person what the
+ * harness cannot know. A subject longer than the tracker keeps is cut, never refused.
+ */
+export function draftFromQaFailures(facts: QaFindingFacts, template: string): TicketDraft {
+  if (facts.failures.length === 0) throw new DraftError('A draft needs at least one failed test.');
+  const rendered = renderTemplate(template, ticketData(facts)).replace(/\r\n?/g, '\n');
+  const firstBreak = rendered.indexOf('\n');
+  const head = firstBreak === -1 ? rendered : rendered.slice(0, firstBreak);
+  const subject = /^subject:/i.test(head) ? `Subject: ${clip(oneLine(head.slice('subject:'.length)), MAX_SUBJECT_CHARS)}` : head;
+  return parseDraft(firstBreak === -1 ? subject : `${subject}${rendered.slice(firstBreak)}`);
+}
+
+/** The template a project declared, or the default one. */
+export function readTicketTemplate(file: string | undefined): string {
+  const source = file === undefined ? DEFAULT_TICKET_TEMPLATE : path.isAbsolute(file) ? file : path.join(REPO_ROOT, file);
+  if (!fs.existsSync(source)) throw new DraftError(`The ticket template ${source} does not exist.`);
+  return fs.readFileSync(source, 'utf8').replace(/^﻿/, '');
+}
+

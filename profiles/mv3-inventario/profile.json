@@ -62,5 +62,6 @@
       "recreate": true
     },
     "minimumLevel": { "R0": "ARTIFACT_VERIFIED", "R1": "ARTIFACT_VERIFIED", "R2": "ARTIFACT_VERIFIED", "R3": "MACHINE_VERIFIED" }
-  }
+  },
+  "tickets": { "template": "ticket.es.textile" }
 }

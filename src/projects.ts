@@ -54,6 +54,13 @@ export interface ProjectProfile {
   qa?: QaProfile;
   /** Where the team registers product bugs (WP-ADR-031). Without one, a finding stays in the harness only. */
   tracker?: TrackerProfile;
+  /** How the project writes its tickets (WP-ADR-046): the template of their text. Default: the one shipped with the harness. */
+  tickets?: TicketSettings;
+}
+
+export interface TicketSettings {
+  /** The template file: a full path, or one under the harness repository. */
+  template: string;
 }
 
 /** Writing a specification is read-heavy and worth thinking about; it runs no code. */

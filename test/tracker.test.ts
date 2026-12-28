@@ -22,13 +22,17 @@ import { upsertResource } from '../src/qa/resources.ts';
 import { claimNext, getWorkItem, listItems, submit, type WorkItem, type WorkItemEnvelope } from '../src/queue.ts';
 import { findSecretCopies } from '../src/secrets.ts';
 import { issueOfApproval, proposeAgain, proposeFromFile, proposeFromQaItem } from '../src/tickets.ts';
-import { DRAFT_FILE, draftFromQaFailures, draftHash, parseDraft, readTicketFolder, renderDraft, writeTicketFolder } from '../src/tracker/draft.ts';
+import { DRAFT_FILE, draftFromQaFailures, draftHash, parseDraft, readTicketFolder, readTicketTemplate, renderDraft, ticketTemplateProblems, writeTicketFolder } from '../src/tracker/draft.ts';
 import { RedmineAdapter } from '../src/tracker/redmine.ts';
+import { renderTemplate } from '../src/tracker/template.ts';
 import { TrackerError, type TrackerProfile } from '../src/tracker/types.ts';
 import { openTestPool, resetTables } from './helpers/db.ts';
 import { context, makeProject, type TestProject } from './helpers/project.ts';
 
 const API_KEY = 'fakeRedmineKeyForTests0123456789abcdef01';
+/** The template a profile shipped with the harness declares: a team's own, in Spanish. */
+const SPANISH_TEMPLATE = 'profiles/mv3-inventario/ticket.es.textile';
+const SPANISH = readTicketTemplate(SPANISH_TEMPLATE);
 
 interface FakeIssue {
   id: number;
@@ -238,11 +242,11 @@ describe('the draft of a ticket', () => {
     assert.deepEqual(readTicketFolder(dir).attachments, []);
   });
 
-  test('a QA failure is drafted with the sections of the team template and only what was verified', () => {
+  test('a QA failure is drafted with the sections of the project template and only what was verified', () => {
     const written = draftFromQaFailures({
       module: 'Inventario', failures: [{ test: 'No permite editar un vehículo con las placas de otro', message: "Expected 'Ya existe registro con el nombre ABC-123', got 'OK'", leadReason: 'existsByPlaca ignores codEmpresa (vehiculo.service.ts:88)' }], qaItem: 'WI-1', commit: 'a'.repeat(40), branch: 'development', level: 'MACHINE_VERIFIED',
       resourceId: 'qa-mv3-inventario', suiteKind: 'k0lmena', suiteRef: 'b'.repeat(40), evidenceManifestSha256: 'c'.repeat(64), attachments: ['suite-output.txt'], at: new Date('2026-12-28T15:04:00Z'),
-    });
+    }, SPANISH);
     assert.equal(written.subject, 'Inventario - QA: falla «No permite editar un vehículo con las placas de otro»');
     assert.equal(written.priority, 'normal');
     for (const heading of ['Resumen', 'Ambiente', 'Precondiciones y datos', 'Pasos para reproducir', 'Resultado actual', 'Resultado esperado', 'Evidencia', 'Análisis', 'Información faltante']) {
@@ -264,17 +268,66 @@ describe('the draft of a ticket', () => {
         { test: '"--Ya--" becomes "ya"', message: "'-ya-' !== 'ya'", leadReason: 'slugify no longer trims the edges (src/slugify.js:10)' },
         { test: '"Año 2026" becomes "ano-2026"', message: "'ano-2026-' !== 'ano-2026'", leadReason: null },
       ],
-    });
+    }, SPANISH);
     assert.equal(written.subject, 'Demo - QA: fallan 2 pruebas («"--Ya--" becomes "ya"» y 1 más)');
     assert.ok(written.description.includes('2 pruebas de QA fallan sobre el commit aaaaaaaaaaaa de la rama main.'));
     assert.ok(written.description.includes("* «\"--Ya--\" becomes \"ya\"»\n<pre>\n'-ya-' !== 'ya'\n</pre>\n* «\"Año 2026\" becomes \"ano-2026\"»\n<pre>\n'ano-2026-' !== 'ano-2026'\n</pre>"));
     assert.ok(written.description.includes('** «"--Ya--" becomes "ya"»: slugify no longer trims the edges (src/slugify.js:10)'));
     assert.ok(written.description.includes('* FI-03: si las 2 fallas tienen una misma causa; si son defectos distintos, van en tickets separados.'));
 
-    const many = draftFromQaFailures({ ...facts, module: 'Demo', failures: Array.from({ length: 23 }, (_, index) => ({ test: `case ${index + 1}`, message: 'boom', leadReason: null })) });
+    const many = draftFromQaFailures({ ...facts, module: 'Demo', failures: Array.from({ length: 23 }, (_, index) => ({ test: `case ${index + 1}`, message: 'boom', leadReason: null })) }, SPANISH);
     assert.ok(many.description.includes('23 pruebas de QA fallan') && many.description.includes('* «case 20»') && !many.description.includes('* «case 21»'));
     assert.ok(many.description.includes('* y 3 prueba(s) más, en la salida adjunta de la suite.') && many.description.includes('* Hipótesis: ninguna; ningún agente clasificó la causa'));
-    assert.throws(() => draftFromQaFailures({ ...facts, module: 'Demo', failures: [] }), /at least one failed test/);
+    assert.throws(() => draftFromQaFailures({ ...facts, module: 'Demo', failures: [] }, SPANISH), /at least one failed test/);
+  });
+
+  test('without a template of its own, a project gets the one shipped with the harness, in English', () => {
+    const facts = { module: 'Shop', qaItem: 'WI-1', commit: 'a'.repeat(40), branch: 'main', level: 'MACHINE_VERIFIED', resourceId: 'qa-shop', suiteKind: 'node-test', suiteRef: 'b'.repeat(40), evidenceManifestSha256: 'c'.repeat(64), attachments: ['suite-output.txt'], at: new Date('2026-12-28T15:04:00Z') };
+    const template = readTicketTemplate(undefined);
+    assert.deepEqual(ticketTemplateProblems(template), []);
+
+    const one = draftFromQaFailures({ ...facts, failures: [{ test: 'totals are rounded', message: 'expected 11.5, got 11.49', leadReason: 'withTax rounds down (src/price.js:3)' }] }, template);
+    assert.equal(one.subject, 'Shop - QA: "totals are rounded" fails');
+    assert.ok(one.description.includes('The QA test "totals are rounded" fails on commit aaaaaaaaaaaa of branch main.'));
+    assert.ok(one.description.includes('h2. Actual result\n<pre>\nexpected 11.5, got 11.49\n</pre>'));
+    assert.ok(one.description.includes('* Hypothesis (classification by the QA Lead, an agent; not confirmed by a person):\n** withTax rounds down (src/price.js:3)'));
+    assert.ok(one.description.includes('* Attached: suite-output.txt') && one.description.includes('manifest cccccccccccc'));
+    assert.ok(!one.description.includes('{{'), 'nothing of the template syntax is left');
+
+    const two = draftFromQaFailures({ ...facts, evidenceManifestSha256: null, attachments: [], failures: [{ test: 'a', message: 'x', leadReason: null }, { test: 'b', message: 'y', leadReason: null }] }, template);
+    assert.equal(two.subject, 'Shop - QA: 2 tests fail ("a" and 1 more)');
+    assert.ok(two.description.includes('* "a"\n<pre>\nx\n</pre>\n* "b"\n<pre>\ny\n</pre>'));
+    assert.ok(two.description.includes('* Hypothesis: none; no agent classified the cause') && two.description.includes('Whether the 2 failures share a cause'));
+    assert.ok(two.description.includes('* Evidence package of the harness: WI-1\n'), 'no manifest, no mention of one');
+  });
+
+  test('a template is the project\'s own text: its language, its sections and its markup', () => {
+    const markdown = ['Subject: [{{module}}] {{count}} failing', 'Priority: high', '', '## Failing', '{{#failures}}', '- **{{test}}**', '', '  ```', '  {{message}}', '  ```', '{{/failures}}', '{{^hasHypotheses}}', 'No cause known.', '{{/hasHypotheses}}'].join('\r\n');
+    assert.deepEqual(ticketTemplateProblems(markdown), []);
+    const facts = { module: 'Shop', qaItem: 'WI-1', commit: 'a'.repeat(40), branch: 'main', level: 'MACHINE_VERIFIED', resourceId: 'qa', suiteKind: 'node-test', suiteRef: 'b'.repeat(40), evidenceManifestSha256: null, attachments: [], at: new Date(0) };
+    const draft = draftFromQaFailures({ ...facts, failures: [{ test: 'rounding', message: 'bad ``` fence </pre>', leadReason: null }] }, markdown);
+    assert.deepEqual(draft, { subject: '[Shop] 1 failing', priority: 'high', description: '## Failing\n- **rounding**\n\n  ```\n  bad ` ` ` fence </ pre>\n  ```\nNo cause known.' });
+
+    const long = draftFromQaFailures({ ...facts, failures: [{ test: 'x'.repeat(400), message: 'm', leadReason: null }] }, 'Subject: {{first.test}}\n\nbody');
+    assert.equal(long.subject.length, 255, 'a subject longer than the tracker keeps is cut, not refused');
+  });
+
+  test('a template that cannot produce a draft says why', () => {
+    assert.deepEqual(ticketTemplateProblems('Subject: {{modul}} {{first.name}}\n\n{{#failures}}{{tset}}{{/failures}}'), ['it uses {{modul}}, {{first.name}}, {{tset}}, which the harness does not provide']);
+    assert.deepEqual(ticketTemplateProblems('Subject: x\n\n{{#failures}}{{test}}'), ['{{#failures}} is never closed.']);
+    assert.deepEqual(ticketTemplateProblems('Subject: x\n\n{{#one}}a{{/many}}'), ['{{/many}} closes a section that is not open (the open one is {{#one}}).']);
+    assert.match(ticketTemplateProblems('h2. No subject line\n\n{{count}} failures')[0]!, /what it renders is not a draft: the first lines need "Subject: <text>"/);
+    assert.match(ticketTemplateProblems('Subject: {{module}}\nPriority: critical\n\nbody')[0]!, /"Priority:" is one of/);
+    assert.throws(() => readTicketTemplate(path.join(os.tmpdir(), 'no-such-template.txt')), /does not exist/);
+  });
+
+  test('the template syntax: values, sections over lists and booleans, inverted sections, and tag lines that vanish', () => {
+    const data = { name: 'A', flag: true, off: false, none: [], list: [{ item: 'x' }, { item: 'y' }], inner: { deep: 'D' }, n: 2 };
+    assert.equal(renderTemplate('{{name}}-{{inner.deep}}-{{missing}}-{{ n }}', data), 'A-D--2');
+    assert.equal(renderTemplate('{{#list}}[{{item}}{{name}}]{{/list}}', data), '[xA][yA]', 'a list element sees the names outside it');
+    assert.equal(renderTemplate('{{#flag}}on{{/flag}}{{#off}}no{{/off}}{{^off}}off{{/off}}{{^none}}empty{{/none}}{{#n}}n={{n}}{{/n}}', data), 'onoffemptyn=2');
+    assert.equal(renderTemplate('top\n{{#list}}\n- {{item}}\n{{/list}}\n  {{^none}}  \nnone\n  {{/none}}\nend', data), 'top\n- x\n- y\nnone\nend');
+    assert.equal(renderTemplate('a {{#flag}}inline{{/flag}} b\n', data), 'a inline b\n', 'a tag sharing its line with text leaves the line alone');
   });
 });
 
@@ -333,6 +386,7 @@ describe('tickets for the team tracker', () => {
         environment: { resourceId: RESOURCE, composeFile: 'compose.qa.yaml', port: 1, readyPath: '/health/ready', versionPath: '/version', readyTimeoutSeconds: 1 },
       },
       tracker: profile(),
+      tickets: { template: SPANISH_TEMPLATE },
     });
     await upsertResource(pool, { id: RESOURCE, projectId: 'demo', url: 'http://fake', baselineSha: null }, new Date());
   });
@@ -393,6 +447,15 @@ describe('tickets for the team tracker', () => {
     assert.equal(rows[0].payload.ticket_draft, approval.id);
     assert.deepEqual((await inbox(pool)).map((entry) => entry.id), [approval.id]);
     assert.equal(redmine.requests.length, 0, 'the tracker hears nothing before the person approves');
+  });
+
+  test('a project that declares no template gets its draft from the one shipped with the harness', async () => {
+    const { tickets: _, ...rest } = (await requireProject(pool, 'demo')).profile;
+    await upsertProject(pool, 'demo', rest, new Date());
+    const { tickets } = await runQa('QA-1', [PLATES], PRODUCT);
+    const ticket = ticketOf(tickets[0]!)!;
+    assert.equal(ticket.subject, `Inventario - QA: "${PLATES.name}" fails`);
+    assert.ok(readTicketFolder(ticket.dir).draft.description.startsWith('h2. Summary\nThe QA test'));
   });
 
   test('a failing change under way gets its rework, not a ticket; nor does a project without a tracker', async () => {

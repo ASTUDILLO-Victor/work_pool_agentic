@@ -1,0 +1,71 @@
+Subject: {{module}} - QA: {{#one}}falla «{{first.test}}»{{/one}}{{#many}}fallan {{count}} pruebas («{{first.test}}» y {{others}} más){{/many}}
+Priority: normal
+
+h2. Resumen
+{{#one}}
+La prueba de QA «{{first.test}}» falla sobre el commit {{commit}} de la rama {{branch}}.
+{{/one}}
+{{#many}}
+{{count}} pruebas de QA fallan sobre el commit {{commit}} de la rama {{branch}}.
+{{/many}}
+
+h2. Ambiente
+* Ambiente: QA del Harness ({{environment}}), desplegado desde el commit {{commitFull}}
+* Verificación de la versión desplegada: {{level}}
+* Suite de QA: {{suiteKind}}, versión {{suiteRef}}
+* Fecha y hora: {{date}} UTC
+
+h2. Precondiciones y datos
+* Los datos de prueba del ambiente de QA; ningún dato real.
+
+h2. Pasos para reproducir
+# Desplegar el commit {{commit}} en un ambiente de QA.
+{{#one}}
+# Ejecutar la prueba «{{first.test}}» de la suite de QA.
+{{/one}}
+{{#many}}
+# Ejecutar las pruebas de la suite de QA que se listan en el resultado actual.
+{{/many}}
+
+h2. Resultado actual
+{{#failures}}
+{{#many}}
+* «{{test}}»
+{{/many}}
+<pre>
+{{message}}
+</pre>
+{{/failures}}
+{{#more}}
+* y {{more}} prueba(s) más, en la salida adjunta de la suite.
+{{/more}}
+
+h2. Resultado esperado
+El que afirma{{#many}} cada{{/many}} prueba, que es el contrato del producto en la suite de QA (versión {{suiteRef}}).
+
+h2. Evidencia
+{{#attachments}}
+* Adjunto: {{name}}
+{{/attachments}}
+* Paquete de evidencia del Harness: {{qaItem}}{{#manifest}}, manifiesto {{manifest}}{{/manifest}}
+
+h2. Análisis
+* Clase de fallo: Error del ERP
+* Hechos observados: {{#one}}la prueba falla con el mensaje{{/one}}{{#many}}las pruebas fallan con los mensajes{{/many}} de arriba; la versión desplegada se verificó ({{level}}) y el ambiente respondió antes y después de las pruebas.
+{{#hasHypotheses}}
+* Hipótesis (clasificación del Lead de QA, un agente; no confirmada por una persona):
+{{#hypotheses}}
+** {{#many}}«{{test}}»: {{/many}}{{reason}}
+{{/hypotheses}}
+{{/hasHypotheses}}
+{{^hasHypotheses}}
+* Hipótesis: ninguna; ningún agente clasificó la causa
+{{/hasHypotheses}}
+* Relación con otros tickets o fixes: ninguna conocida
+
+h2. Información faltante
+* FI-01: módulo y opción del ERP afectados, para completar el asunto.
+* FI-02: pasos desde la interfaz, si el defecto también se ve en pantalla.
+{{#many}}
+* FI-03: si las {{count}} fallas tienen una misma causa; si son defectos distintos, van en tickets separados.
+{{/many}}

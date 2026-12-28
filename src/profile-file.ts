@@ -7,7 +7,7 @@
 // ${PROFILE_DIR}, the folder of the file that holds the text. A relative path means relative to that folder.
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand } from './projects.ts';
+import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand, TicketSettings } from './projects.ts';
 import type { Environment, SuiteProfile } from './qa/adapters.ts';
 import { RISKS, type Check } from './queue.ts';
 import { DRAFT_PRIORITIES, type TrackerProfile } from './tracker/types.ts';
@@ -55,6 +55,8 @@ export interface ProfileFile {
   spec?: AgentSettings;
   qa?: Omit<QaProfile, 'suite' | 'environment'> & { suite: FileSuite; environment: FileEnvironment };
   tracker?: TrackerProfile;
+  /** How the project writes its tickets: `template` is a file next to the profile (WP-ADR-046). */
+  tickets?: TicketSettings;
 }
 
 /** Placeholders a later step fills in for each request or run: registration leaves them as they are. */
@@ -201,6 +203,8 @@ export function profileProblems(raw: unknown): string[] {
       problems.push(`tracker.priorities maps ${DRAFT_PRIORITIES.join(', ')} to the ids of the server`);
     }
   }
+
+  if (raw.tickets !== undefined && !(isObject(raw.tickets) && isText(raw.tickets.template))) problems.push('tickets.template is the file with the text of the project\'s tickets');
   return problems;
 }
 
@@ -245,6 +249,7 @@ function withResolvedPaths(raw: unknown, dir: string): unknown {
     }
     result.qa = qa;
   }
+  if (isObject(raw.tickets) && 'template' in raw.tickets) result.tickets = { ...raw.tickets, template: resolve(raw.tickets.template) };
   return result;
 }
 

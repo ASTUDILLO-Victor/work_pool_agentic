@@ -241,6 +241,21 @@ describe('registering a project from its profile', () => {
     assert.equal((await registerProject(pool, dataDir, file, new Date(), undefined, undefined, { layers: [layer] })).profile.tracker?.project, 'shop-bugs');
   });
 
+  test('a project declares the template of its tickets, which is checked when it is registered', async () => {
+    initRepo('app', { 'src/index.js': 'export const one = 1;\n' });
+    write('tickets/bug.md', 'Subject: [{{module}}] {{count}} failing\nPriority: normal\n\n{{#failures}}\n- {{test}}: {{message}}\n{{/failures}}\n');
+    const registered = await registerProject(pool, dataDir, write('shop.json', { ...BASE, tickets: { template: 'tickets/bug.md' } }), new Date());
+    assert.equal(registered.profile.tickets?.template, path.join(dir, 'tickets', 'bug.md'), 'a template of the project is recorded by its full path');
+    assert.equal((await registerProject(pool, dataDir, write('plain.json', BASE), new Date())).profile.tickets, undefined, 'none declared: the one shipped with the harness applies');
+
+    write('tickets/broken.md', 'Subject: {{modul}}\n\n{{#failures}}{{test}}');
+    await assert.rejects(registerProject(pool, dataDir, write('broken.json', { ...BASE, tickets: { template: 'tickets/broken.md' } }), new Date()), /tickets\.template \(.*broken\.md\): \{\{#failures\}\} is never closed/);
+    write('tickets/unknown.md', 'Subject: {{modul}}\n\nbody');
+    await assert.rejects(registerProject(pool, dataDir, write('unknown.json', { ...BASE, tickets: { template: 'tickets/unknown.md' } }), new Date()), /it uses \{\{modul\}\}, which the harness does not provide/);
+    await assert.rejects(registerProject(pool, dataDir, write('missing.json', { ...BASE, tickets: { template: 'tickets/nope.md' } }), new Date()), /tickets\.template does not exist/);
+    await assert.rejects(registerProject(pool, dataDir, write('shape.json', { ...BASE, tickets: { language: 'es' } }), new Date()), /tickets\.template is the file with the text/);
+  });
+
   test('a repository, a branch or a suite that is not there stops the registration before anything is recorded', async () => {
     const file = write('shop.json', BASE);
     await assert.rejects(registerProject(pool, dataDir, file, new Date()), /is not a git repository/);

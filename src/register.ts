@@ -15,6 +15,7 @@ import { getProject, upsertProject, type ProjectProfile, type SetupCommand } fro
 import { upsertResource } from './qa/resources.ts';
 import type { Check } from './queue.ts';
 import { npmrcSecretNames, npmrcTemplate } from './secrets.ts';
+import { ticketTemplateProblems } from './tracker/draft.ts';
 import { syncMirror, type MirrorSync, type Upstream } from './upstream.ts';
 
 const insideHarness = (file: string): boolean => {
@@ -155,6 +156,15 @@ export async function registerProject(db: Queryable, dataDir: string, file: stri
     resource = { id: environment.resourceId, url: url ?? `http://127.0.0.1:${environment.port}` };
   }
 
+  let tickets: ProjectProfile['tickets'];
+  if (described.tickets) {
+    const { template } = described.tickets;
+    if (!fs.existsSync(template)) throw new ProfileError(loaded.files.join(' + '), [`tickets.template does not exist: ${template}`]);
+    const wrong = ticketTemplateProblems(fs.readFileSync(template, 'utf8'));
+    if (wrong.length > 0) throw new ProfileError(loaded.files.join(' + '), wrong.map((problem) => `tickets.template (${template}): ${problem}`));
+    tickets = { ...described.tickets, template: insideHarness(template) ? path.relative(REPO_ROOT, template).replace(/\\/g, '/') : template };
+  }
+
   const profile: ProjectProfile = {
     repo,
     defaultBranch: branch,
@@ -167,6 +177,7 @@ export async function registerProject(db: Queryable, dataDir: string, file: stri
     ...(described.spec ? { spec: described.spec } : {}),
     ...(qa ? { qa } : {}),
     ...(tracker ? { tracker } : {}),
+    ...(tickets ? { tickets } : {}),
   };
   await upsertProject(db, described.id, profile, now, actor);
   if (resource) await upsertResource(db, { id: resource.id, projectId: described.id, url: resource.url, baselineSha: baseSha }, now, actor);

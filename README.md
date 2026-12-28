@@ -152,6 +152,7 @@ Qué puede declarar:
   - `overlay` copia archivos de construcción al checkout que se despliega.
   - `buildSecrets` nombra los secretos de la construcción.
 - **`tracker`:** el gestor de incidencias (WP-ADR-031). Si el archivo no lo declara, se conserva el que haya puesto una persona con `project tracker`.
+- **`tickets`:** `{ "template": "<archivo>" }`, la plantilla con la que el proyecto escribe sus tickets (WP-ADR-046).
 
 Reglas del archivo:
 
@@ -334,7 +335,7 @@ El registro primario de un hallazgo es el Harness. El gestor del equipo recibe u
 - **Cuándo lo propone solo:** cuando el commit probado es la base misma, o sea un QA de la rama base. El defecto ya está en lo que tiene el equipo. Un cambio en curso que falla recibe su retrabajo y no un ticket; el borrador se puede pedir a mano con `ticket propose <item de QA>`.
 - **Uno por corrida:** las fallas de producto de una corrida van en un solo borrador, porque varias pruebas suelen fallar por un mismo defecto y eso solo lo sabe una persona. El borrador pregunta si comparten causa. Una corrida posterior de la misma rama reemplaza al borrador que siga pendiente.
 - **El borrador:** una carpeta `<datos>/tickets/<TK-…>` con `draft.md` y `attachments/`.
-  - `draft.md` lleva `Subject:`, `Priority:` (`low`, `normal`, `high`, `urgent` o `immediate`), una línea en blanco y la descripción, con las secciones de la plantilla del equipo.
+  - `draft.md` lleva `Subject:`, `Priority:` (`low`, `normal`, `high`, `urgent` o `immediate`), una línea en blanco y la descripción, con las secciones de la plantilla del proyecto.
   - El Harness completa lo que verificó: cada prueba con su mensaje, el commit, el nivel de verificación del despliegue, la suite y la lectura del Lead como hipótesis. Lo que no puede saber queda en «Información faltante».
   - El adjunto es la salida de la suite, con los secretos de esta máquina tachados.
 - **La aprobación (A4):** queda atada al hash del texto y de cada adjunto. Si el borrador se edita, `approve` se rechaza hasta proponerlo de nuevo con `ticket propose <aprobación>`; la propuesta nueva reemplaza a la pendiente.
@@ -345,9 +346,42 @@ El registro primario de un hallazgo es el Harness. El gestor del equipo recibe u
 - **Lo que el Harness nunca hace:** editar o cerrar un ticket.
 - **La API key:** se lee del archivo que indica el env file. Viaja solo en el encabezado de las llamadas al servidor configurado, solo por https (http únicamente hacia la propia máquina), y nunca llega a un agente, a un log ni a un evento. `project tracker` solo consulta: confirma el proyecto y el tipo de incidencia, y dice de qué cuenta es la clave.
 
+### La plantilla del ticket (WP-ADR-046)
+
+El texto del ticket sale de una plantilla del proyecto: el idioma, las secciones y el formato del gestor son suyos. El perfil la declara con `"tickets": { "template": "<archivo>" }`. Sin esa clave se usa `templates/tickets/qa-failures.en.textile`, en inglés. El perfil de `mv3-inventario` trae la del equipo, en español: `profiles/mv3-inventario/ticket.es.textile`.
+
+La plantilla es el borrador mismo: `Subject:`, `Priority:`, una línea en blanco y la descripción. La sintaxis es mínima:
+
+```
+{{nombre}}  {{first.test}}        un valor
+{{#nombre}} ... {{/nombre}}       una vez por elemento de una lista, o una vez si el valor es verdadero
+{{^nombre}} ... {{/nombre}}       solo si el valor es falso, vacío o no está
+```
+
+Una línea que solo tiene una etiqueta de sección no deja renglón en el resultado.
+
+| Valor | Qué es |
+|---|---|
+| `module` | El módulo declarado en el gestor, o el id del proyecto |
+| `count`, `one`, `many`, `others` | Cuántas pruebas fallaron; si fue una o varias; cuántas además de la primera |
+| `first.test`, `first.message`, `first.reason` | La primera prueba fallida |
+| `failures` | La lista (hasta 20): `test`, `message` y `reason` de cada una |
+| `more` | Cuántas quedaron fuera de la lista |
+| `hypotheses`, `hasHypotheses` | Las pruebas con lectura del Lead, y si hay alguna |
+| `commit`, `commitFull`, `branch` | El commit probado, corto y completo, y su rama |
+| `environment`, `level` | El ambiente de QA y el nivel de verificación del despliegue |
+| `suiteKind`, `suiteRef` | El tipo de suite y su versión fijada |
+| `date` | Fecha y hora, en UTC |
+| `qaItem`, `manifest` | El item de QA y el manifiesto de su evidencia |
+| `attachments`, `hasAttachments` | Los adjuntos (`name` de cada uno) |
+
+- **Se revisa en el alta:** una plantilla con una sección sin cerrar, con un nombre que el Harness no provee o que no produce un borrador válido no registra nada, y el error dice qué corregir.
+- **Los valores entran tal cual:** un ticket es texto, no HTML. En `message` se neutraliza lo que cerraría un bloque de código (`</pre>`, tres acentos graves, `{code}`), para que un mensaje no rompa el formato.
+- **Un asunto demasiado largo se corta** al máximo del gestor; no se rechaza.
+
 Límites conocidos:
 
-- El borrador lo arma el código, no un agente: junta la plantilla en español con el nombre de la prueba y la lectura del Lead tal como vienen.
+- El borrador lo arma el código, no un agente: junta la plantilla del proyecto con el nombre de la prueba y la lectura del Lead tal como vienen.
 - Un borrador lista hasta 20 pruebas con su mensaje; de las demás dice cuántas son y remite a la salida adjunta.
 - Cuando una prueba con ticket vuelve a fallar, el Harness no consulta si el ticket sigue abierto: eso lo muestra `ticket status`.
 
@@ -480,6 +514,7 @@ src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, v
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash
 src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del ticket y su propuesta (WP-ADR-031)
+templates/tickets/               la plantilla de ticket que se usa cuando un proyecto no declara la suya (WP-ADR-046)
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso
 src/secrets.ts                   secretos por nombre, plantilla de npm y redacción (WP-ADR-021 y 043)

@@ -1,0 +1,66 @@
+Subject: {{module}} - QA: {{#one}}"{{first.test}}" fails{{/one}}{{#many}}{{count}} tests fail ("{{first.test}}" and {{others}} more){{/many}}
+Priority: normal
+
+h2. Summary
+{{#one}}
+The QA test "{{first.test}}" fails on commit {{commit}} of branch {{branch}}.
+{{/one}}
+{{#many}}
+{{count}} QA tests fail on commit {{commit}} of branch {{branch}}.
+{{/many}}
+
+h2. Environment
+* Environment: QA of the harness ({{environment}}), deployed from commit {{commitFull}}
+* Verification of the deployed version: {{level}}
+* QA suite: {{suiteKind}}, version {{suiteRef}}
+* Date and time: {{date}} UTC
+
+h2. Steps to reproduce
+# Deploy commit {{commit}} on a QA environment.
+{{#one}}
+# Run the test "{{first.test}}" of the QA suite.
+{{/one}}
+{{#many}}
+# Run the tests of the QA suite listed under the actual result.
+{{/many}}
+
+h2. Actual result
+{{#failures}}
+{{#many}}
+* "{{test}}"
+{{/many}}
+<pre>
+{{message}}
+</pre>
+{{/failures}}
+{{#more}}
+* and {{more}} more test(s), in the attached suite output.
+{{/more}}
+
+h2. Expected result
+What {{#one}}the test asserts{{/one}}{{#many}}each test asserts{{/many}}: the product contract in the QA suite (version {{suiteRef}}).
+
+h2. Evidence
+{{#attachments}}
+* Attached: {{name}}
+{{/attachments}}
+* Evidence package of the harness: {{qaItem}}{{#manifest}}, manifest {{manifest}}{{/manifest}}
+
+h2. Analysis
+* Observed: {{#one}}the test fails with the message{{/one}}{{#many}}the tests fail with the messages{{/many}} above; the deployed version was verified ({{level}}) and the environment answered before and after the tests.
+{{#hasHypotheses}}
+* Hypothesis (classification by the QA Lead, an agent; not confirmed by a person):
+{{#hypotheses}}
+** {{#many}}"{{test}}": {{/many}}{{reason}}
+{{/hypotheses}}
+{{/hasHypotheses}}
+{{^hasHypotheses}}
+* Hypothesis: none; no agent classified the cause
+{{/hasHypotheses}}
+
+h2. Missing information
+* The part of the product affected, to complete the subject.
+* Steps through the interface, if the defect also shows there.
+{{#many}}
+* Whether the {{count}} failures share a cause; if they are different defects, they belong in separate tickets.
+{{/many}}

@@ -13,7 +13,7 @@ import type { Classification, FailureCause } from './handlers/lead.ts';
 import { requireProject, type Project } from './projects.ts';
 import { getWorkItem, submit, type Verdict, type WorkItem, type WorkItemEnvelope } from './queue.ts';
 import { configuredSecrets, redact, resolveSecrets } from './secrets.ts';
-import { ATTACHMENTS_DIR, DRAFT_FILE, draftFromQaFailures, MAX_ATTACHMENT_BYTES, parseDraft, readTicketFolder, writeTicketFolder, type QaProductFailure, type TicketFolder } from './tracker/draft.ts';
+import { ATTACHMENTS_DIR, DRAFT_FILE, draftFromQaFailures, MAX_ATTACHMENT_BYTES, parseDraft, readTicketFolder, readTicketTemplate, writeTicketFolder, type QaProductFailure, type TicketFolder } from './tracker/draft.ts';
 import { RedmineAdapter } from './tracker/redmine.ts';
 import { targetOf, type TicketAttachment, type TrackerAdapter, type TrackerIssue, type TrackerProfile } from './tracker/types.ts';
 
@@ -118,7 +118,7 @@ function prepareQaTicket(facts: QaFacts, failures: QaProductFailure[], key: stri
     evidenceManifestSha256: facts.evidenceManifestSha256,
     attachments: attachments.map((attachment) => attachment.filename),
     at: now,
-  });
+  }, readTicketTemplate(project.profile.tickets?.template));
   const id = newTicketId(now);
   const folder = writeTicketFolder(path.join(facts.dataDir, 'tickets', id), draft, attachments);
   const ticket = ticketRef(id, folder, tracker, key, project.id, failures.map((failure) => failure.test), qaItem.id);
