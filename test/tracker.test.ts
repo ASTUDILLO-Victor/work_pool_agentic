@@ -13,6 +13,7 @@ import { verifyChain } from '../src/events.ts';
 import { git } from '../src/git.ts';
 import { ticketOf, type Subject } from '../src/handlers/followups.ts';
 import { handleQa } from '../src/handlers/qa.ts';
+import { initPilot } from '../src/pilot.ts';
 import { requireProject, upsertProject } from '../src/projects.ts';
 import type { ResultEnvelope } from '../src/provider/envelope.ts';
 import { FakeProvider, VALID_ENVELOPE } from '../src/provider/fake.ts';
@@ -563,6 +564,16 @@ describe('tickets for the team tracker', () => {
     assert.ok(folder.draft.description.includes('rama wp/QA-1') && folder.draft.description.includes('MACHINE_VERIFIED'));
     assert.deepEqual(folder.attachments.map((entry) => entry.filename), ['suite-output.txt']);
     assert.equal((await getWorkItem(pool, proposed.id))?.parentId, 'QA-1');
+  });
+
+  test('registering a project again keeps the tracker a person declared', async () => {
+    const first = await initPilot(pool, project.dataDir, new Date(), person, { suite: 'node-test', deploy: 'compose' });
+    assert.equal(first.profile.tracker, undefined);
+    await upsertProject(pool, 'demo-app', { ...first.profile, tracker: profile() }, new Date());
+
+    const again = await initPilot(pool, project.dataDir, new Date(), person, { suite: 'node-test', deploy: 'compose' });
+    assert.deepEqual(again.profile.tracker, profile());
+    assert.deepEqual((await requireProject(pool, 'demo-app')).profile.tracker, profile());
   });
 
   test('a finding the person wrote goes through the same approval', async () => {

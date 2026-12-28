@@ -12,10 +12,11 @@ import { git, headSha } from './git.ts';
 import { checkEnvironment, jestFailures, resolveCommand, runSetup } from './handlers/context.ts';
 import { initK0lmenaSuite } from './pilot.ts';
 import { runProcess } from './process.ts';
-import { upsertProject, type ProjectProfile, type SetupCommand } from './projects.ts';
+import { getProject, upsertProject, type ProjectProfile, type SetupCommand } from './projects.ts';
 import type { SuiteProfile } from './qa/adapters.ts';
 import { upsertResource } from './qa/resources.ts';
 import type { Check } from './queue.ts';
+import { NPMRC, npmrcSecretNames, npmrcTemplate } from './secrets.ts';
 import { syncMirror, type MirrorSync, type Upstream } from './upstream.ts';
 
 export const MV3_INVENTARIO = 'mv3-inventario';
@@ -39,15 +40,20 @@ const CONTEXT = [
   'no new dependencies; keep the change under 400 lines; never put real personal or payment data in code, tests or logs (Ecuador LOPDP, PCI-DSS).',
 ].join('\n');
 
-const SETUP: SetupCommand[] = [
-  {
-    command: 'npm',
-    // The npmrc only references ${NPM_TOKEN}; the value reaches npm through its environment.
-    args: ['ci', '--userconfig', '${HARNESS_DATA_DIR}/npm/npmrc', '--no-audit', '--no-fund', '--prefer-offline'],
-    secrets: ['NPM_TOKEN'],
-    timeoutMinutes: 15,
-  },
-];
+/**
+ * npm ci with the npm configuration of this machine (WP-ADR-043). The npmrc only references its
+ * secrets as ${NAME}; their values reach npm through its environment.
+ */
+function setupFor(npmrc: string): SetupCommand[] {
+  return [
+    {
+      command: 'npm',
+      args: ['ci', '--userconfig', '${HARNESS_DATA_DIR}/npm/npmrc', '--no-audit', '--no-fund', '--prefer-offline'],
+      secrets: npmrcSecretNames(npmrc),
+      timeoutMinutes: 15,
+    },
+  ];
+}
 
 const TYPECHECK: Check = { command: 'node', args: ['node_modules/typescript/bin/tsc', '--noEmit'] };
 const JEST: Check = { command: 'node', args: ['node_modules/jest/bin/jest.js', '--no-coverage'], kind: 'jest-baseline', acceptsPaths: true };
@@ -64,10 +70,13 @@ const QA_OVERLAY: Record<string, string> = {
   '.harness-db/03-seed.sql': 'profiles/mv3-inventario/db/03-seed.sql',
 };
 
-function ensureNpmrc(dataDir: string): void {
+/** Writes the npmrc template the setup command uses and returns it. It holds references, never a credential. */
+function ensureNpmrc(dataDir: string): string {
+  const template = npmrcTemplate();
   const file = path.join(dataDir, 'npm', 'npmrc');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n');
+  fs.writeFileSync(file, template);
+  return template;
 }
 
 /** Failing tests on the base branch: the Jest check only fails a change on NEW failures. */
@@ -159,22 +168,25 @@ export async function addMuranoInventario(
       emit(client, { type: 'project.base_synced', actor, occurredAt: now, projectId: MV3_INVENTARIO, payload: { branch: BASE_BRANCH, upstream: { ...upstream }, ...sync } });
     });
   }
-  ensureNpmrc(dataDir);
+  const setup = setupFor(ensureNpmrc(dataDir));
   log('Installing dependencies (npm ci)');
-  await runSetup(SETUP, clone, dataDir);
+  await runSetup(setup, clone, dataDir);
   log('Recording the failing tests of the base branch (Jest, about a minute)');
   const baselineFailures = await jestBaseline(clone, path.join(dataDir, 'npm'));
   const baselineFiles = [...new Set(baselineFailures.map((failure) => failure.split(' > ')[0]!))];
 
   const suite = inventarioSuite(dataDir, options);
   const baseSha = headSha(clone, BASE_BRANCH);
+  const previous = await getProject(db, MV3_INVENTARIO);
 
   const profile: ProjectProfile = {
     repo: clone,
     defaultBranch: BASE_BRANCH,
     upstream,
     context: CONTEXT,
-    setup: SETUP,
+    setup,
+    // Registering again refreshes what the harness derives; what a person declared stays.
+    ...(previous?.profile.tracker ? { tracker: previous.profile.tracker } : {}),
     dev: {
       checks: [TYPECHECK, { ...JEST, baseline: baselineFailures }],
       scopeAllow: ['src/**'],
@@ -200,7 +212,8 @@ export async function addMuranoInventario(
         verification: 'image-label',
         service: 'app',
         overlay: QA_OVERLAY,
-        buildSecrets: ['NPM_TOKEN'],
+        // The npm configuration with its credentials, resolved in memory and mounted only while the image installs.
+        buildSecrets: [NPMRC],
         deployTimeoutMinutes: 30,
         recreate: true,
       },

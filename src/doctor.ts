@@ -7,6 +7,7 @@ import path from 'node:path';
 import { envFilePath, loadConfig, readEnvFile, REQUIRED_KEYS } from './config.ts';
 import { pendingMigrations } from './db/migrate.ts';
 import { createPool, type Queryable } from './db/pool.ts';
+import { npmrcSecretNames, npmrcTemplate, resolveSecrets } from './secrets.ts';
 import { locateOpenSpec, openSpecVersion } from './spec/openspec.ts';
 import { listWorkers, workerState } from './workers.ts';
 
@@ -119,6 +120,24 @@ export function checkNpmTokenFile(file = envFilePath()): CheckResult {
   return { id: 'npm-token', label: 'npm token', state: 'OK', detail: `file present (${tokenFile})` };
 }
 
+/**
+ * A registry of private packages other than the public one (WP-ADR-043): the npmrc template and the
+ * file of every secret it references. Nothing is reported while no template is configured.
+ */
+export function checkNpmrc(file = envFilePath()): CheckResult[] {
+  const env = { ...process.env, HARNESS_ENV_FILE: file };
+  const configured = process.env.HARNESS_NPMRC_FILE ?? readEnvFile(file)?.HARNESS_NPMRC_FILE;
+  if (!configured) return [];
+  const label = 'npm configuration';
+  try {
+    const names = npmrcSecretNames(npmrcTemplate(env));
+    resolveSecrets(names, env);
+    return [{ id: 'npmrc', label, state: 'OK', detail: `template ${configured}; ${names.length > 0 ? `secrets present: ${names.join(', ')}` : 'it references no secret'}` }];
+  } catch (error) {
+    return [{ id: 'npmrc', label, state: 'FALTA', detail: (error as Error).message, fix: `Fix it in ${file}.` }];
+  }
+}
+
 /** Projects that register their bugs in Redmine need the API key file (WP-ADR-031); its content is never read here. */
 export function checkRedmineKeyFile(file = envFilePath()): CheckResult {
   const keyFile = process.env.HARNESS_REDMINE_KEY_FILE ?? readEnvFile(file)?.HARNESS_REDMINE_KEY_FILE;
@@ -225,6 +244,7 @@ export async function runDoctor(): Promise<{ results: CheckResult[]; resources: 
     await checkOpenSpec(),
     checkEnvFile(),
     checkNpmTokenFile(),
+    ...checkNpmrc(),
     checkRedmineKeyFile(),
     ...(await checkDatabase()),
     checkDataDir(),

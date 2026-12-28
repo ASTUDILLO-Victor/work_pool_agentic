@@ -313,12 +313,41 @@ HARNESS_ENV_FILE=<env del destino> npm run harness -- restore <respaldo>
 - Los eventos y las decisiones nunca se reescriben.
 - Para una segunda instancia en la misma máquina, el env file del destino lleva otro `HARNESS_PG_PORT`, otro `HARNESS_DATA_DIR` y `HARNESS_COMPOSE_PROJECT`.
 
-## Proyecto real: Murano V3 `inventario` (piloto 2)
+## Secretos y registro de paquetes privados (WP-ADR-021 y 043)
+
+El env file (`%USERPROFILE%\.harness\harness.env`) solo guarda rutas. Cada valor vive en su propio archivo, fuera del repositorio.
 
 ```
-# en %USERPROFILE%\.harness\harness.env, solo la ruta (el valor nunca se copia):
-HARNESS_NPM_TOKEN_FILE=C:/ruta/al/npm_token.txt
+# un secreto cualquiera: NOMBRE se lee del archivo que indica esta clave
+HARNESS_SECRET_<NOMBRE>_FILE=C:/ruta/al/archivo.txt
 
+# un registro de paquetes npm propio: una plantilla que referencia sus secretos como ${NOMBRE}
+HARNESS_NPMRC_FILE=C:/ruta/a/npmrc
+```
+
+Una plantilla de ejemplo, para un registro de paquetes privado con usuario y token:
+
+```
+registry=https://registry.npmjs.org/
+@acme:registry=https://packages.example.com/api/v4/projects/7/packages/npm/
+//packages.example.com/api/v4/projects/7/packages/npm/:username=${REGISTRY_USER}
+//packages.example.com/api/v4/projects/7/packages/npm/:_authToken=${REGISTRY_TOKEN}
+```
+
+- **Secretos por nombre:** cada proyecto usa los que necesita, sin tocar el código. `HARNESS_NPM_TOKEN_FILE` (`NPM_TOKEN`) y `HARNESS_REDMINE_KEY_FILE` (`REDMINE_API_KEY`) conservan su clave propia.
+- **Sin plantilla**, npm usa el registro público con `NPM_TOKEN`.
+- **La plantilla nunca guarda una credencial:** nombra los registros y referencia cada secreto. Si trae un token escrito, el Harness la rechaza.
+- **En la máquina:** `npm ci` recibe la plantilla como configuración y los valores por su ambiente.
+- **En la imagen de QA:** el Harness resuelve la plantilla en memoria y se la pasa a la construcción como secreto (`NPMRC`). Se monta solo durante la instalación; no queda en ninguna capa ni en disco.
+- **A quién llegan los valores:** solo al proceso que los necesita. Nunca a un agente, a un log, a un evento ni a un archivo que escriba el Harness.
+- **Al cambiar la plantilla** hay que registrar el proyecto de nuevo (`project add`), porque el perfil guarda qué secretos pide su instalación. Lo que una persona declaró, como el gestor de incidencias, se conserva.
+- `doctor` verifica la plantilla y que exista el archivo de cada secreto, sin mostrar ningún valor.
+
+## Proyecto real: Murano V3 `inventario` (piloto 2)
+
+Sus paquetes privados se configuran como indica la sección anterior.
+
+```
 npm run harness -- project add mv3-inventario --source <ruta a la copia de inventario>
 npm run harness -- submit dev --project mv3-inventario --risk R0 --allow <archivos> --goal "..."
 ```
@@ -396,7 +425,7 @@ src/approvals.ts                 aprobación atada al hash
 src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del ticket y su propuesta (WP-ADR-031)
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso
-src/secrets.ts                   lectura y redacción de secretos de proyecto
+src/secrets.ts                   secretos por nombre, plantilla de npm y redacción (WP-ADR-021 y 043)
 src/murano.ts                    alta de mv3-inventario
 src/scope.ts                     reapertura de archivos de la línea base por item
 src/backup.ts                    respaldo, restauración y reubicación de rutas

@@ -8,7 +8,7 @@ import { REPO_ROOT } from './config.ts';
 import type { Queryable } from './db/pool.ts';
 import { SYSTEM, type Actor } from './events.ts';
 import { git, headSha } from './git.ts';
-import { upsertProject, type ProjectProfile } from './projects.ts';
+import { getProject, upsertProject, type ProjectProfile } from './projects.ts';
 import type { SuiteProfile } from './qa/adapters.ts';
 import { upsertResource } from './qa/resources.ts';
 import { DEFAULT_K0LMENA_DIR } from './qa/suite-k0lmena.ts';
@@ -102,10 +102,13 @@ export async function initPilot(db: Queryable, dataDir: string, now: Date, actor
     suite = { kind: 'node-test', repo: qaRepo, ref: headSha(qaRepo) };
   }
 
+  const previous = await getProject(db, PILOT_PROJECT);
   const profile: ProjectProfile = {
     repo: appRepo,
     defaultBranch: 'main',
     context: PILOT_CONTEXT,
+    // Registering again refreshes what the harness derives; what a person declared stays.
+    ...(previous?.profile.tracker ? { tracker: previous.profile.tracker } : {}),
     dev: { checks: [{ command: 'node', args: ['--test'] }], scopeAllow: ['src/**', 'test/**'], scopeDeny: [], risk: 'R1', effort: 'low', budgetUsd: 2, timeoutMinutes: 15 },
     review: { effort: 'low', budgetUsd: 1, timeoutMinutes: 10 },
     qa: {
