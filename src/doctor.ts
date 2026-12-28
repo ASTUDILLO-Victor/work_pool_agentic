@@ -114,6 +114,8 @@ export function checkEnvFile(file = envFilePath()): CheckResult {
 
 /** Projects with private npm packages need the token file; its content is never read here. */
 export function checkNpmTokenFile(file = envFilePath()): CheckResult {
+  // With an npm configuration of its own, that check covers every secret it references, this one included.
+  if (process.env.HARNESS_NPMRC_FILE ?? readEnvFile(file)?.HARNESS_NPMRC_FILE) return { id: 'npm-token', label: 'npm token', state: 'OPCIONAL', detail: 'not checked on its own: the npm configuration below names the secrets it needs' };
   const tokenFile = process.env.HARNESS_NPM_TOKEN_FILE ?? readEnvFile(file)?.HARNESS_NPM_TOKEN_FILE;
   if (!tokenFile) return { id: 'npm-token', label: 'npm token', state: 'OPCIONAL', detail: 'HARNESS_NPM_TOKEN_FILE not set; needed by projects with private npm packages' };
   if (!fs.existsSync(tokenFile) || fs.statSync(tokenFile).size === 0) return { id: 'npm-token', label: 'npm token', state: 'FALTA', detail: 'HARNESS_NPM_TOKEN_FILE points to a missing or empty file', fix: `Fix the path in ${file}.` };
