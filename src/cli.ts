@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { API_PREFIX, apiToken, createApiServer, DEFAULT_API_PORT } from './api/server.ts';
 import { decideApproval, decider, inbox, mergeBase, staleReason } from './approvals.ts';
 import { composeBase, createBackup, restoreBackup, verifyBackup } from './backup.ts';
 import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
@@ -26,7 +27,7 @@ import { initPilot } from './pilot.ts';
 import { reopenFiles } from './scope.ts';
 import { DEFAULT_SPEC_SETTINGS, requireProject, upsertProject } from './projects.ts';
 import { registerProject, type Registration } from './register.ts';
-import { changeEnvironmentPort, refreshBaseline } from './qa/resources.ts';
+import { changeEnvironmentPort, refreshBaseline, WINDOWS_DYNAMIC_PORTS } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
 import { cancelDeployment, claimDeployment, expireDeploymentRequests, openDeployments, reportDeployment, type OpenDeployment } from './qa/deploy-manual.ts';
@@ -167,6 +168,11 @@ Move and backup (WP-ADR-025)
   backup verify <backup>     Recompute the hashes of a backup against its manifest.
   restore <backup>           Restore into the database and data directory of the current env file
                              (HARNESS_ENV_FILE), both empty; relocate paths; then verify everything.
+
+Control (WP-ADR-047)
+  serve [--port <n>]         The HTTP API of the harness, on this machine only (default port 45800):
+                             projects, environments, work items, the inbox, workers and events, as
+                             JSON, read only. Every call needs the token kept next to the env file.
 
 Integrity
   events verify              Recompute the hash chain of the event ledger.
@@ -883,6 +889,34 @@ async function workerStatus(config: HarnessConfig, pool: Pool): Promise<number> 
   return 0;
 }
 
+/** serve: the HTTP API of the harness on the loopback interface, until Ctrl+C (WP-ADR-047). */
+async function serve(config: HarnessConfig, args: string[]): Promise<number> {
+  const port = Number(option(args, '--port') ?? DEFAULT_API_PORT);
+  if (!Number.isInteger(port) || port < 1024 || port >= WINDOWS_DYNAMIC_PORTS.first) throw new Error(`--port is a port between 1024 and ${WINDOWS_DYNAMIC_PORTS.first - 1}.`);
+  const { token, file, created } = apiToken(config.envFile);
+  const pool = createPool(config.databaseUrl, 4);
+  try {
+    const server = createApiServer({ db: pool, dataDir: config.dataDir, token, now: () => new Date() });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', resolve);
+    });
+    console.log(`The harness API answers at http://127.0.0.1:${port}${API_PREFIX} (this machine only). Ctrl+C stops it.`);
+    console.log(`Every call needs the token ${created ? 'just created ' : ''}in ${file.replace(/\\/g, '/')}: "Authorization: Bearer <token>".`);
+    await new Promise<void>((resolve) => {
+      const stop = (): void => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    });
+    return 0;
+  } finally {
+    await pool.end();
+  }
+}
+
 async function notifyTest(config: HarnessConfig): Promise<number> {
   const notifiers = notifiersFor(config.notify, config.dataDir);
   let failed = false;
@@ -1016,6 +1050,8 @@ async function main(argv: string[]): Promise<number> {
     case 'notify':
       if (sub === 'test') return notifyTest(config);
       break;
+    case 'serve':
+      return serve(config, argv.slice(1));
     case 'status':
       return withPool(config, (pool) => status(pool, argv.slice(1)));
     case 'inbox':

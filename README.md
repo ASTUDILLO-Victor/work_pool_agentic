@@ -385,6 +385,33 @@ Límites conocidos:
 - Un borrador lista hasta 20 pruebas con su mensaje; de las demás dice cuántas son y remite a la salida adjunta.
 - Cuando una prueba con ticket vuelve a fallar, el Harness no consulta si el ticket sigue abierto: eso lo muestra `ticket status`.
 
+## API del Harness (WP-ADR-047)
+
+```
+npm run harness -- serve [--port 45800]
+```
+
+Lo que muestra la línea de comandos, en JSON, para la pantalla web y para lo que una persona quiera correr en esta máquina. Por ahora solo lee.
+
+| Dirección | Qué devuelve |
+|---|---|
+| `GET /api/v1/summary` | Items por estado, la bandeja, los workers, los ambientes y el trabajo que ningún worker vivo puede tomar |
+| `GET /api/v1/projects` y `/projects/<id>` | Los proyectos registrados: repositorio, rama base, checks, QA y gestor |
+| `GET /api/v1/environments` y `/environments/<id>` | Estado, baseline, quién lo tiene reservado y por qué está en cuarentena; con el id, sus despliegues y reservas |
+| `GET /api/v1/work-items` | Items, del más nuevo al más viejo. Filtros: `project`, `status`, `type`, `pool` (varios con coma) y `limit` |
+| `GET /api/v1/work-items/<id>` | El item, su cadena completa, su resultado, sus corridas y su evidencia |
+| `GET /api/v1/inbox` | Aprobaciones pendientes, con su tipo (cambio, spec, suite, entrega o ticket), y despliegues que esperan a un operador |
+| `GET /api/v1/workers` | Los workers con su estado y sus capacidades |
+| `GET /api/v1/events` | Los últimos eventos, o los posteriores a `after=<seq>` |
+
+Nunca confía en el origen de un pedido:
+
+- escucha solo en `127.0.0.1`;
+- cada llamada lleva la clave de la instalación: `Authorization: Bearer <clave>`. Está en el archivo `api-token`, junto al env file, y se crea la primera vez. Nunca se lee de la dirección;
+- rechaza un `Host` que no sea esta máquina, para que una página de otro sitio no pueda apuntar un nombre hacia aquí;
+- rechaza los pedidos que vienen de otro sitio (`Origin`) y no envía ningún encabezado CORS;
+- un agente no puede leer la clave: su guardia solo le deja leer su worktree, y no tiene herramientas de red.
+
 ## Respaldo y mudanza (WP-ADR-025)
 
 ```
@@ -513,6 +540,7 @@ src/upstream.ts, src/delivery.ts espejo de la rama del equipo y entrega con push
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash
+src/api/server.ts                API HTTP local, de solo lectura (WP-ADR-047)
 src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del ticket y su propuesta (WP-ADR-031)
 templates/tickets/               la plantilla de ticket que se usa cuando un proyecto no declara la suya (WP-ADR-046)
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
