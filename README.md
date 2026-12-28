@@ -261,6 +261,43 @@ npm run harness -- resource port <ambiente> <puerto>           # mueve un ambien
   - El piloto usa el 45080 e `inventario` el 45103. Antes usaban el 58080 y el 58103.
   - Un ambiente registrado antes del cambio conserva su puerto viejo hasta que se lo mueve con este comando.
 
+## Bugs de producto en el gestor de incidencias (WP-ADR-031 y 042)
+
+```
+# en el env file, solo la ruta del archivo con la API key (el valor nunca se copia):
+HARNESS_REDMINE_KEY_FILE=C:/ruta/a/redmine_api_key.txt
+
+npm run harness -- project tracker <proyecto> --redmine <url> --project <identificador> --issue-type <id> [--module <nombre>]
+npm run harness -- project tracker <proyecto>                    # muestra el gestor declarado; --none lo quita
+npm run harness -- ticket propose <item de QA> [--test "<nombre>"]  # borrador de sus fallas de producto, o de una sola prueba
+npm run harness -- ticket propose <aprobación>                   # el borrador se editó: proponerlo como está ahora
+npm run harness -- ticket propose --project <proyecto> --file <borrador> [--attach a,b]
+npm run harness -- ticket status <aprobación>                    # el ticket creado y su estado actual
+```
+
+El registro primario de un hallazgo es el Harness. El gestor del equipo recibe un ticket solo después de que la persona aprueba su texto exacto. Hoy el único gestor es Redmine.
+
+- **Qué produce un borrador:** una prueba de QA que falla y que el Lead clasificó como **producto**. Las causas de datos, automatización y ambiente no producen borrador. Una falla que el Lead no llegó a clasificar tampoco.
+- **Cuándo lo propone solo:** cuando el commit probado es la base misma, o sea un QA de la rama base. El defecto ya está en lo que tiene el equipo. Un cambio en curso que falla recibe su retrabajo y no un ticket; el borrador se puede pedir a mano con `ticket propose <item de QA>`.
+- **Uno por corrida:** las fallas de producto de una corrida van en un solo borrador, porque varias pruebas suelen fallar por un mismo defecto y eso solo lo sabe una persona. El borrador pregunta si comparten causa. Una corrida posterior de la misma rama reemplaza al borrador que siga pendiente.
+- **El borrador:** una carpeta `<datos>/tickets/<TK-…>` con `draft.md` y `attachments/`.
+  - `draft.md` lleva `Subject:`, `Priority:` (`low`, `normal`, `high`, `urgent` o `immediate`), una línea en blanco y la descripción, con las secciones de la plantilla del equipo.
+  - El Harness completa lo que verificó: cada prueba con su mensaje, el commit, el nivel de verificación del despliegue, la suite y la lectura del Lead como hipótesis. Lo que no puede saber queda en «Información faltante».
+  - El adjunto es la salida de la suite, con los secretos de esta máquina tachados.
+- **La aprobación (A4):** queda atada al hash del texto y de cada adjunto. Si el borrador se edita, `approve` se rechaza hasta proponerlo de nuevo con `ticket propose <aprobación>`; la propuesta nueva reemplaza a la pendiente.
+- **Al aprobar:** el Harness busca en el proyecto un ticket con el mismo asunto.
+  - Si existe, lo enlaza y no crea nada.
+  - Si no existe, sube los adjuntos y lo crea.
+  - El número queda en la cadena de eventos (`tracker.issue_created` o `tracker.issue_linked`), y una prueba que ya tiene ticket no se reporta otra vez: la corrida siguiente propone solo lo nuevo.
+- **Lo que el Harness nunca hace:** editar o cerrar un ticket.
+- **La API key:** se lee del archivo que indica el env file. Viaja solo en el encabezado de las llamadas al servidor configurado, solo por https (http únicamente hacia la propia máquina), y nunca llega a un agente, a un log ni a un evento. `project tracker` solo consulta: confirma el proyecto y el tipo de incidencia, y dice de qué cuenta es la clave.
+
+Límites conocidos:
+
+- El borrador lo arma el código, no un agente: junta la plantilla en español con el nombre de la prueba y la lectura del Lead tal como vienen.
+- Un borrador lista hasta 20 pruebas con su mensaje; de las demás dice cuántas son y remite a la salida adjunta.
+- Cuando una prueba con ticket vuelve a fallar, el Harness no consulta si el ticket sigue abierto: eso lo muestra `ticket status`.
+
 ## Respaldo y mudanza (WP-ADR-025)
 
 ```
@@ -356,6 +393,7 @@ src/upstream.ts, src/delivery.ts espejo de la rama del equipo y entrega con push
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash
+src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del ticket y su propuesta (WP-ADR-031)
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso
 src/secrets.ts                   lectura y redacción de secretos de proyecto

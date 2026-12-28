@@ -7,10 +7,13 @@ import type { Pool, PoolClient, Queryable } from './db/pool.ts';
 import { planDelivery, pushCommand, type PushCommand } from './delivery.ts';
 import { canonicalJson, emit, tx, type Actor } from './events.ts';
 import { branchExists, diffText, git, headSha, sha256 } from './git.ts';
-import { approvalItem, deliveryOf, specRevisionItem, specTaskItem, specTaskOf, suiteOverrideOf, type Subject } from './handlers/followups.ts';
+import { approvalItem, deliveryOf, specRevisionItem, specTaskItem, specTaskOf, suiteOverrideOf, ticketOf, type Subject, type TicketRef } from './handlers/followups.ts';
 import { requireProject, upsertProject } from './projects.ts';
 import { closeHumanItem, getWorkItem, submit, type WorkItem, type WorkItemEnvelope } from './queue.ts';
 import type { SpecPlan } from './spec/plan.ts';
+import { draftStaleReason, fileTicket, trackerFor, type Filed, type TrackerFactory } from './tickets.ts';
+import { readTicketFolder } from './tracker/draft.ts';
+import { sameTarget, targetOf } from './tracker/types.ts';
 
 export const APPROVAL_POLICY_VERSION = 'approval-v1';
 
@@ -55,6 +58,8 @@ export interface DecisionResult {
   /** Items the decision queued: the next item of an approved specification or a revision of it (WP-ADR-028), a delivery (WP-ADR-032). */
   queued: Array<{ id: string; description: string }>;
   notices: string[];
+  /** For an approved ticket (WP-ADR-031): the issue in the tracker, created now or found already there. */
+  issue?: Filed | null;
 }
 
 const approvesSpec = (item: WorkItem): boolean => item.envelope.approves === 'spec';
@@ -118,6 +123,69 @@ async function followUpOf(db: Queryable, item: WorkItem, decision: 'approved' | 
   return none();
 }
 
+const TICKET_LOCK_KEY = 727_031;
+
+/**
+ * Deciding on a ticket (WP-ADR-031, an A4 action). Approving covers the draft exactly as it was
+ * proposed: if its text or an attachment changed since, or the project now registers its bugs
+ * elsewhere, the approval is refused. Only then the tracker is asked: an issue with the same subject
+ * is linked, otherwise one is created, and its number goes into the ledger. The tracker call comes
+ * before the record, so a record that fails afterwards leaves nothing to undo: approving again finds
+ * the issue by its subject. A lock keeps two decisions on the same item from both creating one.
+ */
+async function decideTicket(db: Pool, item: WorkItem, ticket: TicketRef, decision: 'approved' | 'rejected', actor: Actor, note: string | undefined, now: Date, trackers: TrackerFactory): Promise<DecisionResult> {
+  const binding = { ticket: ticket.id, draft_sha256: ticket.draft_sha256, tracker: ticket.tracker };
+  const subjectHash = sha256(canonicalJson({ subject: binding, policy: APPROVAL_POLICY_VERSION }));
+  const lock = await db.connect();
+  try {
+    await lock.query('SELECT pg_advisory_lock($1, hashtext($2))', [TICKET_LOCK_KEY, item.id]);
+    const current = await getWorkItem(db, item.id);
+    if (current?.status !== 'queued') throw new StaleApprovalError(`${item.id} is not waiting for a person (${current?.status ?? 'gone'}).`);
+
+    let filed: Filed | null = null;
+    if (decision === 'approved') {
+      const again = `Propose it as it is now with: npm run harness -- ticket propose ${item.id}`;
+      const stale = draftStaleReason(ticket);
+      if (stale) throw new StaleApprovalError(`Approval refused: ${stale}. ${again}`);
+      const folder = readTicketFolder(ticket.dir);
+      const project = await requireProject(db, item.projectId);
+      const tracker = project.profile.tracker;
+      if (!tracker || !sameTarget(targetOf(tracker), ticket.tracker)) throw new StaleApprovalError(`Approval refused: project ${project.id} no longer registers its bugs in ${ticket.tracker.kind} ${ticket.tracker.url} (project ${ticket.tracker.project}). ${again}`);
+      filed = await fileTicket(trackers(tracker), folder);
+    }
+
+    const closed = await tx(db, async (client) => {
+      await client.query(
+        'INSERT INTO approvals (work_item_id, decision, subject, subject_hash, decided_by, decided_at, note) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [item.id, decision, binding, subjectHash, actor.id, now, note ?? null],
+      );
+      const issue = filed ? { issue: filed.issue.id, issue_url: filed.issue.url } : {};
+      const done = await closeHumanItem(client, item.id, { status: 'completed', verdict: decision === 'approved' ? 'PASSED' : 'FAILED', details: { decision, subjectHash, note: note ?? null, ...issue } }, now, actor);
+      emit(client, { type: 'approval.decided', actor, occurredAt: now, projectId: item.projectId, workItemId: item.id, payload: { decision, subjectHash, commit: null, policy: APPROVAL_POLICY_VERSION } });
+      if (filed) {
+        emit(client, {
+          type: filed.created ? 'tracker.issue_created' : 'tracker.issue_linked',
+          actor,
+          occurredAt: now,
+          projectId: item.projectId,
+          workItemId: item.id,
+          payload: { ...issue, tracker: ticket.tracker, key: ticket.key, ticket: ticket.id, draft_sha256: ticket.draft_sha256, subject: filed.issue.subject, status: filed.issue.status, tests: ticket.tests, test_keys: ticket.test_keys, qa_item: ticket.qa_item },
+        });
+      }
+      return done;
+    });
+    const notices = filed
+      ? [filed.created
+        ? `Created ${filed.issue.id} in ${ticket.tracker.kind}: ${filed.issue.url}`
+        : `Nothing was created: ${ticket.tracker.kind} already has an issue with this subject, ${filed.issue.id} (${filed.issue.status}): ${filed.issue.url}. It is recorded as the ticket of this finding.`]
+      : [`No ticket was created. The draft stays in ${ticket.dir}.`];
+    return { item: closed, subjectHash, mergeCommand: null, push: null, queued: [], notices, issue: filed };
+  } finally {
+    await lock.query('SELECT pg_advisory_unlock($1, hashtext($2))', [TICKET_LOCK_KEY, item.id]).catch(() => undefined);
+    lock.release();
+  }
+}
+
 export async function decideApproval(
   db: Pool,
   itemId: string,
@@ -125,7 +193,7 @@ export async function decideApproval(
   actor: Actor,
   note: string | undefined,
   now: Date,
-  options: { revise?: boolean } = {},
+  options: { revise?: boolean; trackers?: TrackerFactory } = {},
 ): Promise<DecisionResult> {
   const item = await getWorkItem(db, itemId);
   if (!item || item.type !== 'approval') throw new Error(`${itemId} is not an approval item.`);
@@ -137,6 +205,8 @@ export async function decideApproval(
   const revise = options.revise === true;
   if (revise && (decision !== 'rejected' || !approvesSpec(item))) throw new Error('--revise applies only when rejecting the approval of a spec.');
   if (revise && !note?.trim()) throw new Error('--revise needs --note with the changes you want.');
+  const ticket = ticketOf(item);
+  if (ticket) return decideTicket(db, item, ticket, decision, actor, note, now, options.trackers ?? trackerFor);
 
   if (decision === 'approved' && subject) {
     const reason = staleReason(subject);

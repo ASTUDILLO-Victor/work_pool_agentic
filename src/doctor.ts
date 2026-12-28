@@ -119,6 +119,14 @@ export function checkNpmTokenFile(file = envFilePath()): CheckResult {
   return { id: 'npm-token', label: 'npm token', state: 'OK', detail: `file present (${tokenFile})` };
 }
 
+/** Projects that register their bugs in Redmine need the API key file (WP-ADR-031); its content is never read here. */
+export function checkRedmineKeyFile(file = envFilePath()): CheckResult {
+  const keyFile = process.env.HARNESS_REDMINE_KEY_FILE ?? readEnvFile(file)?.HARNESS_REDMINE_KEY_FILE;
+  if (!keyFile) return { id: 'redmine-key', label: 'Redmine API key', state: 'OPCIONAL', detail: 'HARNESS_REDMINE_KEY_FILE not set; needed to create the tickets you approve' };
+  if (!fs.existsSync(keyFile) || fs.statSync(keyFile).size === 0) return { id: 'redmine-key', label: 'Redmine API key', state: 'FALTA', detail: 'HARNESS_REDMINE_KEY_FILE points to a missing or empty file', fix: `Fix the path in ${file}.` };
+  return { id: 'redmine-key', label: 'Redmine API key', state: 'OK', detail: `file present (${keyFile})` };
+}
+
 /** A worker is optional (items can be processed with --until-idle); running unattended needs one alive. */
 async function checkWorker(pool: Queryable): Promise<CheckResult> {
   const now = new Date();
@@ -217,6 +225,7 @@ export async function runDoctor(): Promise<{ results: CheckResult[]; resources: 
     await checkOpenSpec(),
     checkEnvFile(),
     checkNpmTokenFile(),
+    checkRedmineKeyFile(),
     ...(await checkDatabase()),
     checkDataDir(),
   ];

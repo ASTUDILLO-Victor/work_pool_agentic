@@ -5,6 +5,7 @@ import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import type { Effort } from './provider/types.ts';
 import type { Environment, SuiteProfile, VerificationLevel } from './qa/adapters.ts';
 import type { Check, Risk } from './queue.ts';
+import type { TrackerProfile } from './tracker/types.ts';
 import type { Upstream } from './upstream.ts';
 
 export interface AgentSettings {
@@ -51,6 +52,8 @@ export interface ProjectProfile {
   /** The agent that turns a request into an OpenSpec change (WP-ADR-028). Default DEFAULT_SPEC_SETTINGS. */
   spec?: AgentSettings;
   qa?: QaProfile;
+  /** Where the team registers product bugs (WP-ADR-031). Without one, a finding stays in the harness only. */
+  tracker?: TrackerProfile;
 }
 
 /** Writing a specification is read-heavy and worth thinking about; it runs no code. */

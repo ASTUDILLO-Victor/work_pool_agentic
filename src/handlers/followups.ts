@@ -6,6 +6,7 @@ import type { Project } from '../projects.ts';
 import type { VerificationLevel } from '../qa/adapters.ts';
 import type { WorkItem, WorkItemEnvelope } from '../queue.ts';
 import type { SpecPlan } from '../spec/plan.ts';
+import type { TrackerTarget } from '../tracker/types.ts';
 
 /** What gets reviewed, tested and approved: one commit of the project, compared with its base. */
 export interface Subject {
@@ -368,6 +369,72 @@ export function approvalItem(parent: WorkItem, subject: Subject | null, note: st
     subject,
     note,
   });
+}
+
+/** The draft of a ticket for the project's tracker, waiting for a person (WP-ADR-031): envelope.ticket. */
+export interface TicketRef {
+  /** Names the folder of the draft, which outlives the approvals that propose it. */
+  id: string;
+  dir: string;
+  /** Hash of the draft's text and attachments as proposed: the approval covers exactly this. */
+  draft_sha256: string;
+  subject: string;
+  priority: string;
+  attachments: string[];
+  /** Where the ticket would be created. */
+  tracker: TrackerTarget;
+  /** Names this proposal: a newer one with the same key supersedes it while it is pending. */
+  key: string;
+  /** The failed QA tests it reports; none for a finding a person wrote. */
+  tests: string[];
+  /** One per test, stable across QA runs: a test that has its ticket is not reported again. */
+  test_keys: string[];
+  qa_item: string | null;
+}
+
+export function ticketOf(item: Pick<WorkItem, 'envelope'>): TicketRef | null {
+  return (item.envelope.ticket as TicketRef | undefined) ?? null;
+}
+
+/**
+ * Creating a ticket is an A4 action: the person approves this draft, and only this text. A newer
+ * proposal with the same key (a later QA run of the same branch, or the draft as the person edited
+ * it) supersedes one still pending (WP-ADR-038). `parent` is the QA item the finding comes from, when
+ * there is one.
+ */
+export function ticketApprovalItem(project: Project, parent: WorkItem | null, ticket: TicketRef, note: string, now: Date): WorkItemEnvelope {
+  const id = newItemId(now);
+  const fields: Partial<WorkItemEnvelope> = {
+    id,
+    // The same text proposed twice is the same proposal; an edited text is a new one.
+    idempotency_key: `${project.id}:ticket:${ticket.key}:${ticket.draft_sha256}`,
+    change: newChange(`ticket:${project.id}:${ticket.key}`, id, now),
+    goal: `Register a product bug in ${ticket.tracker.kind}: ${ticket.subject}`,
+    inputs: [{ kind: 'ticket_draft', dir: ticket.dir, sha256: ticket.draft_sha256 }],
+    requires: [],
+    deliverable: { kind: 'ticket' },
+    subject: null,
+    note,
+    approves: 'ticket',
+    ticket,
+    // A ticket is not a change: it is never merged, delivered, nor a step of a specification.
+    delivery: undefined,
+    spec_task: undefined,
+    contract: undefined,
+    reopened: undefined,
+  };
+  if (parent) return child(parent, now, 'approval', 'human', fields);
+  const dev = project.profile.dev;
+  return {
+    type: 'approval',
+    pool: 'human',
+    project_id: project.id,
+    risk: dev.risk,
+    priority: 'P1',
+    scope: { allow: dev.scopeAllow, deny: dev.scopeDeny },
+    budget: { minutes_max: 60, on_exceed: 'escalate' },
+    ...fields,
+  } as WorkItemEnvelope;
 }
 
 // Specifications (WP-ADR-028): spec -> approval -> dev item 1 -> ... -> approval -> dev item 2 -> ...

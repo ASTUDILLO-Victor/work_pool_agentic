@@ -8,6 +8,8 @@ import { envFilePath, readEnvFile } from './config.ts';
 /** Secret name -> env file key holding the path of the file with its value. */
 const SECRET_SOURCES: Record<string, string> = {
   NPM_TOKEN: 'HARNESS_NPM_TOKEN_FILE',
+  // The account that signs the tickets the harness creates in Redmine (WP-ADR-031).
+  REDMINE_API_KEY: 'HARNESS_REDMINE_KEY_FILE',
 };
 
 export class SecretError extends Error {
@@ -26,6 +28,19 @@ export function resolveSecrets(names: string[], env: NodeJS.ProcessEnv = process
     const value = fs.readFileSync(file, 'utf8').trim();
     if (!value) throw new SecretError(`The file named by ${key} is empty.`);
     values[name] = value;
+  }
+  return values;
+}
+
+/** Every secret this machine has configured, to redact a text that leaves the harness. One that cannot be read is left out. */
+export function configuredSecrets(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const name of Object.keys(SECRET_SOURCES)) {
+    try {
+      Object.assign(values, resolveSecrets([name], env));
+    } catch {
+      // Not configured here: there is no value to hide.
+    }
   }
   return values;
 }

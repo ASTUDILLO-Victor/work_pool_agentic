@@ -61,7 +61,7 @@ export function readGuardLog(logPath: string): GuardSummary {
  * The agent must not inherit the variables of a Claude Code session this process may run in, nor any
  * credential or harness setting (WP-ADR-021).
  */
-const NOT_FOR_AGENTS = /^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_EFFORT$|^CLAUDE_PID$|^HARNESS_|^NPM_TOKEN$|^NODE_AUTH_TOKEN$|^npm_config_/i;
+const NOT_FOR_AGENTS = /^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_EFFORT$|^CLAUDE_PID$|^HARNESS_|^NPM_TOKEN$|^NODE_AUTH_TOKEN$|^npm_config_|^REDMINE_/i;
 
 export function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};

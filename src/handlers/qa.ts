@@ -23,6 +23,7 @@ import { approvalItem, deliveryOf, MAX_REWORK_CYCLES, newItemId, reworkCount, re
 import { suiteTestFolders } from './suite-fix.ts';
 import { classifyFailures, FAILURE_CAUSES, type LeadResult } from './lead.ts';
 import { retryOrClose } from '../retries.ts';
+import { proposalForQa } from '../tickets.ts';
 import { deriveQaVerdict, type DevJudgement } from './verdicts.ts';
 
 async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: string; resourceId: string; purpose: 'candidate' | 'restore'; adapter: string; commit: string; verification: Verification; minimum: VerificationLevel; result: DeployResult; startedAt: Date; finishedAt: Date }): Promise<void> {
@@ -161,6 +162,47 @@ const classificationDetails = (lead: LeadResult | null) =>
 
 const countsOf = (suite: SuiteResult | null): string => (suite ? `${suite.passed}/${suite.total} tests passed` : 'the suite did not run');
 
+interface TicketDrafts {
+  envelopes: WorkItemEnvelope[];
+  /** For the completion event of the QA item. */
+  details: Record<string, unknown>;
+  log: string;
+}
+
+/**
+ * The product failures of the base itself become the draft of a ticket for the person (WP-ADR-031):
+ * one per run. Never a reason to fail the run: if the draft cannot be prepared, the verdict and its
+ * follow-up stand.
+ */
+async function ticketDrafts(run: QaRun, judgement: DevJudgement, lead: LeadResult | null, level: VerificationLevel, manifestSha256: string, suite: SuiteResult | null): Promise<TicketDrafts> {
+  try {
+    const proposal = await proposalForQa(run.ctx.db, {
+      project: run.project,
+      qaItem: run.item,
+      verdict: judgement.verdict,
+      classification: lead?.classification ?? null,
+      level,
+      evidenceManifestSha256: manifestSha256,
+      suiteOutput: suite?.output ?? null,
+      dataDir: run.ctx.dataDir,
+      now: run.ctx.now(),
+    });
+    const details = {
+      ...(proposal.envelope ? { ticket_draft: proposal.envelope.id } : {}),
+      ...(proposal.known.length > 0 ? { known_issues: proposal.known } : {}),
+    };
+    const parts = [
+      ...(proposal.envelope ? [`ticket draft ${proposal.envelope.id} for the person`] : []),
+      ...(proposal.known.length > 0 ? [`${proposal.known.length} failure(s) already reported (${[...new Set(proposal.known.map((known) => known.issue))].join(', ')})`] : []),
+    ];
+    return { envelopes: proposal.envelope ? [proposal.envelope] : [], details, log: parts.length > 0 ? `; ${parts.join('; ')}` : '' };
+  } catch (error) {
+    const message = (error as Error).message;
+    run.ctx.log(`${run.item.id}: the ticket drafts could not be prepared: ${message}`);
+    return { envelopes: [], details: { ticket_draft_error: message }, log: '' };
+  }
+}
+
 export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease): Promise<void> {
   const adapters = ctx.qa;
   if (!adapters) throw new Error('This worker has no QA adapters.');
@@ -289,15 +331,17 @@ async function composeQa(run: QaRun): Promise<void> {
 
   const counts = countsOf(finalSuite);
   const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restored ? '' : ' The environment is QUARANTINED.', lead, finalSuite);
+  const tickets = await ticketDrafts(run, judgement, lead, verification.level, evidence.manifestSha256, finalSuite);
   await tx(ctx.db, async (client) => {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
       verdict: judgement.verdict,
-      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored, next: `${followUp.type}:${followUp.id}`, ...classificationDetails(lead) },
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored, next: `${followUp.type}:${followUp.id}`, ...classificationDetails(lead), ...tickets.details },
     }, ctx.now(), actor);
     await submit(client, followUp, ctx.now(), actor);
+    for (const draft of tickets.envelopes) await submit(client, draft, ctx.now(), actor);
   });
-  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; environment ${restored ? 'restored' : 'QUARANTINED'}) -> ${followUp.type} ${followUp.id}`);
+  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; environment ${restored ? 'restored' : 'QUARANTINED'}) -> ${followUp.type} ${followUp.id}${tickets.log}`);
 }
 
 /** Manual, first turn: ask an operator to deploy the exact commit, and wait without holding the environment. */
@@ -367,6 +411,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
   const counts = countsOf(finalSuite);
   // The verdict does not wait for the restore: a rework needs no environment, only the person's restore does.
   const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restore ? ` The environment waits for its restore (${restore.id}).` : '', lead, finalSuite);
+  const tickets = await ticketDrafts(run, judgement, lead, verification.level, evidence.manifestSha256, finalSuite);
   await tx(ctx.db, async (client) => {
     if (restore) {
       await setResourceStatus(client, resource.id, 'RESTORING', now, actor, { workItemId: item.id });
@@ -381,11 +426,12 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
       verdict: judgement.verdict,
-      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}`, ...classificationDetails(lead) },
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}`, ...classificationDetails(lead), ...tickets.details },
     }, now, actor);
     await submit(client, followUp, now, actor);
+    for (const draft of tickets.envelopes) await submit(client, draft, now, actor);
   });
-  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; ${restore ? `restore requested: ${restore.id}` : 'environment released'}) -> ${followUp.type} ${followUp.id}`);
+  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; ${restore ? `restore requested: ${restore.id}` : 'environment released'}) -> ${followUp.type} ${followUp.id}${tickets.log}`);
 }
 
 function readText(file: string): string {

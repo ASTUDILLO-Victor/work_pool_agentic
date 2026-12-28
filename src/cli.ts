@@ -15,14 +15,16 @@ import { formatReport, runDoctor } from './doctor.ts';
 import { verifyChain, type Actor } from './events.ts';
 import { branchExists, diffText, existsAt, fileAt, filesAt, headSha, sha256 } from './git.ts';
 import type { HandlerContext } from './handlers/context.ts';
-import { deliveryOf, newChange, newItemId, qaRequirements, specTaskOf, type Subject } from './handlers/followups.ts';
+import { deliveryOf, newChange, newItemId, qaRequirements, specTaskOf, ticketOf, type Subject } from './handlers/followups.ts';
+import { attachmentsPath, draftPath, draftStaleReason, issueOfApproval, proposeAgain, proposeFromFile, proposeFromQaItem, trackerFor, type Proposed } from './tickets.ts';
+import type { TrackerProfile } from './tracker/types.ts';
 import { queueDelivery, verifyDelivery } from './delivery.ts';
 import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/plan.ts';
 import { expireLeases } from './leases.ts';
 import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
 import { initPilot } from './pilot.ts';
 import { reopenFiles } from './scope.ts';
-import { DEFAULT_SPEC_SETTINGS, requireProject } from './projects.ts';
+import { DEFAULT_SPEC_SETTINGS, requireProject, upsertProject } from './projects.ts';
 import { changeEnvironmentPort, refreshBaseline } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
@@ -102,6 +104,27 @@ Person
   delivery verify <approval id>
                              Check that the pushed branch holds exactly the approved commit, as the
                              upstream source shows it, and record the result.
+
+Product bugs in the team's tracker (WP-ADR-031)
+  project tracker <id> [--redmine <url> --project <identifier> --issue-type <id> [--module <name>] | --none]
+                             Where a project registers its product bugs; without options, show it. The
+                             server is only read to check the project and the issue type. The API key
+                             comes from the file HARNESS_REDMINE_KEY_FILE names in the env file.
+  ticket propose <QA item id> [--test "<name>"]
+                             Draft one ticket for the failed tests of a finished QA run whose cause is
+                             the product (or for the one you name), with the team's template, and leave
+                             it in the inbox. A QA run of the base branch does this on its own, once per
+                             run. Nothing is sent until you approve it.
+  ticket propose <approval id>
+                             You edited the draft: propose it as it reads now. The approval of the old
+                             text no longer applies.
+  ticket propose --project <id> --file <draft> [--attach a,b]
+                             A finding you wrote yourself, as "Subject:", "Priority:", a blank line and
+                             the description.
+  ticket status <approval id>
+                             The issue an approved ticket became, and its status in the tracker now.
+                             Approving a ticket creates the issue exactly as proposed, unless one with
+                             the same subject exists. The harness never edits nor closes an issue.
 
 Operator (QA environments a person deploys, WP-ADR-033; the inbox lists their requests)
   deploy claim <request id>  Reserve the environment for this deployment and print its steps. Refused,
@@ -382,6 +405,7 @@ async function status(pool: Pool, args: string[]): Promise<number> {
     const reasons = Array.isArray(done?.reasons) ? (done.reasons as string[]) : [];
     for (const reason of reasons.slice(0, 5)) console.log(`${'  '.repeat(level)}         - ${reason.split('\n')[0]}`);
     if (step.type === 'approval' && typeof step.envelope.note === 'string') console.log(`${'  '.repeat(level)}         note: ${step.envelope.note}`);
+    if (typeof done?.issue === 'string') console.log(`${'  '.repeat(level)}         ticket: ${done.issue}${typeof done.issue_url === 'string' ? ` (${done.issue_url})` : ''}`);
   }
   return 0;
 }
@@ -419,6 +443,7 @@ async function showInbox(pool: Pool): Promise<number> {
     const plan = (item.envelope.plan ?? null) as SpecPlan | null;
     const task = specTaskOf(item);
     const delivery = deliveryOf(item);
+    const ticket = ticketOf(item);
     console.log(`${item.id}  ${item.projectId}  ${item.createdAt.toISOString().slice(0, 19)}`);
     console.log(`  goal: ${item.envelope.goal}`);
     if (item.envelope.approves === 'spec') {
@@ -431,6 +456,11 @@ async function showInbox(pool: Pool): Promise<number> {
       console.log(`  suite change (WP-ADR-041): ${subject.branch} at ${subject.commit.slice(0, 12)}, from the pinned ${subject.base.slice(0, 12)}, in ${repo}`);
       console.log(`  read it: git -C "${repo}" diff ${subject.base.slice(0, 12)} ${subject.commit.slice(0, 12)}`);
       console.log('  approving pins this version of the suite, then asks you about the change it let QA judge');
+    } else if (ticket) {
+      const files = ticket.attachments.length > 0 ? `, attaching ${ticket.attachments.join(', ')}` : ', no attachments';
+      console.log(`  ticket (A4): ${ticket.tracker.kind} ${ticket.tracker.url}, project ${ticket.tracker.project}, priority ${ticket.priority}${files}`);
+      console.log(`  read it: ${draftPath(ticket).replace(/\\/g, '/')}   (draft ${ticket.draft_sha256.slice(0, 12)})`);
+      console.log(`  approving creates the issue exactly as proposed, unless one with the same subject exists; if you edit the draft, propose it again: npm run harness -- ticket propose ${item.id}`);
     } else if (delivery && subject) {
       console.log(`  delivery (A4): ${subject.branch} at ${subject.commit.slice(0, 12)}, ${delivery.replayed.length} commit(s) of ${delivery.approval_id} replayed on ${delivery.target} at ${delivery.base.slice(0, 12)}`);
       console.log(`  approving prints the push to ${delivery.push_url}, as a draft merge request into ${delivery.target}`);
@@ -459,6 +489,84 @@ async function decide(pool: Pool, args: string[], decision: 'approved' | 'reject
   }
   for (const queued of result.queued) console.log(`Queued ${queued.id}: ${queued.description}`);
   for (const notice of result.notices) console.log(notice);
+  return 0;
+}
+
+function showProposed(proposed: Proposed): void {
+  const { ticket } = proposed;
+  if (!proposed.created) {
+    console.log(`That draft was already proposed as ${proposed.id}: nothing changed in it since.`);
+    return;
+  }
+  console.log(`Queued ${proposed.id}: the draft of a ticket for ${ticket.tracker.kind} (project ${ticket.tracker.project}), waiting for you in the inbox.`);
+  console.log(`  subject: ${ticket.subject}`);
+  console.log(`  read it: ${draftPath(ticket).replace(/\\/g, '/')}   (draft ${ticket.draft_sha256.slice(0, 12)})`);
+  if (ticket.attachments.length > 0) console.log(`  attachments: ${attachmentsPath(ticket).replace(/\\/g, '/')} (${ticket.attachments.join(', ')})`);
+  console.log('Nothing is sent until you approve it.');
+}
+
+/** ticket propose: the draft of a failed QA test, a draft the person edited, or one the person wrote. */
+async function ticketPropose(config: HarnessConfig, pool: Pool, args: string[]): Promise<number> {
+  const now = new Date();
+  const file = option(args, '--file');
+  if (file) {
+    const projectId = option(args, '--project');
+    if (!projectId) throw new Error('ticket propose --file <draft> needs --project <id>.');
+    showProposed(await proposeFromFile(pool, config.dataDir, projectId, path.resolve(file), (list(option(args, '--attach')) ?? []).map((entry) => path.resolve(entry)), now, person()));
+    return 0;
+  }
+  const id = args[0];
+  if (!id || id.startsWith('--')) throw new Error('ticket propose needs the id of a QA item or of a ticket approval, or --project <id> --file <draft>.');
+  const item = await getWorkItem(pool, id);
+  if (!item) throw new Error(`No item ${id}.`);
+  showProposed(item.type === 'qa' ? await proposeFromQaItem(pool, config.dataDir, id, option(args, '--test'), now, person()) : await proposeAgain(pool, id, now, person()));
+  return 0;
+}
+
+async function ticketStatus(pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id) throw new Error('ticket status needs the id of a ticket approval.');
+  const item = await getWorkItem(pool, id);
+  const ticket = item ? ticketOf(item) : null;
+  if (!item || !ticket) throw new Error(`${id} is not the approval of a ticket.`);
+  const registered = await issueOfApproval(pool, id);
+  if (!registered) {
+    console.log(`${id}: ${item.status}${item.verdict ? ` ${item.verdict}` : ''}. No ticket was registered from it. Draft: ${draftPath(ticket).replace(/\\/g, '/')}`);
+    return 0;
+  }
+  const project = await requireProject(pool, item.projectId);
+  if (!project.profile.tracker) throw new Error(`${id} registered ${registered.issue} (${registered.url}), but project ${project.id} declares no tracker now to ask for its status.`);
+  const issue = await trackerFor(project.profile.tracker).status(registered.issue);
+  console.log(issue ? `${id}: ${ticket.tracker.kind} ${issue.id} is ${issue.status}${issue.closed ? ' (closed)' : ''}: ${issue.url}\n  subject: ${issue.subject}` : `${id}: ${ticket.tracker.kind} no longer has the issue ${registered.issue} (${registered.url}), or this account cannot see it.`);
+  return 0;
+}
+
+/** project tracker: where a project registers its product bugs (WP-ADR-031), checked against the server by reading only. */
+async function projectTracker(pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id || id.startsWith('--')) throw new Error('project tracker needs a project id.');
+  const project = await requireProject(pool, id);
+  const { tracker: current, ...rest } = project.profile;
+  if (args.includes('--none')) {
+    await upsertProject(pool, id, rest, new Date(), person());
+    console.log(current ? `Project ${id} no longer registers its bugs in ${current.kind} ${current.url}. Findings stay in the harness.` : `Project ${id} had no tracker.`);
+    return 0;
+  }
+  const url = option(args, '--redmine');
+  if (!url) {
+    console.log(current ? `Project ${id}: ${current.kind} ${current.url}, project ${current.project}, issue type ${current.issueType}${current.module ? `, module "${current.module}"` : ''}.` : `Project ${id} declares no tracker: its findings stay in the harness.`);
+    return 0;
+  }
+  const trackerProject = option(args, '--project');
+  const issueType = Number(option(args, '--issue-type'));
+  if (!trackerProject || !Number.isInteger(issueType) || issueType <= 0) throw new Error('project tracker --redmine <url> needs --project <identifier or id> and --issue-type <id of the issue type for a bug>.');
+  const module = option(args, '--module');
+  const tracker: TrackerProfile = { kind: 'redmine', url: url.replace(/\/+$/, ''), project: trackerProject, issueType, ...(module ? { module } : {}) };
+  const probe = await trackerFor(tracker).probe();
+  if (!probe.issueType) throw new Error(`Project ${probe.project.name} (${probe.project.id}) of ${tracker.url} does not offer the issue type ${issueType}. Nothing was changed.`);
+  await upsertProject(pool, id, { ...rest, tracker }, new Date(), person());
+  console.log(`Project ${id} registers its product bugs in ${tracker.url}: project ${probe.project.name} (${probe.project.id}), issue type ${probe.issueType}.`);
+  console.log(`Tickets are signed by the account of the API key: ${probe.user}. Nothing is created without your approval of each draft.`);
   return 0;
 }
 
@@ -599,11 +707,12 @@ async function restore(config: HarnessConfig, backupDir: string): Promise<number
     const pending = await inbox(pool);
     const stale = pending.flatMap((item) => {
       const subject = item.envelope.subject as Subject | undefined;
-      const reason = subject ? staleReason(subject) : null;
+      const ticket = ticketOf(item);
+      const reason = ticket ? draftStaleReason(ticket) : subject ? staleReason(subject) : null;
       return reason ? [`${item.id}: ${reason}`] : [];
     });
     problems.push(...stale);
-    console.log(`Pending approvals: ${pending.length - stale.length} of ${pending.length} still match their reviewed commit and diff at the new paths.`);
+    console.log(`Pending approvals: ${pending.length - stale.length} of ${pending.length} still match what was reviewed (commit and diff, or the draft of a ticket) at the new paths.`);
 
     if (problems.length > 0) {
       console.error(`The restored copy has problems:\n- ${problems.join('\n- ')}`);
@@ -840,6 +949,7 @@ async function main(argv: string[]): Promise<number> {
         });
       }
       if (sub === 'add') throw new Error(`Only ${MV3_INVENTARIO} can be added for now.`);
+      if (sub === 'tracker') return withPool(config, (pool) => projectTracker(pool, rest));
       if (sub === 'refresh' && rest[0]) {
         return withPool(config, async (pool) => {
           const project = await requireProject(pool, rest[0]!);
@@ -880,6 +990,10 @@ async function main(argv: string[]): Promise<number> {
       return withPool(config, (pool) => deliver(pool, argv.slice(1)));
     case 'delivery':
       if (sub === 'verify') return withPool(config, (pool) => deliveryVerify(pool, rest));
+      break;
+    case 'ticket':
+      if (sub === 'propose') return withPool(config, (pool) => ticketPropose(config, pool, rest));
+      if (sub === 'status') return withPool(config, (pool) => ticketStatus(pool, rest));
       break;
     case 'deploy':
       return withPool(config, (pool) => deploy(pool, sub, rest));
