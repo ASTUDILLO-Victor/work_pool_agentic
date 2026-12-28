@@ -1,0 +1,26 @@
+{
+  "id": "demo-app",
+  "repository": { "path": "${HARNESS_DATA_DIR}/projects/demo-app", "branch": "main" },
+  "context": "Project demo-app: a small HTTP API in Node 24 with ES modules and no dependencies. Code lives in src/ (server.js routes requests; slugify.js holds the slug logic). Unit tests live in test/ and use node:test. Conventions: keep it dependency-free; JSON responses with a content-type header; errors as { \"error\": \"...\" } with a 4xx status; every new behavior gets unit tests in test/. Do not change /health/live, /health/ready or /version: the QA environment relies on them.",
+  "dev": {
+    "checks": [{ "command": "node", "args": ["--test"] }],
+    "scopeAllow": ["src/**", "test/**"],
+    "scopeDeny": [],
+    "risk": "R1",
+    "effort": "low",
+    "budgetUsd": 2,
+    "timeoutMinutes": 15
+  },
+  "review": { "effort": "low", "budgetUsd": 1, "timeoutMinutes": 10 },
+  "qa": {
+    "suite": { "kind": "node-test", "repo": "${HARNESS_DATA_DIR}/projects/demo-qa", "ref": "HEAD" },
+    "environment": {
+      "resourceId": "qa-demo-app",
+      "composeFile": "compose.qa.yaml",
+      "port": 45080,
+      "readyPath": "/health/ready",
+      "versionPath": "/version",
+      "readyTimeoutSeconds": 120
+    }
+  }
+}

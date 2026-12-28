@@ -7,16 +7,15 @@ import { after, afterEach, before, beforeEach, describe, test } from 'node:test'
 import { REPO_ROOT } from '../src/config.ts';
 import type { Pool } from '../src/db/pool.ts';
 import { acquireLease } from '../src/leases.ts';
-import { MV3_QA_PORT } from '../src/murano.ts';
-import { PILOT_QA_PORT } from '../src/pilot.ts';
 import { getProject, upsertProject } from '../src/projects.ts';
 import { changeEnvironmentPort, getResource, setResourceStatus, upsertResource, WINDOWS_DYNAMIC_PORTS } from '../src/qa/resources.ts';
 import { openTestPool, resetTables } from './helpers/db.ts';
 import { makeProject, type TestProject } from './helpers/project.ts';
 
-test('the QA ports of the pilot and of inventario are below the dynamic range, and their compose files agree', () => {
-  for (const [port, file] of [[PILOT_QA_PORT, 'pilot/demo-app/compose.qa.yaml'], [MV3_QA_PORT, 'profiles/mv3-inventario/compose.qa.yaml']] as const) {
-    assert.ok(port < WINDOWS_DYNAMIC_PORTS.first, `${port} is inside the dynamic range`);
+test('the QA ports of the profiles shipped with the harness are below the dynamic range, and their compose files agree', () => {
+  const portOf = (profile: string): number => (JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'profiles', profile, 'profile.json'), 'utf8')) as { qa: { environment: { port: number } } }).qa.environment.port;
+  for (const [port, file] of [[portOf('demo-app'), 'pilot/demo-app/compose.qa.yaml'], [portOf('mv3-inventario'), 'profiles/mv3-inventario/compose.qa.yaml']] as const) {
+    assert.ok(Number.isInteger(port) && port < WINDOWS_DYNAMIC_PORTS.first, `${port} is inside the dynamic range`);
     assert.ok(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8').includes(`\${QA_PORT:-${port}}`), `${file} defaults to another port than ${port}`);
   }
 });

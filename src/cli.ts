@@ -25,6 +25,7 @@ import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
 import { initPilot } from './pilot.ts';
 import { reopenFiles } from './scope.ts';
 import { DEFAULT_SPEC_SETTINGS, requireProject, upsertProject } from './projects.ts';
+import { registerProject, type Registration } from './register.ts';
 import { changeEnvironmentPort, refreshBaseline } from './qa/resources.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
@@ -51,17 +52,24 @@ Setup
                              the k0lmenIA repository the first time. Run it again to switch suites.
                              --deploy manual: a person deploys the environment by hand (WP-ADR-033),
                              a rehearsal of the manual flow; run it again without it to switch back.
+  project add <profile.json> [--with <more.json,...>] [--set NAME=value ...] [--reset-base]
+                             Register any project from its profile file (WP-ADR-044): its repository
+                             (a local one, or one of a team mirrored into a clone of the harness), what
+                             an agent must know, how to install and check it, and optionally its QA
+                             suite and environment and its tracker. --with layers further files on top,
+                             each replacing only the keys it names (a machine's own settings, kept
+                             outside the repository). --set gives a value to a \${NAME} of the profile.
+                             Run it again to refresh: the mirrored base (fast-forward only; --reset-base
+                             replaces one with local commits, tagging its old head first), the failing
+                             tests of the base and the pinned suite. A declared tracker is kept.
   project add mv3-inventario --source <path to the inventario repository> [--suite k0lmena --k0lmenia <path>]
                              [--upstream-ref <ref>] [--reset-base]
-                             Mirror the team's base branch into the harness clone (WP-ADR-032), install
-                             dependencies, record the failing tests of that branch and register it with
-                             its QA environment, which has its own disposable database. The source is
-                             only read; the mirrored ref defaults to its refs/remotes/origin/development
-                             (GitLab as of the source's last fetch). The base branch only moves by
-                             fast-forward: --reset-base replaces one with local commits, tagging its old
-                             head first. The suite is node:test (mv3-inventario-qa) or, with --suite
-                             k0lmena, the scenarios of mv3-inventario-qa-k0lmena, whose engine is copied
-                             from the HEAD commit of the k0lmenIA repository the first time.
+                             The profile shipped in profiles/mv3-inventario, with its QA environment
+                             and its own disposable database. The source is only read; the mirrored ref
+                             defaults to its refs/remotes/origin/development. The suite is node:test
+                             (mv3-inventario-qa) or, with --suite k0lmena, the scenarios of
+                             mv3-inventario-qa-k0lmena, whose engine is copied from the HEAD commit of
+                             the k0lmenIA repository the first time.
   project refresh <id>       After a merge: point the QA environment's baseline at the head of the
                              default branch. Fast; it does not reinstall nor re-record failing tests.
 
@@ -490,6 +498,19 @@ async function decide(pool: Pool, args: string[], decision: 'approved' | 'reject
   for (const queued of result.queued) console.log(`Queued ${queued.id}: ${queued.description}`);
   for (const notice of result.notices) console.log(notice);
   return 0;
+}
+
+function showRegistration(result: Registration): void {
+  const { profile } = result;
+  console.log(`Registered ${result.id} at ${result.baseSha.slice(0, 12)} (${profile.defaultBranch}) in ${result.repo.replace(/\\/g, '/')}.`);
+  if (profile.upstream) console.log(`Its base branch mirrors ${profile.upstream.ref} of ${profile.upstream.source.replace(/\\/g, '/')}: approved changes are delivered, never merged here.`);
+  if (profile.qa) console.log(`QA: ${profile.qa.suite.kind} suite pinned at ${profile.qa.suite.ref.slice(0, 12)}; environment ${profile.qa.environment.resourceId}, deployed by ${profile.qa.environment.manual ? 'a person (deploy claim / deploy done)' : 'the harness with Docker Compose'}.`);
+  else console.log('It declares no QA: its changes go from review to you.');
+  console.log(profile.tracker ? `Product bugs: ${profile.tracker.kind} ${profile.tracker.url}, project ${profile.tracker.project}.` : 'It declares no tracker: its findings stay in the harness.');
+  if (result.baselineFailures.length > 0) {
+    console.log(`Failing tests on the base branch, kept as the baseline (${result.baselineFailures.length}):`);
+    for (const failure of result.baselineFailures) console.log(`  - ${failure}`);
+  }
 }
 
 function showProposed(proposed: Proposed): void {
@@ -942,13 +963,30 @@ async function main(argv: string[]): Promise<number> {
             ...(upstreamRef ? { upstreamRef } : {}),
             resetBase: rest.includes('--reset-base'),
           });
-          console.log(`Registered ${MV3_INVENTARIO} at ${result.baseSha.slice(0, 12)} (${result.profile.defaultBranch}).`);
-          console.log(`Failing tests on the base branch, kept as the baseline (${result.baselineFailures.length}):`);
-          for (const failure of result.baselineFailures) console.log(`  - ${failure}`);
+          showRegistration(result);
           return 0;
         });
       }
-      if (sub === 'add') throw new Error(`Only ${MV3_INVENTARIO} can be added for now.`);
+      if (sub === 'add' && rest[0] && !rest[0].startsWith('--')) {
+        const file = path.resolve(rest[0]);
+        const variables: Record<string, string> = {};
+        rest.forEach((arg, index) => {
+          if (arg !== '--set') return;
+          const [name, ...value] = (rest[index + 1] ?? '').split('=');
+          if (!name || value.length === 0) throw new Error('--set needs NAME=value.');
+          variables[name] = value.join('=');
+        });
+        return withPool(config, async (pool) => {
+          await migrate(pool);
+          showRegistration(await registerProject(pool, config.dataDir, file, new Date(), (message) => console.log(message), person(), {
+            layers: (list(option(rest, '--with')) ?? []).map((layer) => path.resolve(layer)),
+            variables,
+            resetBase: rest.includes('--reset-base'),
+          }));
+          return 0;
+        });
+      }
+      if (sub === 'add') throw new Error('project add needs the profile file of the project (JSON). See the README: "Dar de alta un proyecto".');
       if (sub === 'tracker') return withPool(config, (pool) => projectTracker(pool, rest));
       if (sub === 'refresh' && rest[0]) {
         return withPool(config, async (pool) => {

@@ -40,7 +40,8 @@ export class ComposeDeployAdapter implements DeployAdapter {
     for (const [target, source] of Object.entries(environment.overlay ?? {})) {
       const destination = path.join(workDir, target);
       fs.mkdirSync(path.dirname(destination), { recursive: true });
-      fs.copyFileSync(path.join(REPO_ROOT, source), destination);
+      // A build file of the harness is recorded relative to it; one of the project's own profile, by its full path.
+      fs.copyFileSync(path.isAbsolute(source) ? source : path.join(REPO_ROOT, source), destination);
     }
     const result = await this.compose(environment, workDir, upArguments(environment), commit);
     removeWorktree(repo, workDir);

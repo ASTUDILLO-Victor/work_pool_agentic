@@ -1,0 +1,66 @@
+{
+  "id": "mv3-inventario",
+  "repository": {
+    "source": "${SOURCE}",
+    "ref": "${UPSTREAM_REF}",
+    "branch": "development"
+  },
+  "context": [
+    "Project mv3-inventario: the \"inventario\" microservice of the Murano V3 ERP (products, warehouses, stock movements, purchase orders, requisitions).",
+    "Stack: TypeScript (strict: false), Express, TypeORM over MySQL, multi-tenant; Node 22 in production.",
+    "Architecture: every module in src/modules follows routes.ts -> controller.ts -> component.ts -> repository.ts. Business errors use the statusCode/cause shape.",
+    "Domain names, user messages and code comments are written in Spanish.",
+    "Multi-tenancy: every query filters by codEmpresa; never remove or bypass a tenant filter. Connections: cnxConsulta (read-only) and cnxProceso (read-write).",
+    "Tests: Jest, *.spec.ts next to the code. Unit tests use the mocked connections in src/__test-helpers__ (cnxMock.ts, reqMock.ts, usuarioSistemaMock.ts) and never a real database.",
+    "Team rules (Murano CONSTITUCION): never touch src/middlewares, src/globals or src/connections (the harness blocks it); never edit, skip or weaken a failing test to make it pass;",
+    "no new dependencies; keep the change under 400 lines; never put real personal or payment data in code, tests or logs (Ecuador LOPDP, PCI-DSS)."
+  ],
+  "setup": [
+    {
+      "command": "npm",
+      "args": ["ci", "--userconfig", "${HARNESS_DATA_DIR}/npm/npmrc", "--no-audit", "--no-fund", "--prefer-offline"],
+      "secrets": "npmrc",
+      "timeoutMinutes": 15
+    }
+  ],
+  "dev": {
+    "checks": [
+      { "command": "node", "args": ["node_modules/typescript/bin/tsc", "--noEmit"] },
+      { "command": "node", "args": ["node_modules/jest/bin/jest.js", "--no-coverage"], "kind": "jest-baseline", "acceptsPaths": true }
+    ],
+    "scopeAllow": ["src/**"],
+    "scopeDeny": ["src/middlewares/**", "src/globals/**", "src/connections/**"],
+    "risk": "R1",
+    "effort": "low",
+    "budgetUsd": 3,
+    "timeoutMinutes": 30,
+    "maxDiffLines": 400,
+    "testFiles": ["**/*.spec.ts"]
+  },
+  "review": { "effort": "low", "budgetUsd": 1.5, "timeoutMinutes": 20 },
+  "qa": {
+    "suite": { "kind": "node-test", "repo": "${HARNESS_DATA_DIR}/projects/mv3-inventario-qa", "ref": "HEAD" },
+    "environment": {
+      "resourceId": "qa-mv3-inventario",
+      "composeFile": "compose.qa.yaml",
+      "port": 45103,
+      "readyPath": "/openapi.json",
+      "versionPath": "",
+      "readyTimeoutSeconds": 300,
+      "verification": "image-label",
+      "service": "app",
+      "overlay": {
+        "compose.qa.yaml": "compose.qa.yaml",
+        ".harness.Dockerfile": "Dockerfile",
+        ".harness-db/Dockerfile": "db/Dockerfile",
+        ".harness-db/01-schema.sql": "db/01-schema.sql",
+        ".harness-db/02-users.sql": "db/02-users.sql",
+        ".harness-db/03-seed.sql": "db/03-seed.sql"
+      },
+      "buildSecrets": ["NPMRC"],
+      "deployTimeoutMinutes": 30,
+      "recreate": true
+    },
+    "minimumLevel": { "R0": "ARTIFACT_VERIFIED", "R1": "ARTIFACT_VERIFIED", "R2": "ARTIFACT_VERIFIED", "R3": "MACHINE_VERIFIED" }
+  }
+}

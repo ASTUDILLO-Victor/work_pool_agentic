@@ -109,6 +109,59 @@ Integridad: `events verify` recalcula la cadena de eventos y `evidence verify <i
 
 Aprobación delegada (WP-ADR-024): `approve <id> --delegated-to <agente> --note "..."` registra que decidió un agente en nombre de la persona. Sin esa opción, decide la persona.
 
+## Dar de alta un proyecto (WP-ADR-044)
+
+Cualquier proyecto se registra desde un archivo de perfil en JSON. El Harness no tiene código propio de ningún proyecto: `demo-app` y `mv3-inventario` son dos perfiles más, en `profiles/`.
+
+```
+npm run harness -- project add <perfil.json>                                # alta o refresco
+npm run harness -- project add <perfil.json> --with <maquina.json>          # con una capa encima
+npm run harness -- project add <perfil.json> --set SOURCE=C:/repos/mi-api   # da valor a ${SOURCE}
+```
+
+Un perfil mínimo, para un repositorio local sin QA:
+
+```json
+{
+  "id": "price-rules",
+  "repository": { "path": "C:/repos/price-rules", "branch": "main" },
+  "context": ["Librería JavaScript que calcula precios. Módulos ES, sin dependencias.", "Pruebas con node:test en test/."],
+  "dev": {
+    "checks": [{ "command": "node", "args": ["--test"] }],
+    "scopeAllow": ["src/**", "test/**"],
+    "scopeDeny": [],
+    "risk": "R1",
+    "effort": "low",
+    "budgetUsd": 2,
+    "timeoutMinutes": 10
+  },
+  "review": { "effort": "low", "budgetUsd": 1, "timeoutMinutes": 10 }
+}
+```
+
+Qué puede declarar:
+
+- **`repository`:** un repositorio local (`path`) en el que el Harness trabaja, o uno de un equipo (`source`, con `ref` opcional) que se copia como espejo en un clon propio. En ese caso la rama base solo avanza por fast-forward, y lo aprobado se entrega en lugar de mergearse (WP-ADR-032).
+- **`context` y `contextFiles`:** lo que un agente tiene que saber del proyecto. Los workers no leen ningún `CLAUDE.md` por su cuenta.
+- **`setup`:** los comandos de instalación de cada worktree. `"secrets": "npmrc"` pide los secretos que referencia la configuración de npm de la máquina; una lista los nombra uno por uno.
+- **`dev`, `review` y `spec`:** los checks que corre el Harness, las zonas que un agente puede tocar y las cerradas, el riesgo, y el esfuerzo, presupuesto y tiempo de cada agente.
+  - Un check con `"kind": "jest-baseline"` registra en el alta las pruebas que ya fallan en la rama base. Un cambio pasa si no agrega fallas nuevas, y los archivos de esas pruebas quedan cerrados a escritura.
+- **`qa`:** la suite (`node-test` o `k0lmena`; `"ref": "HEAD"` se fija al commit que tenga la suite en el alta) y el ambiente.
+  - Con `composeFile` y `port` lo despliega el Harness.
+  - Con `manual.steps` y `url` lo despliega una persona (WP-ADR-033).
+  - `overlay` copia archivos de construcción al checkout que se despliega.
+  - `buildSecrets` nombra los secretos de la construcción.
+- **`tracker`:** el gestor de incidencias (WP-ADR-031). Si el archivo no lo declara, se conserva el que haya puesto una persona con `project tracker`.
+
+Reglas del archivo:
+
+- **Variables:** `${NOMBRE}` toma el valor de `--set NOMBRE=valor`. `${HARNESS_DATA_DIR}` es la carpeta de datos y `${PROFILE_DIR}` la carpeta del propio archivo.
+- **Rutas:** una ruta relativa es relativa al archivo que la escribe.
+- **Capas (`--with a.json,b.json`):** cada una reemplaza solo las claves que nombra. Los objetos se combinan clave por clave, una lista reemplaza a la anterior y `null` quita la clave. Sirven para lo propio de una máquina o lo que no debe estar en el repositorio, como la URL del gestor.
+- **Errores:** si el perfil está mal, el alta no registra nada y dice todo lo que hay que corregir, de una vez.
+
+Repetir `project add` refresca lo que el Harness deriva: el espejo de la rama base, las pruebas que ya fallan y la versión fijada de la suite. `--reset-base` reemplaza una rama base que tiene commits locales y deja su head anterior en una etiqueta.
+
 ## Suite de QA en k0lmena (WP-ADR-029)
 
 ```
@@ -398,7 +451,11 @@ npm run harness -- deliver <id>                 # un cambio aprobado antes de WP
   - comandos solo los listados, de a uno;
   - nunca commit, push ni borrados recursivos;
   - cualquier otra herramienta, denegada.
-- Una corrida con guardia en la que el hook nunca se ejecutó se trata como error.
+- La guardia también falla cerrada cuando falla ella misma (WP-ADR-045):
+  - el hook se lanza directo, sin shell: el Node que corre el Harness y el script como argumento;
+  - lleva `onFailure: "block"`: una llamada que la guardia no llegó a decidir, por error o por tiempo, no se ejecuta. Sin eso, Claude Code deja pasar la llamada por su flujo normal de permisos;
+  - cada decisión tiene 60 segundos. `HARNESS_GUARD_TIMEOUT_SECONDS` en el env file cambia ese límite (entre 5 y 600).
+- Una corrida en la que la guardia no decidió nada no se da por buena. Es una falla de la máquina y no del cambio, así que el item se reintenta más tarde en lugar de volver como retrabajo (WP-ADR-037).
 - Secretos (WP-ADR-021): el Harness lee el archivo del token en memoria y lo pasa como variable de entorno solo al comando que lo declara (`npm ci`, `docker build` como secreto de BuildKit). El proceso del agente nunca lo recibe, y la salida de esos comandos se redacta.
 
 ## Comandos de desarrollo
@@ -426,7 +483,9 @@ src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del t
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso
 src/secrets.ts                   secretos por nombre, plantilla de npm y redacción (WP-ADR-021 y 043)
-src/murano.ts                    alta de mv3-inventario
+src/profile-file.ts, src/register.ts  perfil de un proyecto en un archivo y su alta (WP-ADR-044)
+profiles/                        los perfiles que vienen con el Harness: demo-app y mv3-inventario
+src/murano.ts, src/pilot.ts      lo único propio de esos dos: crear sus repositorios de suite la primera vez
 src/scope.ts                     reapertura de archivos de la línea base por item
 src/backup.ts                    respaldo, restauración y reubicación de rutas
 src/workers.ts, src/notify.ts    registro de workers y avisos desde el registro de eventos

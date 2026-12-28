@@ -1,0 +1,10 @@
+{
+  "qa": {
+    "suite": {
+      "kind": "k0lmena",
+      "repo": "${HARNESS_DATA_DIR}/projects/demo-qa-k0lmena",
+      "ref": "HEAD",
+      "profile": "api"
+    }
+  }
+}

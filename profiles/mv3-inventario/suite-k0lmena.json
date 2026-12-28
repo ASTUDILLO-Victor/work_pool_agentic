@@ -1,0 +1,11 @@
+{
+  "qa": {
+    "suite": {
+      "kind": "k0lmena",
+      "repo": "${HARNESS_DATA_DIR}/projects/mv3-inventario-qa-k0lmena",
+      "ref": "HEAD",
+      "profile": "api",
+      "tags": "not @requiere-volcado"
+    }
+  }
+}

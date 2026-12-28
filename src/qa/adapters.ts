@@ -36,7 +36,7 @@ export interface Environment {
   verification?: 'version-endpoint' | 'image-label';
   /** Compose service that runs the application (image-label verification). Default "app". */
   service?: string;
-  /** Harness files copied into the build checkout: destination in the checkout -> source under the harness repo. */
+  /** Build files copied into the build checkout: destination in the checkout -> source, a full path or one under the harness repo. */
   overlay?: Record<string, string>;
   /** Secret names the build needs, passed to docker compose as environment variables (WP-ADR-021). */
   buildSecrets?: string[];

@@ -1,0 +1,17 @@
+{
+  "qa": {
+    "environment": {
+      "composeFile": null,
+      "port": null,
+      "url": "http://127.0.0.1:45080",
+      "manual": {
+        "steps": [
+          "Check out exactly that commit: `git -C \"${HARNESS_DATA_DIR}/projects/demo-app\" worktree add --detach \"${HARNESS_DATA_DIR}/manual-deploy/${COMMIT}\" ${COMMIT}`",
+          "In that folder, from PowerShell: `$env:APP_COMMIT='${COMMIT}'; $env:QA_PORT='45080'; docker compose -p qa-demo-app -f compose.qa.yaml up -d --build --wait`",
+          "Leave the folder and remove the checkout: `git -C \"${HARNESS_DATA_DIR}/projects/demo-app\" worktree remove --force \"${HARNESS_DATA_DIR}/manual-deploy/${COMMIT}\"`",
+          "Open ${URL}/version and check that it reports that commit."
+        ]
+      }
+    }
+  }
+}
