@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, describe, test } from 'node:test';
 import { globToRegExp, matchesAny } from '../src/glob.ts';
 import { decide, DEFAULT_EXTRA_TOOLS, type GuardPolicy } from '../src/guard/policy.ts';
-import { buildArgs, guardSettings, readGuardLog } from '../src/provider/claude-headless.ts';
+import { buildArgs, DEFAULT_GUARD_TIMEOUT_SECONDS, guardSettings, guardTimeoutSeconds, readGuardLog } from '../src/provider/claude-headless.ts';
 
 const HOOK = fileURLToPath(new URL('../src/guard/hook.ts', import.meta.url));
 
@@ -144,11 +144,29 @@ describe('guard hook process', () => {
   });
 });
 
-test('the hook command does not start with a quoted path (PowerShell rejects that)', () => {
-  const settings = guardSettings() as { hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
-  const command = settings.hooks.PreToolUse[0]!.hooks[0]!.command;
-  assert.match(command, /^node "/);
-  assert.ok(!command.includes('\\'), 'forward slashes only');
+test('the hook is spawned without a shell, and a call it could not decide on is blocked', () => {
+  const settings = guardSettings() as { hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string; args: string[]; onFailure: string }> }> } };
+  const [entry] = settings.hooks.PreToolUse;
+  const hook = entry!.hooks[0]!;
+  assert.equal(entry!.matcher, '*', 'every tool call goes through it');
+  assert.equal(hook.type, 'command');
+  assert.equal(hook.command, process.execPath, 'the Node that runs the harness: a real executable, no shell to find or start');
+  assert.equal(hook.args.length, 1);
+  assert.ok(hook.args[0]!.endsWith('/src/guard/hook.ts') && !hook.args[0]!.includes('\\'), 'the script, with forward slashes');
+  assert.equal(hook.onFailure, 'block', 'a hook that fails or times out must not let the call through');
+});
+
+test('a guard decision gets a minute by default, and the machine can change it', () => {
+  const timeoutOf = (settings: unknown): number => (settings as { hooks: { PreToolUse: Array<{ hooks: Array<{ timeout: number }> }> } }).hooks.PreToolUse[0]!.hooks[0]!.timeout;
+  const none = { HARNESS_ENV_FILE: path.join(base, 'no-such.env') };
+  assert.equal(guardTimeoutSeconds(none), DEFAULT_GUARD_TIMEOUT_SECONDS);
+  assert.equal(DEFAULT_GUARD_TIMEOUT_SECONDS, 60, 'starting a shell and Node takes seconds on a slow machine');
+  assert.equal(guardTimeoutSeconds({ ...none, HARNESS_GUARD_TIMEOUT_SECONDS: '120' }), 120);
+  for (const bad of ['2', '9000', 'soon', '']) assert.equal(guardTimeoutSeconds({ ...none, HARNESS_GUARD_TIMEOUT_SECONDS: bad }), DEFAULT_GUARD_TIMEOUT_SECONDS, `"${bad}" is not a usable limit`);
+  const envFile = path.join(base, 'guard.env');
+  fs.writeFileSync(envFile, 'HARNESS_GUARD_TIMEOUT_SECONDS=90\n');
+  assert.equal(guardTimeoutSeconds({ HARNESS_ENV_FILE: envFile }), 90);
+  assert.equal(timeoutOf(guardSettings(undefined, 45)), 45);
 });
 
 test('harness-only isolation loads no settings source and adds the guard settings', () => {

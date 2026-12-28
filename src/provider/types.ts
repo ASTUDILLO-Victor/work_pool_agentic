@@ -41,7 +41,8 @@ export interface RunRequest {
   env?: Record<string, string>;
 }
 
-export type RunStatus = 'ok' | 'error' | 'timeout' | 'budget_exceeded' | 'usage_limit' | 'no_json';
+/** guard_unavailable: the guard hook never decided on any tool call, so nothing the agent did was checked. */
+export type RunStatus = 'ok' | 'error' | 'timeout' | 'budget_exceeded' | 'usage_limit' | 'no_json' | 'guard_unavailable';
 export type EnvelopeSource = 'structured_output' | 'result_json' | 'result_embedded' | 'none';
 
 export interface TokenUsage {

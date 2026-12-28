@@ -37,6 +37,8 @@ describe('dev verdict (WP-ADR-016)', () => {
   test('blocked, infrastructure and missing envelope', () => {
     assert.equal(deriveDevVerdict({ ...base, envelope: envelope({ status: 'blocked' }) }).verdict, 'BLOCKED');
     assert.equal(deriveDevVerdict({ ...base, runStatus: 'timeout' }).verdict, 'INFRA_FAILURE');
+    // A guard that never ran is this machine failing, not the change: it is tried again, never sent back as rework.
+    assert.deepEqual(deriveDevVerdict({ ...base, runStatus: 'guard_unavailable' }), { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the agent run ended with guard_unavailable'] });
     assert.equal(deriveDevVerdict({ ...base, runStatus: 'budget_exceeded' }).verdict, 'FAILED');
     assert.equal(deriveDevVerdict({ ...base, envelope: null }).verdict, 'FAILED');
   });
@@ -51,6 +53,7 @@ describe('review verdict', () => {
     assert.equal(deriveReviewVerdict('ok', envelope({ validation: 'not_verifiable' })).verdict, 'NEEDS_REVIEW');
     assert.equal(deriveReviewVerdict('error', null).verdict, 'NEEDS_REVIEW');
     assert.equal(deriveReviewVerdict('usage_limit', null).verdict, 'INFRA_FAILURE');
+    assert.equal(deriveReviewVerdict('guard_unavailable', null).verdict, 'INFRA_FAILURE');
   });
 });
 

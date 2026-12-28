@@ -32,7 +32,8 @@ export interface DevJudgement {
   reasons: string[];
 }
 
-const INFRA_STATUSES: RunStatus[] = ['timeout', 'usage_limit'];
+// The machine or the provider failed, not the change: these are tried again later, never sent back as rework.
+const INFRA_STATUSES: RunStatus[] = ['timeout', 'usage_limit', 'guard_unavailable'];
 
 /**
  * WP-ADR-016. PASSED needs every fact: the run finished, the harness ran the checks and they pass,

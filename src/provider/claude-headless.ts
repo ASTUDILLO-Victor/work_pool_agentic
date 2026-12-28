@@ -3,7 +3,7 @@
 // and AmbienteErpIA\.claude\tooling\probar-permisos.mjs (prompt on stdin, permission_denials, usage limits).
 import fs from 'node:fs';
 import path from 'node:path';
-import { REPO_ROOT } from '../config.ts';
+import { envFilePath, readEnvFile, REPO_ROOT } from '../config.ts';
 import type { GuardPolicy } from '../guard/policy.ts';
 import { runProcess, type ProcessResult } from '../process.ts';
 import { envelopeProblems, RESULT_SCHEMA_JSON, type ResultEnvelope } from './envelope.ts';
@@ -14,17 +14,36 @@ const GUARD_HOOK = path.join(REPO_ROOT, 'src', 'guard', 'hook.ts');
 const forward = (p: string) => p.replace(/\\/g, '/');
 
 /**
- * Settings passed with --settings: only the guard hook, on every tool.
- * On Windows Claude Code runs hook commands with PowerShell, where a line that starts with a quoted
- * path is a syntax error (it broke every call in the first real guard check). A bare `node` followed
- * by a quoted script path parses the same in PowerShell, Bash and cmd.
+ * Settings passed with --settings: only the guard hook, on every tool (WP-ADR-045).
+ *
+ * The hook is spawned directly, with no shell (`args` present: the exec form): the Node that runs the
+ * harness, and the script as its one argument. A shell is one more process to start for every tool
+ * call, and on Windows Claude Code has to find Git Bash or fall back to PowerShell; on a busy
+ * machine that alone outlasted the limit and no call was ever decided.
+ *
+ * `onFailure: "block"`: by default a PreToolUse hook that times out or fails does not block the
+ * call, which goes on through the normal permission flow, unguarded. The guard fails closed, so
+ * Claude Code must too.
  */
-export function guardSettings(hook = GUARD_HOOK): Record<string, unknown> {
+export function guardSettings(hook = GUARD_HOOK, timeoutSeconds = guardTimeoutSeconds()): Record<string, unknown> {
   return {
     hooks: {
-      PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `node "${forward(hook)}"`, timeout: 15 }] }],
+      PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: process.execPath, args: [forward(hook)], timeout: timeoutSeconds, onFailure: 'block' }] }],
     },
   };
+}
+
+export const DEFAULT_GUARD_TIMEOUT_SECONDS = 60;
+
+/**
+ * How long one guard decision may take. The hook is a new process for every tool call, and on a
+ * slow or busy machine starting a shell and Node alone takes seconds: a tight limit fails whole runs
+ * that did nothing wrong. A longer one costs no safety, because a call the guard did not decide on is
+ * never allowed. HARNESS_GUARD_TIMEOUT_SECONDS changes it.
+ */
+export function guardTimeoutSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  const configured = Number(env.HARNESS_GUARD_TIMEOUT_SECONDS ?? readEnvFile(envFilePath(env))?.HARNESS_GUARD_TIMEOUT_SECONDS);
+  return Number.isFinite(configured) && configured >= 5 && configured <= 600 ? Math.round(configured) : DEFAULT_GUARD_TIMEOUT_SECONDS;
 }
 
 export function buildArgs(request: RunRequest, schemaJson = RESULT_SCHEMA_JSON, settingsPath?: string): string[] {
@@ -232,10 +251,12 @@ export class ClaudeHeadlessProvider implements Provider {
     let errorText = shortError(status, parsed, result);
     const guard = guardLog ? readGuardLog(guardLog) : null;
     // The structured result itself goes through the hook, so a guarded run that finished with no
-    // decision at all means the hook never ran: nothing the agent did was checked.
+    // decision at all means the hook never ran: nothing the agent did was checked. That is this
+    // machine failing (a hook that timed out, a shell that did not start), not the change: the
+    // run is not trusted, and it is tried again later instead of sending the work back (WP-ADR-037).
     if (guard && guard.decisions === 0 && status === 'ok') {
-      status = 'error';
-      errorText = 'error: the guard hook never ran, so the run cannot be trusted';
+      status = 'guard_unavailable';
+      errorText = `guard_unavailable: the guard hook never ran (limit ${guardTimeoutSeconds()} s per call), so the run cannot be trusted`;
     }
     const problems = parsed.envelopeSource === 'none' ? ['no envelope in the output'] : envelopeProblems(parsed.envelope);
     return {
