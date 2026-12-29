@@ -10,6 +10,7 @@ import path from 'node:path';
 import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand, TicketSettings } from './projects.ts';
 import type { Environment, SuiteProfile } from './qa/adapters.ts';
 import { RISKS, type Check } from './queue.ts';
+import { queueSettingsProblems, type QueueSettings } from './queue-classes.ts';
 import { DRAFT_PRIORITIES, type TrackerProfile } from './tracker/types.ts';
 
 export class ProfileError extends Error {
@@ -57,6 +58,8 @@ export interface ProfileFile {
   tracker?: TrackerProfile;
   /** How the project writes its tickets: `template` is a file next to the profile (WP-ADR-046). */
   tickets?: TicketSettings;
+  /** Queue classes and how many items may be in hand at once (WP-ADR-049). */
+  queue?: QueueSettings;
 }
 
 /** Placeholders a later step fills in for each request or run: registration leaves them as they are. */
@@ -205,6 +208,7 @@ export function profileProblems(raw: unknown): string[] {
   }
 
   if (raw.tickets !== undefined && !(isObject(raw.tickets) && isText(raw.tickets.template))) problems.push('tickets.template is the file with the text of the project\'s tickets');
+  problems.push(...queueSettingsProblems(raw.queue));
   return problems;
 }
 

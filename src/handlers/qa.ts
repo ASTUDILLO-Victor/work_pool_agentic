@@ -25,6 +25,7 @@ import { classifyFailures, FAILURE_CAUSES, type LeadResult } from './lead.ts';
 import { retryOrClose } from '../retries.ts';
 import { proposalForQa } from '../tickets.ts';
 import { deriveQaVerdict, type DevJudgement } from './verdicts.ts';
+import { note, recordSeconds, timed } from '../timings.ts';
 
 async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: string; resourceId: string; purpose: 'candidate' | 'restore'; adapter: string; commit: string; verification: Verification; minimum: VerificationLevel; result: DeployResult; startedAt: Date; finishedAt: Date }): Promise<void> {
   await tx(db, async (client) => {
@@ -74,7 +75,13 @@ async function runSuite(run: QaRun, healthy: () => Promise<boolean>): Promise<{ 
   await run.status('TESTING');
   const started = run.ctx.now();
   const suite = await run.suiteAdapter.run(run.qa.suite, run.environment.url, path.join(run.workDir, 'suite'));
-  await recordTestRun(run.ctx.db, run.actor, run.item.id, run.suiteAdapter.name, run.qa.suite.ref, suite, started, run.ctx.now());
+  const finished = run.ctx.now();
+  await recordTestRun(run.ctx.db, run.actor, run.item.id, run.suiteAdapter.name, run.qa.suite.ref, suite, started, finished);
+  // The adapter reports how long the tests ran; the rest of its turn was getting the suite ready.
+  const execution = Math.min(suite.durationMs, finished.getTime() - started.getTime());
+  const executionStarted = new Date(finished.getTime() - Math.max(0, execution));
+  await note(run.ctx, run.item, 'test_checkout', started, executionStarted);
+  await note(run.ctx, run.item, 'test_execution', executionStarted, finished);
   return { suite, healthyAfter: await healthy() };
 }
 
@@ -203,6 +210,14 @@ async function ticketDrafts(run: QaRun, judgement: DevJudgement, lead: LeadResul
   }
 }
 
+/** Times the Lead's reading of the failures. A run with nothing to classify records no analysis. */
+async function analysed(run: QaRun, classifying: () => Promise<LeadResult | null>): Promise<LeadResult | null> {
+  const started = run.ctx.now();
+  const lead = await classifying();
+  if (lead) await note(run.ctx, run.item, 'failure_analysis', started, run.ctx.now());
+  return lead;
+}
+
 export async function handleQa(ctx: HandlerContext, item: WorkItem, lease: Lease): Promise<void> {
   const adapters = ctx.qa;
   if (!adapters) throw new Error('This worker has no QA adapters.');
@@ -253,6 +268,7 @@ async function composeQa(run: QaRun): Promise<void> {
     await returnToQueue(ctx.db, item.id, lease.fencingToken, `environment ${resource.id} is busy`, ctx.now(), actor);
     return;
   }
+  await note(ctx, item, 'lease_acquisition', lease.acquiredAt, ctx.now());
 
   let deploy: DeployResult = { ok: false, durationMs: 0, outputTail: '' };
   let verification = NOT_DEPLOYED;
@@ -260,6 +276,8 @@ async function composeQa(run: QaRun): Promise<void> {
   let healthyAfter: boolean | null = null;
   let logs = '';
   let restored = false;
+  // Evidence is collected in two moments (the logs, then the files): one timing for both.
+  let collectingMs = 0;
   const leases = [lease, resourceLease];
 
   try {
@@ -267,9 +285,9 @@ async function composeQa(run: QaRun): Promise<void> {
       await run.status('RESERVED');
       await run.status('DEPLOYING');
       const deployStarted = ctx.now();
-      deploy = await deployAdapter.deploy(environment, run.project.profile.repo, subject.commit, path.join(run.workDir, 'deploy'));
+      deploy = await timed(ctx, item, 'deployment', () => deployAdapter.deploy(environment, run.project.profile.repo, subject.commit, path.join(run.workDir, 'deploy')));
       await run.status('VERIFYING', { deployedSha: deploy.ok ? subject.commit : null });
-      verification = deploy.ok ? await deployAdapter.verify(environment, subject.commit) : NOT_DEPLOYED;
+      verification = deploy.ok ? await timed(ctx, item, 'environment_readiness', () => deployAdapter.verify(environment, subject.commit)) : NOT_DEPLOYED;
       await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'candidate', adapter: deployAdapter.name, commit: subject.commit, verification, minimum, result: deploy, startedAt: deployStarted, finishedAt: ctx.now() });
 
       if (deploy.ok && verification.ready && levelAtLeast(verification.level, minimum)) {
@@ -277,7 +295,9 @@ async function composeQa(run: QaRun): Promise<void> {
         ({ suite, healthyAfter } = await runSuite(run, () => deployAdapter.healthy(environment)));
       }
       await run.status('COLLECTING');
+      const collecting = ctx.now();
       logs = await deployAdapter.logs(environment);
+      collectingMs += ctx.now().getTime() - collecting.getTime();
     });
   } catch (error) {
     // We cannot prove the environment is clean: quarantine it and let a person look (section 13.1).
@@ -298,9 +318,12 @@ async function composeQa(run: QaRun): Promise<void> {
         return;
       }
       const restoreStarted = ctx.now();
-      const result = await deployAdapter.deploy(environment, run.project.profile.repo, resource.baselineSha, path.join(run.workDir, 'restore'));
-      const check = result.ok ? await deployAdapter.verify(environment, resource.baselineSha) : NOT_DEPLOYED;
-      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'restore', adapter: deployAdapter.name, commit: resource.baselineSha, verification: check, minimum, result, startedAt: restoreStarted, finishedAt: ctx.now() });
+      const baseline = resource.baselineSha;
+      const { result, check } = await timed(ctx, item, 'restore', async () => {
+        const result = await deployAdapter.deploy(environment, run.project.profile.repo, baseline, path.join(run.workDir, 'restore'));
+        return { result, check: result.ok ? await deployAdapter.verify(environment, baseline) : NOT_DEPLOYED };
+      });
+      await recordDeployment(ctx.db, actor, { workItemId: item.id, resourceId: resource.id, purpose: 'restore', adapter: deployAdapter.name, commit: baseline, verification: check, minimum, result, startedAt: restoreStarted, finishedAt: ctx.now() });
       restored = result.ok && levelAtLeast(check.level, minimum);
     });
   } catch (error) {
@@ -318,10 +341,12 @@ async function composeQa(run: QaRun): Promise<void> {
   }
 
   // The environment is already free when the Lead reads the failures: classifying takes minutes, not the environment.
-  const lead = await classify(run, computed, finalSuite, verification.level, logs, [lease]);
+  const lead = await analysed(run, () => classify(run, computed, finalSuite, verification.level, logs, [lease]));
   const classified = lead?.judgement ?? computed;
+  const writing = ctx.now();
   const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter), lead);
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
+  await recordSeconds(ctx.db, item, 'evidence_collection', (collectingMs + ctx.now().getTime() - writing.getTime()) / 1000, ctx.now()).catch(() => undefined);
 
   // The environment is back (or quarantined, and a retry waits until a person recovers it): an
   // infrastructure failure runs again later instead of landing in the inbox (WP-ADR-037).
@@ -375,7 +400,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
   try {
     await withHeartbeat(ctx, [lease, resourceLease], async () => {
       // Again, now: the version the operator reported is not necessarily the one running when the suite starts.
-      if (deployOk) verification = await probeDeployment(environment, subject.commit, declared);
+      if (deployOk) verification = await timed(ctx, item, 'environment_readiness', () => probeDeployment(environment, subject.commit, declared));
       if (deployOk && verification.ready && levelAtLeast(verification.level, minimum)) {
         ({ suite, healthyAfter } = await runSuite(run, () => isReady(environment)));
       }
@@ -391,8 +416,9 @@ async function testManualDeployment(run: QaRun): Promise<void> {
   const finalSuite = suite as SuiteResult | null;
   const operatorLog = typeof recorded.details.log_file === 'string' ? readText(recorded.details.log_file) : 'The operator attached no deployment log.';
   // The environment stays held while the Lead reads: it waits for a person's restore anyway.
-  const lead = await classify(run, computed, finalSuite, verification.level, operatorLog, [lease, resourceLease]);
+  const lead = await analysed(run, () => classify(run, computed, finalSuite, verification.level, operatorLog, [lease, resourceLease]));
   const judgement = lead?.judgement ?? computed;
+  const writing = ctx.now();
   const evidence = writeQaEvidence(
     run,
     { commit: subject.commit, adapter: 'manual', ...recorded.details },
@@ -403,6 +429,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     lead,
   );
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
+  await note(ctx, item, 'evidence_collection', writing, ctx.now());
 
   const now = ctx.now();
   const restore = resource.baselineSha

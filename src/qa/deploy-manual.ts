@@ -16,6 +16,7 @@ import { acquireLease, activeLease, addSeconds, LeaseStateError, releaseLease, t
 import { requireProject, type Project } from '../projects.ts';
 import { closeWaitingItem, completeItem, getWorkItem, resumeItem, submit, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { levelAtLeast, type Environment, type Verification, type VerificationLevel } from './adapters.ts';
+import { recordTiming } from '../timings.ts';
 import { reportedVersion, waitReady } from './probe.ts';
 import { getResource, setResourceStatus, type Resource } from './resources.ts';
 
@@ -335,6 +336,9 @@ export async function reportDeployment(db: Pool, requestId: string, report: Oper
   fs.mkdirSync(ask.package_dir, { recursive: true });
   fs.writeFileSync(path.join(ask.package_dir, `evidence-submission${ask.purpose === 'restore' ? '-restore' : ''}.json`), `${JSON.stringify({ ...evidence, version: verification.version }, null, 2)}\n`);
   if (log) fs.writeFileSync(path.join(ask.package_dir, 'operator-log.txt'), log);
+  // The person's part of the QA run: from the request to the report, counted on the QA item it serves.
+  const qaItem = await getWorkItem(db, ask.qa_item);
+  if (qaItem) await recordTiming(db, qaItem, ask.purpose === 'candidate' ? 'deployment' : 'restore', request.createdAt, now).catch(() => undefined);
   return { request: (await getWorkItem(db, requestId))!, ask, verification, ok, next };
 }
 

@@ -136,6 +136,13 @@ describe('QA items', () => {
     const { rows: deployments } = await pool.query('SELECT purpose, verification_level FROM qa_deployments ORDER BY id');
     assert.deepEqual(deployments, [{ purpose: 'candidate', verification_level: 'MACHINE_VERIFIED' }, { purpose: 'restore', verification_level: 'MACHINE_VERIFIED' }]);
     assert.equal((await verifyChain(pool)).ok, true);
+
+    // Every stage of the run is timed (QA.txt 14.3); a passing run has no failure analysis.
+    const { rows: stages } = await pool.query<{ stage: string }>("SELECT stage FROM stage_timings WHERE work_item_id = 'QA-1' ORDER BY id");
+    assert.deepEqual(
+      stages.map((row) => row.stage).filter((stage) => stage !== 'total'),
+      ['queue_wait', 'lease_acquisition', 'deployment', 'environment_readiness', 'test_checkout', 'test_execution', 'restore', 'evidence_collection'],
+    );
   });
 
   test('tampering with the evidence is detected against the manifest', async () => {

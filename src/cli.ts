@@ -10,7 +10,7 @@ import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type Harness
 import { notifiersFor } from './notify.ts';
 import { listWorkers, requestStop, uncoveredRequirements, workerIds, workerState } from './workers.ts';
 import { detectCapabilities, effectiveCapabilities } from './capabilities.ts';
-import { migrate } from './db/migrate.ts';
+import { migrate, requireCurrentSchema } from './db/migrate.ts';
 import { createPool, type Pool } from './db/pool.ts';
 import { formatReport, runDoctor } from './doctor.ts';
 import { verifyChain, type Actor } from './events.ts';
@@ -35,7 +35,8 @@ import { verifyEvidence } from './qa/evidence.ts';
 import { K0lmenaSuiteAdapter } from './qa/suite-k0lmena.ts';
 import { NodeTestSuiteAdapter } from './qa/suite-node-test.ts';
 import { getWorkItem, listItems, releaseDueRetries, submit, type WorkItem } from './queue.ts';
-import { queueDev, queueQa } from './submit.ts';
+import { changeQueueClass, queueClassFor, queueDev, queueQa } from './submit.ts';
+import { formatSeconds, timingStats } from './timings.ts';
 import { runWorker, WORKER_POOLS } from './worker.ts';
 
 const USAGE = `Usage: npm run harness -- <command>
@@ -75,17 +76,27 @@ Setup
                              default branch. Fast; it does not reinstall nor re-record failing tests.
 
 Work
-  submit spec --project <id> --request "<one sentence>" [--change <kebab-name>]
+  submit spec --project <id> --request "<one sentence>" [--change <kebab-name>] [--class <name>]
                              An agent turns the request into an OpenSpec change and a plan of dev items,
                              each with its scope and risk. You approve it in the inbox; then the items
                              run one after another, each approved by you before the next (WP-ADR-028).
   spec show <id>             The specification and plan of a spec item, its approval or any item built on it.
-  submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b] [--reopen a,b]
+  submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b] [--reopen a,b] [--class <name>]
                              Queue a change for an agent. Checks and scope default to the project profile.
                              --reopen opens test files that fail on the base branch: their tests must
                              pass and their assertions may not drop. Forbidden zones never open.
-  submit qa --project <id> --branch <name> --goal "<what the change is meant to do>"
+  submit qa --project <id> --branch <name> --goal "<what the change is meant to do>" [--class <name>]
                              Queue QA for the head of an existing branch. The goal guides any rework.
+  --class <name>             The queue class of what you submit: hotfix (P0), merge-request and smoke (P1),
+                             regression and performance (P2), nightly and maintenance (P3), or the ones of
+                             the project's profile. A worker takes the highest priority first, then the
+                             oldest; everything handed off from an item keeps its class (WP-ADR-049).
+  prioritize <id> --class <name>
+                             Move an item, and what came from it that is still open, to another class.
+  times [--project <id>] [--days <n>] [--class <name>]
+                             How long each stage takes (default: the last 30 days): the wait in the queue,
+                             deployment, tests, restore, the wait for your decision. Median, 95th
+                             percentile, longest and total, per project and kind of item.
   worker [--once | --until-idle] [--pools spec,dev,review,qa,delivery] [--id <id>] [--capabilities a,b] [--log-file <path>]
                              Process items. Without a mode it keeps polling until Ctrl+C. The id defaults
                              to HARNESS_WORKER_ID or <host>-worker; two workers never share one. It claims
@@ -210,9 +221,14 @@ function compose(config: HarnessConfig, args: string[]): number {
   return result.status ?? 1;
 }
 
+/** Commands that bring the database up to date themselves, or must work on one that is behind. */
+const WORKS_ON_ANY_SCHEMA = new Set(['db', 'pilot', 'project', 'backup', 'restore']);
+let schemaMustBeCurrent = false;
+
 async function withPool<T>(config: HarnessConfig, work: (pool: Pool) => Promise<T>, max = 4): Promise<T> {
   const pool = createPool(config.databaseUrl, max);
   try {
+    if (schemaMustBeCurrent) await requireCurrentSchema(pool);
     return await work(pool);
   } finally {
     await pool.end();
@@ -224,9 +240,10 @@ async function submitDev(pool: Pool, args: string[]): Promise<number> {
   const goal = option(args, '--goal');
   if (!projectId || !goal) throw new Error('submit dev needs --project and --goal.');
   const risk = option(args, '--risk');
+  const queueClass = option(args, '--class');
   // --allow narrows the scope; --deny adds to the profile's denials, never replaces them (forbidden zones stay closed).
-  const queued = await queueDev(pool, { projectId, goal, ...(risk ? { risk } : {}), allow: list(option(args, '--allow')) ?? [], deny: list(option(args, '--deny')) ?? [], reopen: list(option(args, '--reopen')) ?? [] }, new Date(), person());
-  console.log(`Queued ${queued.id} (dev, ${queued.risk}) for ${projectId}. Run: npm run harness -- worker --until-idle`);
+  const queued = await queueDev(pool, { projectId, goal, ...(risk ? { risk } : {}), ...(queueClass ? { queueClass } : {}), allow: list(option(args, '--allow')) ?? [], deny: list(option(args, '--deny')) ?? [], reopen: list(option(args, '--reopen')) ?? [] }, new Date(), person());
+  console.log(`Queued ${queued.id} (dev, ${queued.risk}, ${queued.queueClass.name} ${queued.queueClass.priority}) for ${projectId}. Run: npm run harness -- worker --until-idle`);
   if (queued.reopened.length > 0) console.log(`Reopened (their tests must pass now, assertions may not drop): ${queued.reopened.join(', ')}`);
   return 0;
 }
@@ -243,6 +260,7 @@ async function submitSpec(pool: Pool, args: string[]): Promise<number> {
   if (explicit !== undefined && taken(explicit)) throw new Error(`The change ${explicit} already exists on ${defaultBranch}.`);
   const change = explicit ?? changeNameFrom(request, taken);
   const settings = project.profile.spec ?? DEFAULT_SPEC_SETTINGS;
+  const queueClass = queueClassFor(project, option(args, '--class'));
   const now = new Date();
   const id = newItemId(now);
   await submit(pool, {
@@ -252,7 +270,8 @@ async function submitSpec(pool: Pool, args: string[]): Promise<number> {
     project_id: projectId,
     // Writing a specification changes no behavior; each dev item carries the risk of its own change.
     risk: 'R0',
-    priority: 'P1',
+    priority: queueClass.priority,
+    queue_class: queueClass.name,
     idempotency_key: `${projectId}:spec:${id}`,
     goal: request.trim(),
     inputs: [{ kind: 'request', text: request.trim() }, { kind: 'branch', ref: defaultBranch, sha: headSha(repo, defaultBranch) }],
@@ -323,13 +342,47 @@ async function submitQa(pool: Pool, args: string[]): Promise<number> {
   const goal = option(args, '--goal');
   // Without the intent of the change, a rework can only guess it (and did, from the branch name).
   if (!projectId || !branch || !goal) throw new Error('submit qa needs --project, --branch and --goal.');
-  const queued = await queueQa(pool, { projectId, branch, goal }, new Date(), person());
+  const queueClass = option(args, '--class');
+  const queued = await queueQa(pool, { projectId, branch, goal, ...(queueClass ? { queueClass } : {}) }, new Date(), person());
   if (!queued.created) {
     console.log(`${branch} at ${queued.commit.slice(0, 12)} is already queued for QA with this suite: ${queued.id}.`);
     return 0;
   }
-  console.log(`Queued ${queued.id} (qa) for ${branch} at ${queued.commit.slice(0, 12)}.`);
+  console.log(`Queued ${queued.id} (qa, ${queued.queueClass.name} ${queued.queueClass.priority}) for ${branch} at ${queued.commit.slice(0, 12)}.`);
   if (queued.superseded.length > 0) console.log(`It supersedes what was still pending of ${branch} at an older commit: ${queued.superseded.join(', ')}.`);
+  return 0;
+}
+
+async function prioritize(pool: Pool, args: string[]): Promise<number> {
+  const id = args.find((arg, index) => !arg.startsWith('--') && args[index - 1] !== '--class');
+  const asked = option(args, '--class');
+  if (!id || !asked) throw new Error('prioritize needs the id of an item and --class <name>.');
+  const { queueClass, changed } = await changeQueueClass(pool, id, asked, new Date(), person());
+  console.log(`Now ${queueClass.name} (${queueClass.priority}): ${changed.join(', ')}.`);
+  return 0;
+}
+
+async function times(pool: Pool, args: string[]): Promise<number> {
+  const days = Number(option(args, '--days') ?? 30);
+  if (!Number.isFinite(days) || days <= 0) throw new Error('--days is a number of days, greater than 0.');
+  const projectId = option(args, '--project');
+  const queueClass = option(args, '--class');
+  const stats = await timingStats(pool, { since: new Date(Date.now() - days * 86_400_000), ...(projectId ? { projectId } : {}), ...(queueClass ? { queueClass } : {}) });
+  if (stats.length === 0) {
+    console.log(`No stage was timed in the last ${days} day(s)${projectId ? ` for ${projectId}` : ''}.`);
+    return 0;
+  }
+  let group = '';
+  for (const row of stats) {
+    const title = `${row.projectId}, ${row.itemType} items`;
+    if (title !== group) {
+      group = title;
+      console.log(`
+${title} (last ${days} day(s)${queueClass ? `, class ${queueClass}` : ''})`);
+      console.log(`  ${'stage'.padEnd(24)}${'times'.padStart(6)}${'median'.padStart(14)}${'p95'.padStart(14)}${'longest'.padStart(14)}${'in all'.padStart(14)}`);
+    }
+    console.log(`  ${row.stage.padEnd(24)}${String(row.runs).padStart(6)}${formatSeconds(row.median).padStart(14)}${formatSeconds(row.p95).padStart(14)}${formatSeconds(row.max).padStart(14)}${formatSeconds(row.total).padStart(14)}`);
+  }
   return 0;
 }
 
@@ -843,6 +896,7 @@ async function serve(config: HarnessConfig, args: string[]): Promise<number> {
   const { token, file, created } = apiToken(config.envFile);
   const pool = createPool(config.databaseUrl, 4);
   try {
+    await requireCurrentSchema(pool);
     // What a person does from the screen is recorded in their name, and as done from the web.
     const readOnly = args.includes('--read-only');
     const server = createApiServer({ db: pool, dataDir: config.dataDir, token, actor: { kind: 'human', id: `${os.userInfo().username} (web)` }, readOnly, now: () => new Date() });
@@ -896,6 +950,7 @@ async function main(argv: string[]): Promise<number> {
   }
 
   const config = loadConfig();
+  schemaMustBeCurrent = !WORKS_ON_ANY_SCHEMA.has(command);
   switch (command) {
     case 'db':
       if (sub === 'up') {
@@ -992,6 +1047,10 @@ async function main(argv: string[]): Promise<number> {
     case 'spec':
       if (sub === 'show') return withPool(config, (pool) => specShow(pool, rest));
       break;
+    case 'prioritize':
+      return withPool(config, (pool) => prioritize(pool, argv.slice(1)));
+    case 'times':
+      return withPool(config, (pool) => times(pool, argv.slice(1)));
     case 'worker':
       if (sub === 'start') return withPool(config, (pool) => workerStart(config, pool, rest));
       if (sub === 'stop') return withPool(config, (pool) => workerStop(pool, rest));

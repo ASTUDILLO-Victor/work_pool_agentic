@@ -149,6 +149,12 @@ caption { text-align: left; font: 600 var(--step-1)/1.2 var(--sign); padding: 1.
 th { text-align: left; font-weight: 600; color: var(--ink-soft); font-size: var(--step--1); padding: 0.35rem 0.75rem 0.35rem 0; border-bottom: 1px solid var(--ink-soft); white-space: nowrap; }
 td { padding: 0.5rem 0.75rem 0.5rem 0; border-bottom: 1px solid var(--rule); vertical-align: top; overflow-wrap: anywhere; }
 td.nowrap { white-space: nowrap; }
+th.number, td.number { text-align: right; white-space: nowrap; padding-right: 1.25rem; }
+/* The tables of times line up with each other, whatever each one holds. */
+table.times { table-layout: fixed; min-width: 40rem; }
+table.times th:first-child { width: 36%; }
+main > h2.second { margin-top: 2.5rem; }
+.panel > p { margin-bottom: 0.75rem; }
 .table-wrap { overflow-x: auto; }
 .linkish { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 0.2em; cursor: pointer; text-align: left; }
 

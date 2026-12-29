@@ -20,6 +20,7 @@ import { handleReview } from './handlers/review.ts';
 import { handleSpec } from './handlers/spec.ts';
 import { suiteFixOf } from './handlers/followups.ts';
 import { handleSuiteFix } from './handlers/suite-fix.ts';
+import { timed } from './timings.ts';
 
 export const WORKER_CAPABILITIES = ['provider:anthropic', 'git', 'docker'];
 export const WORKER_POOLS = ['spec', 'dev', 'review', 'qa', 'delivery'];
@@ -142,7 +143,8 @@ export async function runWorker(ctx: HandlerContext, options: WorkerOptions): Pr
           }
           ctx.log(`${claimed.item.id}: claimed ${claimed.item.type} (attempt ${claimed.item.attempts})`);
           await setCurrentItem(ctx.db, ctx.workerId, claimed.item.id, ctx.now());
-          await processItem(ctx, claimed.item, claimed.lease);
+          // The worker's whole turn on the item, however it ends: what QA.txt calls the total duration.
+          await timed(ctx, claimed.item, 'total', () => processItem(ctx, claimed.item, claimed.lease));
           processed++;
           await setCurrentItem(ctx.db, ctx.workerId, null, ctx.now(), true);
           await notify(ctx, options.notifiers);

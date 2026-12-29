@@ -16,6 +16,7 @@ import { diffText, git, sha256 } from '../src/git.ts';
 import { acquireLease } from '../src/leases.ts';
 import { setResourceStatus, upsertResource } from '../src/qa/resources.ts';
 import { completeItem, claimNext, getWorkItem, submit, type WorkItemEnvelope } from '../src/queue.ts';
+import { STAGES } from '../src/timings.ts';
 import { writeTicketFolder } from '../src/tracker/draft.ts';
 import { registerWorker } from '../src/workers.ts';
 import { openTestPool, resetTables } from './helpers/db.ts';
@@ -288,6 +289,43 @@ describe('what a person does through the API', () => {
     assert.equal((await post('/api/v1/work-items', { type: 'dev', project: 'unknown', goal: 'g' })).status, 422);
   });
 
+  test('work is queued under a class, an open item is moved to another, and the times of its stages are read', async () => {
+    const queued = (await (await post('/api/v1/work-items', { type: 'dev', project: 'demo', goal: 'Fix the total', class: 'hotfix' })).json()) as any;
+    assert.deepEqual(queued.queueClass, { name: 'hotfix', priority: 'P0' });
+    const plain = (await (await post('/api/v1/work-items', { type: 'dev', project: 'demo', goal: 'Tidy the helper' })).json()) as any;
+    assert.deepEqual(plain.queueClass, { name: 'merge-request', priority: 'P1' });
+    const unknown = await post('/api/v1/work-items', { type: 'dev', project: 'demo', goal: 'g', class: 'whenever' });
+    assert.equal(unknown.status, 400);
+    assert.match(((await unknown.json()) as any).error, /"whenever" is not a queue class of this project\. Its classes: hotfix \(P0\)/);
+
+    const listed = (await json('/api/v1/work-items?type=dev')) as any[];
+    assert.deepEqual(listed.map((item) => [item.id, item.priority, item.queueClass]).sort(), [[queued.id, 'P0', 'hotfix'], [plain.id, 'P1', 'merge-request']].sort());
+    const demo = await json('/api/v1/projects/demo');
+    assert.deepEqual([demo.queue.defaultClass, demo.queue.maxConcurrent, demo.queue.classes[0]], ['merge-request', null, { name: 'hotfix', priority: 'P0' }]);
+
+    const moved = await post(`/api/v1/work-items/${plain.id}/prioritize`, { class: 'nightly' });
+    assert.equal(moved.status, 200);
+    assert.deepEqual(await moved.json(), { id: plain.id, queueClass: { name: 'nightly', priority: 'P3' }, changed: [plain.id] });
+    assert.equal((await getWorkItem(pool, plain.id))?.priority, 3);
+    assert.equal((await post(`/api/v1/work-items/${plain.id}/prioritize`, {})).status, 400);
+    assert.equal((await post(`/api/v1/work-items/${plain.id}/prioritize`, { class: 'whenever' })).status, 400);
+    assert.equal((await post('/api/v1/work-items/WI-nope/prioritize', { class: 'hotfix' })).status, 400);
+    assert.equal((await post(`/api/v1/work-items/${plain.id}/other`, {})).status, 405);
+
+    const claimed = (await claimNext(pool, { workerId: 'w1', capabilities: ['git', 'provider:anthropic'], pools: ['dev'], ttlSeconds: 60, now: new Date(Date.now() + 90_000) }))!;
+    assert.equal(claimed.item.id, queued.id, 'the hotfix goes first');
+    const detail = await json(`/api/v1/work-items/${queued.id}`);
+    assert.deepEqual(detail.timings.map((timing: any) => [timing.stage, timing.attempt]), [['queue_wait', 1]]);
+    assert.ok(detail.timings[0].seconds > 80, 'waited about a minute and a half');
+
+    const times = await json('/api/v1/timings?days=7&project=demo');
+    assert.equal(times.days, 7);
+    assert.deepEqual(times.stages.map((row: any) => [row.projectId, row.itemType, row.stage, row.runs]), [['demo', 'dev', 'queue_wait', 1]]);
+    assert.deepEqual((await json('/api/v1/timings?class=nightly')).stages, [], 'nothing was timed under that class');
+    assert.equal((await json('/api/v1/timings?days=nonsense')).days, 30);
+    assert.equal((await get('/api/v1/timings/extra')).status, 404);
+  });
+
   test('a server started to show only takes no action, and says so to the screen', async () => {
     const shown = createApiServer({ db: pool, dataDir: project.dataDir, token: TOKEN, actor: { kind: 'human', id: 'owner (web)' }, readOnly: true, now: () => new Date() });
     await new Promise<void>((resolve) => shown.listen(0, '127.0.0.1', resolve));
@@ -408,6 +446,7 @@ describe('the screen', () => {
     for (const kind of ['change', 'spec', 'suite', 'delivery', 'ticket']) used.add(`kind.${kind}`);
     for (const state of ['alive', 'stopping', 'stopped', 'silent']) used.add(`state.${state}`);
     for (const verb of ['done', 'failed', 'cancel']) used.add(`deploy.says.${verb}`);
+    for (const stage of STAGES) used.add(`stage.${stage}`);
     const missing = [...used].filter((key) => !(key in STRINGS.en!));
     assert.deepEqual(missing, [], 'every word the screen asks for exists');
     for (const key of Object.keys(STRINGS.en!)) {

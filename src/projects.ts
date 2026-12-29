@@ -5,6 +5,7 @@ import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import type { Effort } from './provider/types.ts';
 import type { Environment, SuiteProfile, VerificationLevel } from './qa/adapters.ts';
 import type { Check, Risk } from './queue.ts';
+import type { QueueSettings } from './queue-classes.ts';
 import type { TrackerProfile } from './tracker/types.ts';
 import type { Upstream } from './upstream.ts';
 
@@ -56,6 +57,8 @@ export interface ProjectProfile {
   tracker?: TrackerProfile;
   /** How the project writes its tickets (WP-ADR-046): the template of their text. Default: the one shipped with the harness. */
   tickets?: TicketSettings;
+  /** Its queue classes and how many of its items may be in hand at once (WP-ADR-049). Default: the classes of the harness, no limit. */
+  queue?: QueueSettings;
 }
 
 export interface TicketSettings {

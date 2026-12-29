@@ -38,6 +38,15 @@ export async function pendingMigrations(pool: Pool): Promise<string[]> {
     .map((migration) => migration.id);
 }
 
+/**
+ * Refuses to work on a database that is behind the code, with the command that fixes it. Without
+ * this, a newer harness fails in the middle of an item, at the first table it expects and does not find.
+ */
+export async function requireCurrentSchema(pool: Pool): Promise<void> {
+  const pending = await pendingMigrations(pool);
+  if (pending.length > 0) throw new Error(`The database is behind this version of the harness (pending: ${pending.join(', ')}). Bring it up to date first: npm run harness -- db migrate`);
+}
+
 /** Applies pending migrations in order, each in its own transaction. Returns the ids applied. */
 export async function migrate(pool: Pool): Promise<string[]> {
   const client = await pool.connect();

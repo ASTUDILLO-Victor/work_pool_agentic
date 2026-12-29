@@ -21,7 +21,9 @@ import { getProject } from '../projects.ts';
 import { cancelDeployment, claimDeployment, openDeployments, reportDeployment } from '../qa/deploy-manual.ts';
 import { AdmissionError, getWorkItem, listItems, type WorkItem } from '../queue.ts';
 import { resourceOverview } from '../recovery.ts';
-import { queueDev, queueQa, RequestError } from '../submit.ts';
+import { queueClassesOf, DEFAULT_QUEUE_CLASS } from '../queue-classes.ts';
+import { changeQueueClass, queueDev, queueQa, RequestError } from '../submit.ts';
+import { itemTimings, timingStats } from '../timings.ts';
 import { draftStaleReason } from '../tickets.ts';
 import { DraftError, readTicketFolder } from '../tracker/draft.ts';
 import { TrackerError } from '../tracker/types.ts';
@@ -93,6 +95,8 @@ function itemSummary(item: WorkItem) {
     type: item.type,
     kind: approvalKind(item),
     pool: item.pool,
+    priority: `P${item.priority}`,
+    queueClass: typeof item.envelope.queue_class === 'string' ? item.envelope.queue_class : null,
     status: item.status,
     verdict: item.verdict,
     projectId: item.projectId,
@@ -171,6 +175,7 @@ async function projects(ctx: ApiContext, id?: string) {
       checks: profile.dev.checks.map((check) => [check.command, ...check.args].join(' ')),
       qa: profile.qa ? { suite: { kind: profile.qa.suite.kind, repo: profile.qa.suite.repo, ref: profile.qa.suite.ref }, environment: profile.qa.environment.resourceId, deployedBy: profile.qa.environment.manual ? 'person' : 'harness' } : null,
       tracker: profile.tracker ? { kind: profile.tracker.kind, url: profile.tracker.url, project: profile.tracker.project } : null,
+      queue: { classes: queueClassesOf(profile.queue), defaultClass: profile.queue?.defaultClass ?? DEFAULT_QUEUE_CLASS, maxConcurrent: profile.queue?.maxConcurrent ?? null },
       updatedAt: row.updated_at,
     });
   }
@@ -230,7 +235,18 @@ async function workItemDetail(ctx: ApiContext, id: string) {
     chain,
     runs: runs.rows,
     evidence: evidence.rows,
+    timings: await itemTimings(ctx.db, id),
   };
+}
+
+/** What each stage costs, per project and kind of item, over the last days (QA.txt 14.3). */
+async function timings(ctx: ApiContext, url: URL) {
+  const asked = Number(url.searchParams.get('days') ?? 30);
+  const days = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 3650) : 30;
+  const projectId = url.searchParams.get('project');
+  const queueClass = url.searchParams.get('class');
+  const since = new Date(ctx.now().getTime() - days * 86_400_000);
+  return { days, since, stages: await timingStats(ctx.db, { since, ...(projectId ? { projectId } : {}), ...(queueClass ? { queueClass } : {}) }) };
 }
 
 async function inboxView(ctx: ApiContext) {
@@ -301,14 +317,21 @@ async function act(ctx: ApiContext, resource: string, id: string | undefined, ve
       return { id, cancelled: true, qaItem: cancelled.qaItem, approvalId: cancelled.approvalId };
     }
   }
+  if (resource === 'work-items' && id !== undefined && verb === 'prioritize') {
+    const asked = text(body.class);
+    if (!asked) throw new HttpError(400, 'Changing the queue class of an item needs "class".');
+    const moved = await changeQueueClass(ctx.db, id, asked, now, ctx.actor);
+    return { id, queueClass: moved.queueClass, changed: moved.changed };
+  }
   if (resource === 'work-items' && id === undefined) {
     const projectId = text(body.project) ?? '';
     const goal = text(body.goal) ?? '';
+    const queueClass = text(body.class);
     if (body.type === 'dev') {
       const risk = text(body.risk);
-      return queueDev(ctx.db, { projectId, goal, ...(risk ? { risk } : {}), allow: textList(body.allow), deny: textList(body.deny), reopen: textList(body.reopen) }, now, ctx.actor);
+      return queueDev(ctx.db, { projectId, goal, ...(risk ? { risk } : {}), ...(queueClass ? { queueClass } : {}), allow: textList(body.allow), deny: textList(body.deny), reopen: textList(body.reopen) }, now, ctx.actor);
     }
-    if (body.type === 'qa') return queueQa(ctx.db, { projectId, goal, branch: text(body.branch) ?? '' }, now, ctx.actor);
+    if (body.type === 'qa') return queueQa(ctx.db, { projectId, goal, branch: text(body.branch) ?? '', ...(queueClass ? { queueClass } : {}) }, now, ctx.actor);
     throw new HttpError(400, 'type is "dev" (a change for an agent) or "qa" (QA of an existing branch).');
   }
   if (resource === 'workers' && id === 'stop' && verb === undefined) {
@@ -350,7 +373,7 @@ async function approvalMaterial(ctx: ApiContext, id: string, what: string): Prom
 const isAction = (resource: string | undefined, id: string | undefined, verb: string | undefined): boolean =>
   (resource === 'approvals' && id !== undefined && (verb === 'approve' || verb === 'reject')) ||
   (resource === 'deployments' && id !== undefined && ['claim', 'done', 'failed', 'cancel'].includes(verb ?? '')) ||
-  (resource === 'work-items' && id === undefined) ||
+  (resource === 'work-items' && (id === undefined ? verb === undefined : verb === 'prioritize')) ||
   (resource === 'workers' && id === 'stop' && verb === undefined);
 
 /** Answers one call of the API. Throws HttpError for what is not there or not allowed. */
@@ -382,6 +405,8 @@ export async function route(ctx: ApiContext, method: string, url: URL, body: Rec
       return id === undefined ? workers(ctx) : notFound('That address');
     case 'events':
       return id === undefined ? events(ctx, url) : notFound('That address');
+    case 'timings':
+      return id === undefined ? timings(ctx, url) : notFound('That address');
     default:
       return notFound('That address');
   }

@@ -153,6 +153,7 @@ Qué puede declarar:
   - `buildSecrets` nombra los secretos de la construcción.
 - **`tracker`:** el gestor de incidencias (WP-ADR-031). Si el archivo no lo declara, se conserva el que haya puesto una persona con `project tracker`.
 - **`tickets`:** `{ "template": "<archivo>" }`, la plantilla con la que el proyecto escribe sus tickets (WP-ADR-046).
+- **`queue`:** `{ "classes": { "<nombre>": "P0".."P3" }, "defaultClass": "<nombre>", "maxConcurrent": <n> }`, las clases de cola del proyecto y cuántos de sus items pueden estar en manos de workers a la vez (WP-ADR-049). Todo es opcional.
 
 Reglas del archivo:
 
@@ -385,6 +386,60 @@ Límites conocidos:
 - Un borrador lista hasta 20 pruebas con su mensaje; de las demás dice cuántas son y remite a la salida adjunta.
 - Cuando una prueba con ticket vuelve a fallar, el Harness no consulta si el ticket sigue abierto: eso lo muestra `ticket status`.
 
+## Clases de cola y tiempos por etapa (WP-ADR-049)
+
+Un worker toma siempre lo de mayor prioridad y, dentro de ella, lo más antiguo. La prioridad sale de la **clase de cola** con la que se encola el trabajo:
+
+| Clase | Prioridad | Para qué |
+|---|---|---|
+| `hotfix` | P0 | Correcciones críticas |
+| `merge-request` | P1 | La validación de un cambio. Es la clase de lo que se encola sin decir cuál |
+| `smoke` | P1 | Comprobaciones rápidas |
+| `regression` | P2 | Regresión ampliada |
+| `performance` | P2 | Pruebas de rendimiento |
+| `nightly` | P3 | Pruebas programadas |
+| `maintenance` | P3 | Mantenimiento de la automatización |
+
+```
+npm run harness -- submit dev --project <id> --goal "<texto>" --class hotfix
+npm run harness -- submit qa  --project <id> --branch <rama> --goal "<texto>" --class nightly
+npm run harness -- prioritize <id> --class hotfix
+```
+
+- **La clase viaja con el trabajo.** La revisión, el QA y la aprobación que salen de un item heredan su clase: un hotfix va adelante en toda su cadena, no solo en su primer paso.
+- **Se puede cambiar.** `prioritize` mueve un item y lo que salió de él que siga abierto. Lo que un worker ya tiene en manos sigue; lo que entregue después sale con la clase nueva.
+- **Cada proyecto define las suyas.** El bloque `queue.classes` del perfil agrega clases o cambia la prioridad de las de arriba, y `queue.defaultClass` dice cuál se usa cuando no se indica ninguna. Una clase desconocida se rechaza con la lista de las que existen.
+- **Nada interrumpe una corrida.** Un ambiente de QA lo usa un solo item a la vez, así que una prueba de rendimiento espera su turno y lo tiene en exclusiva; una clase más alta pasa adelante en la cola, no encima de lo que está corriendo.
+- **Tope por proyecto.** `queue.maxConcurrent` limita cuántos items de un proyecto pueden estar en manos de workers a la vez, para que uno no se quede con todos. Cuando está lleno, los workers toman lo del proyecto siguiente. El tope de la máquina es la cantidad de workers que se levantan (`worker start --count N`).
+
+### Tiempos
+
+```
+npm run harness -- times [--project <id>] [--days 30] [--class <nombre>]
+```
+
+El Harness mide cada etapa y la guarda por item e intento. `times` muestra, por proyecto y tipo de item, cuántas veces corrió cada una, la mediana, el percentil 95, la más larga y la suma: dónde se van las horas.
+
+| Etapa | Qué mide |
+|---|---|
+| `queue_wait` | Desde que el item entró a la cola hasta que un worker lo tomó. Incluye la espera por un ambiente ocupado o por el tope del proyecto |
+| `lease_acquisition` | Desde que lo tomó hasta tener reservado el ambiente |
+| `deployment` | El despliegue del commit a probar. Si lo hace una persona, desde que se le pidió hasta que lo informó |
+| `environment_readiness` | Comprobar que el ambiente responde y corre la versión pedida |
+| `test_checkout` | Preparar la suite: bajarla en su versión fijada e instalar lo que necesita |
+| `test_execution` | La corrida de las pruebas |
+| `evidence_collection` | Reunir los registros y escribir la evidencia con su manifiesto |
+| `failure_analysis` | La lectura de los fallos por el QA Lead. Solo cuando hubo algo que leer |
+| `restore` | Volver el ambiente a su baseline y comprobarlo |
+| `decision_wait` | Lo que una aprobación esperó en la bandeja hasta que una persona decidió |
+| `total` | El turno completo del worker sobre el item |
+
+Los mismos números están en la pantalla (vista Actividad, y el detalle de cada item) y en la API (`GET /api/v1/timings`). Medir nunca cambia un resultado: si un tiempo no se puede guardar, el item sigue y queda una línea en el registro del worker.
+
+### Base atrasada
+
+Una versión nueva del Harness puede traer cambios en la base. Todo comando que la usa se niega a trabajar si está atrasada y dice cómo ponerla al día: `npm run harness -- db migrate`. Así no falla a mitad de un item.
+
 ## Pantalla y API del Harness (WP-ADR-047 y 048)
 
 ```
@@ -398,9 +453,9 @@ Abre en `http://127.0.0.1:45800/` la pantalla del Harness, y debajo de ella su A
 | Vista | Qué muestra | Qué se hace desde ella |
 |---|---|---|
 | Escritorio | Lo que espera la decisión de una persona: cambios, especificaciones, cambios a la suite, entregas y tickets, y los despliegues que le tocan a un operador | Aprobar, rechazar, leer el diff o el borrador, ver la cadena que llevó hasta ahí; tomar un despliegue, informar que se hizo o que falló, cancelarlo |
-| El pool | Los items abiertos, o todos, con su estado, y el trabajo que ningún worker vivo puede tomar | Encolar un cambio para un agente, o el QA de una rama |
+| El pool | Los items abiertos, o todos, con su clase de cola y su estado, y el trabajo que ningún worker vivo puede tomar | Encolar un cambio para un agente, o el QA de una rama, con su clase de cola |
 | Ambientes | Cada ambiente de QA: estado, baseline, qué está desplegado, quién lo tiene y por qué está en cuarentena | Abrir su historial de despliegues y reservas |
-| Actividad | Los últimos eventos del registro | Abrir el item de cada uno |
+| Actividad | Los últimos eventos del registro, y cuánto tarda cada etapa en los últimos 30 días | Abrir el item de cada uno: su cadena, sus corridas, su evidencia, sus tiempos, y pasarlo a otra clase de cola |
 
 A la derecha queda siempre "el taller": los workers en marcha (con un enlace para pedirles que paren), los ambientes y lo último que pasó. La pantalla se actualiza sola cada cinco segundos, y no redibuja lo que la persona está escribiendo.
 
@@ -426,12 +481,13 @@ Lo mismo que hace la línea de comandos, en JSON, para la pantalla y para lo que
 | `GET /api/v1/projects` y `/projects/<id>` | Los proyectos registrados: repositorio, rama base, checks, QA y gestor |
 | `GET /api/v1/environments` y `/environments/<id>` | Estado, baseline, quién lo tiene reservado y por qué está en cuarentena; con el id, sus despliegues y reservas |
 | `GET /api/v1/work-items` | Items, del más nuevo al más viejo. Filtros: `project`, `status`, `type`, `pool` (varios con coma) y `limit` |
-| `GET /api/v1/work-items/<id>` | El item, su cadena completa, su resultado, sus corridas y su evidencia |
+| `GET /api/v1/work-items/<id>` | El item, su cadena completa, su resultado, sus corridas, su evidencia y cuánto tardó cada etapa |
 | `GET /api/v1/inbox` | Aprobaciones pendientes, con su tipo (cambio, spec, suite, entrega o ticket), y despliegues que esperan a un operador |
 | `GET /api/v1/workers` | Los workers con su estado y sus capacidades |
 | `GET /api/v1/events` | Los últimos eventos, o los posteriores a `after=<seq>` |
 | `GET /api/v1/approvals/<id>/diff` | El diff del cambio que se pide aprobar, y si la rama se movió desde entonces |
 | `GET /api/v1/approvals/<id>/draft` | El borrador del ticket como se lee ahora, sus adjuntos, y si cambió desde que se propuso |
+| `GET /api/v1/timings` | Cuánto tarda cada etapa, por proyecto y tipo de item. Filtros: `project`, `class` y `days` (30 si no se indica) |
 
 Las acciones son `POST` con cuerpo JSON, y siguen las mismas reglas que sus comandos:
 
@@ -442,7 +498,8 @@ Las acciones son `POST` con cuerpo JSON, y siguen las mismas reglas que sus coma
 | `POST /api/v1/deployments/<id>/claim` | `{}` | `deploy claim` |
 | `POST /api/v1/deployments/<id>/done` y `/failed` | `{ "commit"?, "note"?, "log"? }` | `deploy done` y `deploy failed` |
 | `POST /api/v1/deployments/<id>/cancel` | `{ "note" }` | `deploy cancel` |
-| `POST /api/v1/work-items` | `{ "type": "dev", "project", "goal", "risk"? }` o `{ "type": "qa", "project", "branch", "goal" }` | `submit dev` y `submit qa` |
+| `POST /api/v1/work-items` | `{ "type": "dev", "project", "goal", "risk"?, "class"? }` o `{ "type": "qa", "project", "branch", "goal", "class"? }` | `submit dev` y `submit qa` |
+| `POST /api/v1/work-items/<id>/prioritize` | `{ "class" }` | `prioritize` |
 | `POST /api/v1/workers/stop` | `{ "id"? }` | `worker stop` |
 
 Una aprobación cuyo contenido cambió responde 409; un pedido mal armado, 400; un gestor de incidencias que no responde, 502.
@@ -588,7 +645,9 @@ src/qa/                          adaptadores de despliegue (Compose y manual) y 
 src/approvals.ts                 aprobación atada al hash
 src/api/server.ts                API HTTP local y archivos de la pantalla (WP-ADR-047 y 048)
 web/                             la pantalla: una página, sus estilos, su comportamiento y sus textos
-src/submit.ts                    encolar un cambio o un QA, para la línea de comandos y la API
+src/submit.ts                    encolar un cambio o un QA y cambiar su clase de cola, para la línea de comandos y la API
+src/queue-classes.ts             clases de cola y su prioridad, las del Harness y las de cada proyecto (WP-ADR-049)
+src/timings.ts                   cuánto tarda cada etapa: registro y estadísticas (WP-ADR-049)
 src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del ticket y su propuesta (WP-ADR-031)
 templates/tickets/               la plantilla de ticket que se usa cuando un proyecto no declara la suya (WP-ADR-046)
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos

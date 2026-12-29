@@ -2,6 +2,7 @@
 import type { Pool, Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import { acquireLease, recoverLease, LeaseStateError, StaleFencingTokenError, type Lease } from './leases.ts';
+import { recordTiming } from './timings.ts';
 
 export const WORK_ITEM_TYPES = ['spec', 'dev', 'review', 'qa', 'deploy_request', 'approval', 'rework', 'maintenance', 'delivery'] as const;
 export type WorkItemType = (typeof WORK_ITEM_TYPES)[number];
@@ -34,6 +35,8 @@ export interface WorkItemEnvelope {
   project_id: string;
   risk: Risk;
   priority?: 'P0' | 'P1' | 'P2' | 'P3';
+  /** The queue class the work was queued under (WP-ADR-049); the items handed off from it inherit it. */
+  queue_class?: string;
   idempotency_key: string;
   goal: string;
   inputs: unknown[];
@@ -143,6 +146,20 @@ export function admissionProblems(envelope: Partial<WorkItemEnvelope>): string[]
 }
 
 const PRIORITY: Record<string, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
+const PRIORITY_NAMES = ['P0', 'P1', 'P2', 'P3'] as const;
+
+/**
+ * An item handed off from another keeps the queue class of the work it comes from (WP-ADR-049): the
+ * review, the QA and the approval of a hotfix move ahead with it, not only its first item. An item
+ * that names its own class keeps it.
+ */
+async function withQueueClassOfParent(db: Queryable, envelope: WorkItemEnvelope): Promise<WorkItemEnvelope> {
+  if (typeof envelope.queue_class === 'string' || !envelope.parent_id) return envelope;
+  const { rows } = await db.query<{ priority: number; queue_class: string | null }>("SELECT priority, envelope->>'queue_class' AS queue_class FROM work_items WHERE id = $1", [envelope.parent_id]);
+  const parent = rows[0];
+  if (!parent) return envelope;
+  return { ...envelope, priority: PRIORITY_NAMES[parent.priority] ?? 'P1', ...(parent.queue_class ? { queue_class: parent.queue_class } : {}) };
+}
 
 /** Admits a work item. Submitting the same idempotency key again returns the existing item. */
 export async function submit(db: Queryable, envelope: WorkItemEnvelope, now: Date, actor: Actor = SYSTEM): Promise<{ id: string; created: boolean }> {
@@ -150,6 +167,7 @@ export async function submit(db: Queryable, envelope: WorkItemEnvelope, now: Dat
   if (problems.length > 0) throw new AdmissionError(problems);
 
   return tx(db, async (client) => {
+    const stored = await withQueueClassOfParent(client, envelope);
     const inserted = await client.query<{ id: string }>(
       `INSERT INTO work_items (id, type, pool, project_id, risk, priority, requires, idempotency_key, envelope,
                                parent_id, resource_id, created_at, updated_at)
@@ -162,10 +180,10 @@ export async function submit(db: Queryable, envelope: WorkItemEnvelope, now: Dat
         envelope.pool,
         envelope.project_id,
         envelope.risk,
-        PRIORITY[envelope.priority ?? 'P1'],
+        PRIORITY[stored.priority ?? 'P1'],
         envelope.requires ?? [],
         envelope.idempotency_key,
-        envelope,
+        stored,
         envelope.parent_id ?? null,
         envelope.resource_id ?? null,
         now,
@@ -260,13 +278,18 @@ export interface ClaimOptions {
  * already held for this very item (a QA item back from a manual deployment, WP-ADR-033).
  * Highest priority first, then oldest. SKIP LOCKED lets many workers claim at once without
  * waiting on each other or taking the same item.
+ *
+ * A project may cap how many of its items are in hand at once (`queue.maxConcurrent`, WP-ADR-049):
+ * when it is full, its items are passed over and the next project's are taken.
  */
 export async function claimNext(pool: Pool, options: ClaimOptions): Promise<{ item: WorkItem; lease: Lease } | null> {
   const actor: Actor = { kind: 'system', id: options.workerId };
   return tx(pool, async (client) => {
-    const candidate = await client.query<WorkItemRow>(
-      `SELECT w.* FROM work_items w
+    const candidate = (full: string[]) => client.query<WorkItemRow & { cap: number | null }>(
+      `SELECT w.*, (p.profile->'queue'->>'maxConcurrent')::int AS cap FROM work_items w
+       LEFT JOIN projects p ON p.id = w.project_id
        WHERE w.status = 'queued' AND w.pool = ANY($1::text[]) AND w.requires <@ $2::text[]
+         AND w.project_id <> ALL($3::text[])
          AND (w.resource_id IS NULL OR EXISTS (
                SELECT 1 FROM resources r
                WHERE r.id = w.resource_id AND r.status = 'AVAILABLE'
@@ -277,10 +300,20 @@ export async function claimNext(pool: Pool, options: ClaimOptions): Promise<{ it
        ORDER BY w.priority, w.created_at, w.id
        FOR UPDATE OF w SKIP LOCKED
        LIMIT 1`,
-      [options.pools, options.capabilities],
+      [options.pools, options.capabilities, full],
     );
-    const row = candidate.rows[0];
-    if (!row) return null;
+    const full: string[] = [];
+    let row: (WorkItemRow & { cap: number | null }) | undefined;
+    for (;;) {
+      row = (await candidate(full)).rows[0];
+      if (!row) return null;
+      if (row.cap === null) break;
+      // One claim at a time for a capped project: two workers cannot both take its last free place.
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`claim:${row.project_id}`]);
+      const inHand = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM work_items WHERE project_id = $1 AND status IN ('leased', 'running')", [row.project_id]);
+      if (inHand.rows[0]!.n < row.cap) break;
+      full.push(row.project_id);
+    }
 
     const lease = await acquireLease(client, {
       kind: 'work',
@@ -299,6 +332,8 @@ export async function claimNext(pool: Pool, options: ClaimOptions): Promise<{ it
     );
     const item = toWorkItem(updated.rows[0]!);
     emit(client, { type: 'work_item.claimed', actor, occurredAt: options.now, projectId: item.projectId, workItemId: item.id, leaseId: lease.leaseId, payload: { attempt: item.attempts, fencingToken: lease.fencingToken } });
+    // How long it waited for a worker, an environment or a free place: since it last entered the queue.
+    await recordTiming(client, item, 'queue_wait', row.updated_at, options.now);
     return { item, lease };
   });
 }
@@ -371,6 +406,8 @@ export async function closeHumanItem(db: Queryable, itemId: string, completion: 
     if (!rows[0]) throw new LeaseStateError(`Work item ${itemId} is not waiting for a person.`);
     const item = toWorkItem(rows[0]);
     emit(client, { type: 'work_item.completed', actor, occurredAt: now, projectId: item.projectId, workItemId: itemId, payload: { status: completion.status, verdict: completion.verdict, ...completion.details } });
+    // How long it sat in the inbox: the part of the cycle that is a person's, not a machine's.
+    await recordTiming(client, { ...item, attempts: Math.max(1, item.attempts) }, 'decision_wait', item.createdAt, now);
     return item;
   });
 }

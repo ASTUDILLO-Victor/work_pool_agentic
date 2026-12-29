@@ -107,6 +107,17 @@ function ago(iso) {
   return t('time.days', { n: Math.floor(minutes / (60 * 24)) });
 }
 
+/** Seconds as a person reads them: 42 s, 3 min 05 s, 1 h 12 min. */
+function span(seconds) {
+  const whole = Math.round(seconds);
+  if (whole < 60) return seconds > 0 && seconds < 10 && whole !== seconds ? `${seconds.toFixed(1)} s` : `${whole} s`;
+  if (whole < 3600) return `${Math.floor(whole / 60)} min ${String(whole % 60).padStart(2, '0')} s`;
+  return `${Math.floor(whole / 3600)} h ${String(Math.floor((whole % 3600) / 60)).padStart(2, '0')} min`;
+}
+
+/** The queue class of an item as it reads in a list: its name and priority, or the priority alone. */
+const classWord = (item) => (item.queueClass ? `${item.queueClass} ${item.priority}` : item.priority);
+
 const clock = (iso) => new Date(iso).toLocaleString(state.lang, { dateStyle: 'short', timeStyle: 'short' });
 
 /** The tone of a status: it picks the mark next to the word, so colour is never the only signal. */
@@ -206,7 +217,7 @@ async function open(token, keep) {
 /** True while the person is in the middle of something a redraw would wipe out. */
 function busy() {
   const active = document.activeElement;
-  if (document.querySelector('.confirm')) return true;
+  if (document.querySelector('main .confirm')) return true;
   if (active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) && active.closest('main')) return true;
   return [...document.querySelectorAll('main textarea, main input[type="text"]')].some((field) => field.value.trim() !== '');
 }
@@ -457,6 +468,14 @@ function queueForm() {
   const branchField = h('div', { class: 'field', hidden: true }, h('label', { for: 'queue-branch' }, t('pool.branch')), branch);
   const risk = h('select', { id: 'queue-risk', name: 'risk' }, h('option', { value: '' }, t('pool.risk.default')), ['R0', 'R1', 'R2', 'R3'].map((level) => h('option', { value: level }, level)));
   const riskField = h('div', { class: 'field' }, h('label', { for: 'queue-risk' }, t('pool.risk')), risk);
+  const queueClass = h('select', { id: 'queue-class', name: 'class' });
+  const classesOf = () => {
+    const chosen = state.projects.find((entry) => entry.id === project.value);
+    const classes = chosen?.queue?.classes ?? [];
+    fill(queueClass, classes.map((entry) => h('option', { value: entry.name }, `${entry.name} (${entry.priority})`)));
+    if (chosen?.queue?.defaultClass) queueClass.value = chosen.queue.defaultClass;
+  };
+  project.addEventListener('change', classesOf);
   const goalLabel = h('label', { for: 'queue-goal' }, t('pool.goal.dev'));
   const submit = h('button', { type: 'submit', class: 'primary' }, t('pool.submit.dev'));
   const sync = () => {
@@ -469,6 +488,7 @@ function queueForm() {
     goalLabel.textContent = t(qa ? 'pool.goal.qa' : 'pool.goal.dev');
     submit.textContent = t(qa ? 'pool.submit.qa' : 'pool.submit.dev');
     submit.disabled = usable.length === 0;
+    classesOf();
   };
   type.addEventListener('change', sync);
   const form = h('form', { class: 'panel queue-form' },
@@ -478,6 +498,7 @@ function queueForm() {
       h('div', { class: 'field' }, h('label', { for: 'queue-project' }, t('pool.project')), project),
       branchField,
       riskField,
+      h('div', { class: 'field' }, h('label', { for: 'queue-class' }, t('pool.class')), queueClass),
     ),
     h('div', { class: 'field' }, goalLabel, h('textarea', { id: 'queue-goal', name: 'goal', required: true })),
     h('div', { class: 'actions' }, submit),
@@ -491,7 +512,7 @@ function queueForm() {
     done.hidden = true;
     try {
       const qa = type.value === 'qa';
-      const queued = await api('/work-items', { type: type.value, project: project.value, goal: form.elements.goal.value, ...(qa ? { branch: branch.value } : risk.value ? { risk: risk.value } : {}) });
+      const queued = await api('/work-items', { type: type.value, project: project.value, goal: form.elements.goal.value, ...(queueClass.value ? { class: queueClass.value } : {}), ...(qa ? { branch: branch.value } : risk.value ? { risk: risk.value } : {}) });
       form.elements.goal.value = '';
       branch.value = '';
       done.textContent = t(queued.created === false ? 'pool.already' : 'pool.queued', { id: queued.id });
@@ -510,11 +531,12 @@ function queueForm() {
 
 function itemsTable(items) {
   return h('div', { class: 'table-wrap' }, h('table', {},
-    h('thead', {}, h('tr', {}, ['col.item', 'col.what', 'col.project', 'col.status', 'col.updated'].map((key) => h('th', { scope: 'col' }, t(key))))),
+    h('thead', {}, h('tr', {}, ['col.item', 'col.what', 'col.project', 'col.class', 'col.status', 'col.updated'].map((key) => h('th', { scope: 'col' }, t(key))))),
     h('tbody', {}, items.map((item) => h('tr', {},
       h('td', { class: 'nowrap' }, itemLink(item.id)),
       h('td', {}, h('strong', {}, item.type === 'approval' ? t(`kind.${item.kind}`) : item.type), ` ${item.goal ?? ''}`),
       h('td', { class: 'nowrap' }, item.projectId),
+      h('td', { class: 'nowrap' }, classWord(item)),
       h('td', {}, statusWord(item)),
       h('td', { class: 'nowrap' }, ago(item.updatedAt)),
     ))),
@@ -624,9 +646,34 @@ function eventsTable(events) {
   ));
 }
 
+/** One table per project and kind of item: how many times each stage ran, and how long it takes. */
+function timesTables(stages) {
+  const groups = new Map();
+  for (const row of stages) {
+    const key = t('times.of', { project: row.projectId, type: row.itemType });
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  return [...groups].map(([title, rows]) => h('div', { class: 'table-wrap' }, h('table', { class: 'times' }, h('caption', {}, title),
+    h('thead', {}, h('tr', {}, ['col.stage', 'col.times', 'col.median', 'col.p95', 'col.longest', 'col.total'].map((key, index) => h('th', { scope: 'col', class: index > 0 ? 'number' : null }, t(key))))),
+    h('tbody', {}, rows.map((row) => h('tr', {},
+      h('td', {}, t(`stage.${row.stage}`)),
+      h('td', { class: 'number' }, row.runs),
+      h('td', { class: 'number' }, span(row.median)),
+      h('td', { class: 'number' }, span(row.p95)),
+      h('td', { class: 'number' }, span(row.max)),
+      h('td', { class: 'number' }, span(row.total)),
+    ))),
+  )));
+}
+
 async function renderActivity(main) {
-  const events = await api('/events?limit=150');
-  fill(main, h('h2', {}, t('activity.title')), events.length > 0 ? eventsTable(events) : h('p', { class: 'empty' }, t('activity.empty')));
+  const [events, times] = await Promise.all([api('/events?limit=150'), api('/timings?days=30')]);
+  fill(main,
+    h('h2', {}, t('activity.title')),
+    events.length > 0 ? eventsTable(events) : h('p', { class: 'empty' }, t('activity.empty')),
+    h('h2', { class: 'second' }, t('times.title', { days: times.days })),
+    times.stages.length > 0 ? timesTables(times.stages) : h('p', { class: 'empty' }, t('times.empty')),
+  );
 }
 
 async function renderFloor() {
@@ -691,10 +738,55 @@ async function openItem(id, opener) {
       item.runs.length === 0 ? h('p', {}, t('detail.none')) : h('ul', {}, item.runs.map((run) => h('li', {}, t('detail.run', { role: run.role ?? item.type, status: run.status, seconds: Math.round((run.durationMs ?? 0) / 1000), cost: Number(run.costUsd ?? 0).toFixed(2) })))),
       h('h3', {}, t('detail.evidence')),
       item.evidence.length === 0 ? h('p', {}, t('detail.none')) : h('ul', {}, item.evidence.map((entry) => h('li', {}, code(entry.path), ` ${entry.kind}`))),
+      h('h3', {}, t('detail.times')),
+      (item.timings ?? []).length === 0 ? h('p', {}, t('detail.none')) : h('dl', { class: 'facts' }, item.timings.map((timing) => [
+        h('dt', {}, t(`stage.${timing.stage}`), timing.attempt > 1 ? `, ${t('detail.attempt', { n: timing.attempt })}` : ''),
+        h('dd', {}, span(timing.seconds)),
+      ])),
+      h('h3', {}, t('detail.class')),
+      h('p', {}, item.queueClass ? `${item.queueClass} (${item.priority})` : t('detail.class.none', { priority: item.priority })),
+      state.canAct && OPEN_STATUSES.includes(item.status) ? classChanger(item, opener) : null,
     ], opener);
   } catch (error) {
     openDrawer(id, h('p', { class: 'problem', role: 'alert' }, t('error.generic', { message: error.message })), opener);
   }
+}
+
+/** Moves an open item, and what came from it, to another queue class. It says what that does before the button. */
+function classChanger(item, opener) {
+  const select = h('select', { id: 'class-change', name: 'class' });
+  const problem = h('p', { class: 'problem', role: 'alert', hidden: true });
+  const submit = h('button', { type: 'submit', class: 'plain', disabled: true }, t('detail.class.change'));
+  const form = h('form', { class: 'panel' },
+    h('p', {}, t('detail.class.says')),
+    h('div', { class: 'field' }, h('label', { for: 'class-change' }, t('pool.class')), select),
+    h('div', { class: 'actions' }, submit),
+    problem,
+  );
+  const failed = (error) => {
+    problem.textContent = t('error.generic', { message: error.message });
+    problem.hidden = false;
+  };
+  api(`/projects/${encodeURIComponent(item.projectId)}`).then((project) => {
+    fill(select, project.queue.classes.map((entry) => h('option', { value: entry.name }, `${entry.name} (${entry.priority})`)));
+    select.value = item.queueClass ?? project.queue.defaultClass;
+    submit.disabled = false;
+  }).catch(failed);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    problem.hidden = true;
+    try {
+      const moved = await api(`/work-items/${encodeURIComponent(item.id)}/prioritize`, { class: select.value });
+      announce(t('detail.class.changed', { name: moved.queueClass.name, priority: moved.queueClass.priority, count: moved.changed.length }));
+      await openItem(item.id, opener);
+      refresh(true);
+    } catch (error) {
+      failed(error);
+      submit.disabled = false;
+    }
+  });
+  return form;
 }
 
 function diffLines(diff) {
