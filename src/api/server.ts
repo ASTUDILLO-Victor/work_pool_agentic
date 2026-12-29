@@ -1,6 +1,7 @@
-// The harness's own HTTP API (WP-ADR-047; QA.txt v1.1 section 6): what the command line shows, as
-// JSON, for the web screen and for whatever else a person runs on this machine. This first part only
-// reads. It never trusts where a request comes from:
+// The harness's own HTTP API (WP-ADR-047; QA.txt v1.1 section 6): what the command line shows and
+// does, as JSON, for the web screen and for whatever else a person runs on this machine. GET reads;
+// POST does what the person asks (decide an approval, report a deployment, queue work, stop workers)
+// through the same functions as the command line. It never trusts where a request comes from:
 //   - it listens on the loopback interface only;
 //   - every call needs the token of this installation, in the Authorization header;
 //   - a Host that is not this machine is refused (a page elsewhere cannot rebind a name to it);
@@ -9,21 +10,32 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { inbox } from '../approvals.ts';
+import { decideApproval, inbox, StaleApprovalError, staleReason } from '../approvals.ts';
+import { REPO_ROOT } from '../config.ts';
 import type { Pool } from '../db/pool.ts';
+import type { Actor } from '../events.ts';
+import { diffText } from '../git.ts';
 import { deliveryOf, deploymentAskOf, specTaskOf, suiteOverrideOf, ticketOf, type Subject } from '../handlers/followups.ts';
-import { toLease, type Lease } from '../leases.ts';
+import { LeaseStateError, toLease, type Lease } from '../leases.ts';
 import { getProject } from '../projects.ts';
-import { openDeployments } from '../qa/deploy-manual.ts';
-import { getWorkItem, listItems, type WorkItem } from '../queue.ts';
+import { cancelDeployment, claimDeployment, openDeployments, reportDeployment } from '../qa/deploy-manual.ts';
+import { AdmissionError, getWorkItem, listItems, type WorkItem } from '../queue.ts';
 import { resourceOverview } from '../recovery.ts';
-import { listWorkers, uncoveredRequirements, workerState } from '../workers.ts';
+import { queueDev, queueQa, RequestError } from '../submit.ts';
+import { draftStaleReason } from '../tickets.ts';
+import { DraftError, readTicketFolder } from '../tracker/draft.ts';
+import { TrackerError } from '../tracker/types.ts';
+import { listWorkers, requestStop, uncoveredRequirements, workerState } from '../workers.ts';
 
 export interface ApiContext {
   db: Pool;
   dataDir: string;
   /** The secret a caller proves it holds. Never logged, never part of a URL. */
   token: string;
+  /** Who acts through the API: the person at this machine, named as acting from the web. */
+  actor: Actor;
+  /** Only show: every action is refused, and the screen offers none (a wall monitor, a preview). */
+  readOnly?: boolean;
   now: () => Date;
 }
 
@@ -59,7 +71,7 @@ export function refusal(request: { method?: string | undefined; headers: http.In
   if (!hosts.has(String(request.headers.host ?? '').toLowerCase())) return { status: 403, error: 'This server only answers to this machine by its own address.' };
   const origin = request.headers.origin;
   if (origin !== undefined && !hosts.has(String(origin).toLowerCase().replace(/^http:\/\//, ''))) return { status: 403, error: 'Requests from another site are refused.' };
-  if (request.method !== 'GET') return { status: 405, error: 'Only GET is supported.', allow: 'GET' };
+  if (request.method !== 'GET' && request.method !== 'POST') return { status: 405, error: 'Only GET and POST are supported.', allow: 'GET, POST' };
   const authorization = String(request.headers.authorization ?? '');
   const given = /^Bearer (.+)$/.exec(authorization)?.[1];
   if (!given || !sameToken(given, token)) return { status: 401, error: 'A valid token is required: Authorization: Bearer <token>.' };
@@ -134,6 +146,8 @@ async function summary(ctx: ApiContext) {
   const uncovered = await uncoveredRequirements(ctx.db, now);
   return {
     now,
+    /** False when the server only shows: the screen then offers no action. */
+    canAct: ctx.readOnly !== true,
     items: Object.fromEntries(byStatus.rows.map((row) => [row.status, row.n])),
     inbox: { approvals: (await inbox(ctx.db)).length, deployments: (await openDeployments(ctx.db)).length },
     workers: { alive: workers.filter((worker) => workerState(worker, now) === 'alive').length, total: workers.length },
@@ -245,11 +259,112 @@ async function events(ctx: ApiContext, url: URL) {
   return rows.map((row) => ({ seq: row.seq, type: row.type, at: row.occurred_at, projectId: row.project_id, workItemId: row.work_item_id, resourceId: row.resource_id, actor: { kind: row.actor_kind, id: row.actor_id }, payload: row.payload }));
 }
 
-/** Answers one read of the API. Throws HttpError for what is not there. */
-export async function route(ctx: ApiContext, url: URL): Promise<unknown> {
+const text = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined);
+const textList = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '') : []);
+
+/**
+ * What a person does from the screen (the owner's decision of 2026-12-29): the same functions the
+ * command line calls, with the same rules. An approval still covers exactly what was reviewed.
+ */
+async function act(ctx: ApiContext, resource: string, id: string | undefined, verb: string | undefined, body: Record<string, unknown>): Promise<unknown> {
+  const now = ctx.now();
+  const note = text(body.note);
+  if (resource === 'approvals' && id && (verb === 'approve' || verb === 'reject')) {
+    if (verb === 'reject' && !note) throw new HttpError(400, 'Rejecting needs a note with the reason.');
+    const result = await decideApproval(ctx.db, id, verb === 'approve' ? 'approved' : 'rejected', ctx.actor, note, now, { revise: body.revise === true });
+    return {
+      id,
+      decision: verb === 'approve' ? 'approved' : 'rejected',
+      subjectHash: result.subjectHash,
+      // The harness neither merges nor pushes: these are for the person to run.
+      mergeCommand: result.mergeCommand,
+      push: result.push?.line ?? null,
+      queued: result.queued,
+      notices: result.notices,
+      issue: result.issue ? { id: result.issue.issue.id, url: result.issue.issue.url, status: result.issue.issue.status, created: result.issue.created } : null,
+    };
+  }
+  if (resource === 'deployments' && id && verb) {
+    const operator = ctx.actor.id;
+    if (verb === 'claim') {
+      const claim = await claimDeployment(ctx.db, id, operator, now, ctx.actor);
+      return claim.claimed ? { id, claimed: true, resourceId: claim.ask.resource_id, until: claim.until, steps: claim.steps } : { id, claimed: false, reason: claim.reason };
+    }
+    if (verb === 'done' || verb === 'failed') {
+      const commit = text(body.commit);
+      const log = text(body.log);
+      const result = await reportDeployment(ctx.db, id, { operator, outcome: verb === 'done' ? 'deployed' : 'failed', ...(commit ? { commit } : {}), ...(note ? { note } : {}), ...(log ? { log } : {}) }, now, ctx.actor);
+      return { id, ok: result.ok, status: result.request.status, verdict: result.request.verdict, ready: result.verification.ready, reportedCommit: result.verification.reportedCommit, level: result.verification.level, needs: result.ask.minimum, next: result.next };
+    }
+    if (verb === 'cancel') {
+      const cancelled = await cancelDeployment(ctx.db, id, note ?? '', now, ctx.actor);
+      return { id, cancelled: true, qaItem: cancelled.qaItem, approvalId: cancelled.approvalId };
+    }
+  }
+  if (resource === 'work-items' && id === undefined) {
+    const projectId = text(body.project) ?? '';
+    const goal = text(body.goal) ?? '';
+    if (body.type === 'dev') {
+      const risk = text(body.risk);
+      return queueDev(ctx.db, { projectId, goal, ...(risk ? { risk } : {}), allow: textList(body.allow), deny: textList(body.deny), reopen: textList(body.reopen) }, now, ctx.actor);
+    }
+    if (body.type === 'qa') return queueQa(ctx.db, { projectId, goal, branch: text(body.branch) ?? '' }, now, ctx.actor);
+    throw new HttpError(400, 'type is "dev" (a change for an agent) or "qa" (QA of an existing branch).');
+  }
+  if (resource === 'workers' && id === 'stop' && verb === undefined) {
+    return { asked: await requestStop(ctx.db, now, text(body.id)) };
+  }
+  return notFound('That address');
+}
+
+const MAX_DIFF_CHARS = 300_000;
+
+/** What a person reads before deciding: the draft of a ticket as it is now, or the diff of a change. */
+async function approvalMaterial(ctx: ApiContext, id: string, what: string): Promise<unknown> {
+  const item = await getWorkItem(ctx.db, id);
+  if (!item || item.type !== 'approval') return notFound(`Approval ${id}`);
+  if (what === 'draft') {
+    const ticket = ticketOf(item);
+    if (!ticket) return notFound(`A ticket draft for ${id}`);
+    const stale = draftStaleReason(ticket);
+    try {
+      const folder = readTicketFolder(ticket.dir);
+      return { id, subject: folder.draft.subject, priority: folder.draft.priority, description: folder.draft.description, attachments: folder.attachments.map((entry) => ({ name: entry.filename, sizeBytes: entry.sizeBytes })), file: path.join(ticket.dir, 'draft.md'), proposedSha256: ticket.draft_sha256, currentSha256: folder.hash, stale };
+    } catch (error) {
+      return { id, subject: ticket.subject, priority: ticket.priority, description: null, attachments: [], file: path.join(ticket.dir, 'draft.md'), proposedSha256: ticket.draft_sha256, currentSha256: null, stale: (error as Error).message };
+    }
+  }
+  const subject = (item.envelope.subject ?? null) as Subject | null;
+  if (!subject) return notFound(`A diff for ${id}`);
+  const stale = staleReason(subject);
+  let diff = '';
+  try {
+    diff = diffText(subject.repo, subject.base, subject.commit);
+  } catch (error) {
+    return { id, branch: subject.branch, base: subject.base, commit: subject.commit, diff: null, truncated: false, stale: stale ?? (error as Error).message };
+  }
+  return { id, branch: subject.branch, base: subject.base, commit: subject.commit, diff: diff.slice(0, MAX_DIFF_CHARS), truncated: diff.length > MAX_DIFF_CHARS, stale };
+}
+
+/** The addresses that take a POST: everything else only reads. */
+const isAction = (resource: string | undefined, id: string | undefined, verb: string | undefined): boolean =>
+  (resource === 'approvals' && id !== undefined && (verb === 'approve' || verb === 'reject')) ||
+  (resource === 'deployments' && id !== undefined && ['claim', 'done', 'failed', 'cancel'].includes(verb ?? '')) ||
+  (resource === 'work-items' && id === undefined) ||
+  (resource === 'workers' && id === 'stop' && verb === undefined);
+
+/** Answers one call of the API. Throws HttpError for what is not there or not allowed. */
+export async function route(ctx: ApiContext, method: string, url: URL, body: Record<string, unknown> | null = null): Promise<unknown> {
   if (!url.pathname.startsWith(`${API_PREFIX}/`)) return notFound('That address');
-  const [resource, id, ...more] = url.pathname.slice(API_PREFIX.length + 1).split('/').map(decodeURIComponent);
-  if (more.length > 0 || id === '') return notFound('That address');
+  const [resource, id, verb, ...more] = url.pathname.slice(API_PREFIX.length + 1).split('/').map(decodeURIComponent);
+  if (more.length > 0 || id === '' || verb === '') return notFound('That address');
+  if (method === 'POST') {
+    if (!isAction(resource, id, verb)) throw new HttpError(405, 'That address only reads: use GET.');
+    if (ctx.readOnly) throw new HttpError(403, 'This server was started to show only: it takes no action.');
+    return act(ctx, resource!, id, verb, body ?? {});
+  }
+  if (resource === 'approvals' && id !== undefined && (verb === 'draft' || verb === 'diff')) return approvalMaterial(ctx, id, verb);
+  if (verb !== undefined) return notFound('That address');
   switch (resource) {
     case 'summary':
       return id === undefined ? summary(ctx) : notFound('That address');
@@ -272,22 +387,117 @@ export async function route(ctx: ApiContext, url: URL): Promise<unknown> {
   }
 }
 
+/** The status a failure answers with. Messages are written for the person: they are passed on. */
+function failure(error: unknown): { status: number; error: string } {
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof HttpError) return { status: error.status, error: message };
+  if (error instanceof StaleApprovalError || error instanceof LeaseStateError) return { status: 409, error: message };
+  if (error instanceof TrackerError) return { status: 502, error: message };
+  if (error instanceof RequestError || error instanceof AdmissionError || error instanceof DraftError) return { status: 400, error: message };
+  // What the domain refuses in its own words (an item that is not an approval, a project that is not registered).
+  return error instanceof Error && !(error instanceof TypeError) && !('code' in error) ? { status: 422, error: message } : { status: 500, error: 'The harness could not answer that.' };
+}
+
 const HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+const MAX_BODY_BYTES = 256 * 1024;
+
+function readBody(request: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    if (!/^application\/json\b/i.test(String(request.headers['content-type'] ?? ''))) {
+      request.resume();
+      return reject(new HttpError(415, 'Send the request as application/json.'));
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let tooLarge = false;
+    request.on('data', (chunk: Buffer) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        // Answer now and let the rest arrive unread: closing the socket here would hide the reason from the caller.
+        tooLarge = true;
+        chunks.length = 0;
+        return reject(new HttpError(413, `The request is larger than ${MAX_BODY_BYTES} bytes.`));
+      }
+      chunks.push(chunk);
+    });
+    request.on('error', reject);
+    request.on('end', () => {
+      if (tooLarge) return;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (raw === '') return resolve({});
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return reject(new HttpError(400, 'The request body must be a JSON object.'));
+        resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(new HttpError(400, 'The request body is not valid JSON.'));
+      }
+    });
+  });
+}
+
+/** The screen (WP-ADR-048): a fixed list of files, so no address can reach anything else on disk. */
+const WEB_ROOT = path.join(REPO_ROOT, 'web');
+const SCREEN: Record<string, { file: string; type: string }> = {
+  '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
+  '/assets/app.css': { file: 'app.css', type: 'text/css; charset=utf-8' },
+  '/assets/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+  '/assets/strings.js': { file: 'strings.js', type: 'text/javascript; charset=utf-8' },
+};
+
+/**
+ * The page may load only its own files and talk only to this server: no inline script or style, no
+ * other origin, no frame around it. Text that agents and test suites wrote is shown on it.
+ */
+export const CONTENT_SECURITY_POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/** The files of the screen hold no secret, so they need no token; they are still served to this machine only. */
+function serveScreen(request: http.IncomingMessage, response: http.ServerResponse, pathname: string, port: number): void {
+  const headers = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'content-security-policy': CONTENT_SECURITY_POLICY };
+  const plain = (status: number, text: string, extra: Record<string, string> = {}): void => {
+    response.writeHead(status, { ...headers, 'content-type': 'text/plain; charset=utf-8', ...extra });
+    response.end(text);
+  };
+  request.resume();
+  if (!localHosts(port).has(String(request.headers.host ?? '').toLowerCase())) return plain(403, 'This server only answers to this machine by its own address.');
+  if (request.method !== 'GET') return plain(405, 'Only GET is supported.', { allow: 'GET' });
+  const entry = SCREEN[pathname];
+  if (!entry) return plain(404, 'Not found.');
+  fs.readFile(path.join(WEB_ROOT, entry.file), (error, content) => {
+    if (error) return plain(500, 'The screen could not be read.');
+    response.writeHead(200, { ...headers, 'content-type': entry.type });
+    response.end(content);
+  });
+}
 
 export function createApiServer(ctx: ApiContext): http.Server {
   const server = http.createServer((request, response) => {
     const send = (status: number, body: unknown, extra: Record<string, string> = {}): void => {
+      if (response.headersSent) return;
       response.writeHead(status, { ...HEADERS, ...extra });
       response.end(JSON.stringify(body));
     };
     const address = server.address();
     const port = typeof address === 'object' && address ? address.port : 0;
+    const pathname = (request.url ?? '/').split('?')[0]!;
+    if (pathname !== '/api' && !pathname.startsWith('/api/')) return serveScreen(request, response, pathname, port);
     const refused = refusal(request, port, ctx.token);
-    if (refused) return send(refused.status, { error: refused.error }, refused.allow ? { allow: refused.allow } : {});
-    route(ctx, new URL(request.url ?? '/', `http://127.0.0.1:${port}`)).then(
-      (body) => send(200, body),
-      (error: unknown) => (error instanceof HttpError ? send(error.status, { error: error.message }) : send(500, { error: 'The harness could not answer that.' })),
-    );
+    if (refused) {
+      request.resume();
+      return send(refused.status, { error: refused.error }, refused.allow ? { allow: refused.allow } : {});
+    }
+    const url = new URL(request.url ?? '/', `http://127.0.0.1:${port}`);
+    const method = request.method ?? 'GET';
+    (method === 'POST' ? readBody(request) : Promise.resolve(null))
+      .then((body) => route(ctx, method, url, body))
+      .then(
+        (body) => send(200, body),
+        (error: unknown) => {
+          const failed = failure(error);
+          send(failed.status, { error: failed.error }, failed.status === 405 ? { allow: 'GET' } : {});
+        },
+      );
   });
   return server;
 }

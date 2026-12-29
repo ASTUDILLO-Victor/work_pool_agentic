@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Work Pool</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<a class="skip" href="#main" data-i18n="skip">Skip to the content</a>
+
+<header class="bar">
+  <p class="brand">Work Pool</p>
+  <nav class="views" aria-label="Views">
+    <button type="button" class="view" data-view="desk"><span data-i18n="view.desk">Your desk</span> <span class="count" id="count-desk" hidden></span></button>
+    <button type="button" class="view" data-view="pool" data-i18n="view.pool">The pool</button>
+    <button type="button" class="view" data-view="environments" data-i18n="view.environments">Environments</button>
+    <button type="button" class="view" data-view="activity" data-i18n="view.activity">Activity</button>
+  </nav>
+  <div class="tools">
+    <span class="pulse" id="pulse" role="status"></span>
+    <label class="tool"><span class="visually-hidden" data-i18n="tool.language">Language</span>
+      <select id="language"><option value="en">English</option><option value="es">Español</option></select>
+    </label>
+    <button type="button" class="tool" id="theme">Dark</button>
+    <button type="button" class="tool" id="signout" data-i18n="tool.signout" hidden>Forget the token</button>
+  </div>
+</header>
+
+<div class="layout" id="layout" hidden>
+  <main id="main" tabindex="-1"></main>
+  <aside id="floor" class="floor" aria-labelledby="floor-title">
+    <h2 id="floor-title" data-i18n="floor.title">The floor</h2>
+    <section id="floor-workers" aria-labelledby="floor-workers-title"></section>
+    <section id="floor-environments" aria-labelledby="floor-environments-title"></section>
+    <section id="floor-latest" aria-labelledby="floor-latest-title"></section>
+  </aside>
+</div>
+
+<section class="signin" id="signin" hidden aria-labelledby="signin-title">
+  <h1 id="signin-title" data-i18n="signin.title">This desk needs the token of this installation</h1>
+  <p data-i18n="signin.where">It is in the file api-token, next to the env file of the harness. Paste it here: it stays in this browser tab and is sent only to this machine.</p>
+  <form id="signin-form" class="signin-form">
+    <label for="token" data-i18n="signin.label">Token</label>
+    <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required>
+    <label class="check"><input type="checkbox" id="remember"> <span data-i18n="signin.remember">Remember it on this computer</span></label>
+    <button type="submit" class="primary" data-i18n="signin.submit">Open the desk</button>
+    <p class="problem" id="signin-problem" role="alert" hidden></p>
+  </form>
+</section>
+
+<div class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+  <div class="drawer-panel">
+    <div class="drawer-head">
+      <h2 id="drawer-title"></h2>
+      <button type="button" class="tool" id="drawer-close" data-i18n="drawer.close">Close</button>
+    </div>
+    <div id="drawer-body"></div>
+  </div>
+</div>
+
+<p class="visually-hidden" id="announce" aria-live="polite"></p>
+<script type="module" src="/assets/app.js"></script>
+</body>
+</html>

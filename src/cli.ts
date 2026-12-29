@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { API_PREFIX, apiToken, createApiServer, DEFAULT_API_PORT } from './api/server.ts';
-import { decideApproval, decider, inbox, mergeBase, staleReason } from './approvals.ts';
+import { decideApproval, decider, inbox, staleReason } from './approvals.ts';
 import { composeBase, createBackup, restoreBackup, verifyBackup } from './backup.ts';
 import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
 import { notifiersFor } from './notify.ts';
@@ -14,9 +14,9 @@ import { migrate } from './db/migrate.ts';
 import { createPool, type Pool } from './db/pool.ts';
 import { formatReport, runDoctor } from './doctor.ts';
 import { verifyChain, type Actor } from './events.ts';
-import { branchExists, diffText, existsAt, fileAt, filesAt, headSha, sha256 } from './git.ts';
+import { existsAt, fileAt, filesAt, headSha } from './git.ts';
 import type { HandlerContext } from './handlers/context.ts';
-import { deliveryOf, newChange, newItemId, qaRequirements, specTaskOf, ticketOf, type Subject } from './handlers/followups.ts';
+import { deliveryOf, newItemId, specTaskOf, ticketOf, type Subject } from './handlers/followups.ts';
 import { attachmentsPath, draftPath, draftStaleReason, issueOfApproval, proposeAgain, proposeFromFile, proposeFromQaItem, trackerFor, type Proposed } from './tickets.ts';
 import type { TrackerProfile } from './tracker/types.ts';
 import { queueDelivery, verifyDelivery } from './delivery.ts';
@@ -24,7 +24,6 @@ import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/p
 import { expireLeases } from './leases.ts';
 import { addMuranoInventario, MV3_INVENTARIO } from './murano.ts';
 import { initPilot } from './pilot.ts';
-import { reopenFiles } from './scope.ts';
 import { DEFAULT_SPEC_SETTINGS, requireProject, upsertProject } from './projects.ts';
 import { registerProject, type Registration } from './register.ts';
 import { changeEnvironmentPort, refreshBaseline, WINDOWS_DYNAMIC_PORTS } from './qa/resources.ts';
@@ -35,7 +34,8 @@ import { recoverLeases, recoverResource, resourceOverview } from './recovery.ts'
 import { verifyEvidence } from './qa/evidence.ts';
 import { K0lmenaSuiteAdapter } from './qa/suite-k0lmena.ts';
 import { NodeTestSuiteAdapter } from './qa/suite-node-test.ts';
-import { getWorkItem, listItems, releaseDueRetries, RISKS, submit, type Risk, type WorkItem, type WorkItemEnvelope } from './queue.ts';
+import { getWorkItem, listItems, releaseDueRetries, submit, type WorkItem } from './queue.ts';
+import { queueDev, queueQa } from './submit.ts';
 import { runWorker, WORKER_POOLS } from './worker.ts';
 
 const USAGE = `Usage: npm run harness -- <command>
@@ -170,9 +170,13 @@ Move and backup (WP-ADR-025)
                              (HARNESS_ENV_FILE), both empty; relocate paths; then verify everything.
 
 Control (WP-ADR-047)
-  serve [--port <n>]         The HTTP API of the harness, on this machine only (default port 45800):
-                             projects, environments, work items, the inbox, workers and events, as
-                             JSON, read only. Every call needs the token kept next to the env file.
+  serve [--port <n>] [--read-only]
+                             The screen of the harness and its HTTP API, on this machine only (default
+                             port 45800): what waits for your decision, the pool, workers, environments
+                             and what happened. From it you approve and reject, report a deployment,
+                             queue work and ask workers to stop, by the same rules as these commands.
+                             Every call needs the token kept next to the env file. --read-only shows
+                             everything and takes no action.
 
 Integrity
   events verify              Recompute the hash chain of the event ledger.
@@ -219,38 +223,11 @@ async function submitDev(pool: Pool, args: string[]): Promise<number> {
   const projectId = option(args, '--project');
   const goal = option(args, '--goal');
   if (!projectId || !goal) throw new Error('submit dev needs --project and --goal.');
-  const project = await requireProject(pool, projectId);
-  const risk = (option(args, '--risk') ?? project.profile.dev.risk) as Risk;
-  if (!RISKS.includes(risk)) throw new Error('--risk must be R0, R1, R2 or R3.');
+  const risk = option(args, '--risk');
   // --allow narrows the scope; --deny adds to the profile's denials, never replaces them (forbidden zones stay closed).
-  const allow = list(option(args, '--allow')) ?? project.profile.dev.scopeAllow;
-  const extraDeny = list(option(args, '--deny')) ?? [];
-  const reopen = list(option(args, '--reopen')) ?? [];
-  const opened = reopen.length > 0
-    ? reopenFiles(project.profile.dev, allow, reopen)
-    : { scope: { allow, deny: project.profile.dev.scopeDeny }, checks: project.profile.dev.checks, reopened: [] };
-  const now = new Date();
-  const id = newItemId(now);
-  const envelope: WorkItemEnvelope = {
-    id,
-    type: 'dev',
-    pool: 'dev',
-    project_id: projectId,
-    risk,
-    priority: 'P1',
-    idempotency_key: `${projectId}:dev:${id}`,
-    goal,
-    inputs: [{ kind: 'branch', ref: project.profile.defaultBranch, sha: headSha(project.profile.repo, project.profile.defaultBranch) }],
-    scope: { allow: opened.scope.allow, deny: [...opened.scope.deny, ...extraDeny] },
-    requires: ['provider:anthropic', 'git'],
-    deliverable: { kind: 'patch' },
-    budget: { minutes_max: project.profile.dev.timeoutMinutes, on_exceed: 'abort', usd_max: project.profile.dev.budgetUsd },
-    checks: opened.checks,
-    ...(opened.reopened.length > 0 ? { reopened: opened.reopened } : {}),
-  };
-  await submit(pool, envelope, now, person());
-  console.log(`Queued ${id} (dev, ${risk}) for ${projectId}. Run: npm run harness -- worker --until-idle`);
-  if (opened.reopened.length > 0) console.log(`Reopened (their tests must pass now, assertions may not drop): ${opened.reopened.join(', ')}`);
+  const queued = await queueDev(pool, { projectId, goal, ...(risk ? { risk } : {}), allow: list(option(args, '--allow')) ?? [], deny: list(option(args, '--deny')) ?? [], reopen: list(option(args, '--reopen')) ?? [] }, new Date(), person());
+  console.log(`Queued ${queued.id} (dev, ${queued.risk}) for ${projectId}. Run: npm run harness -- worker --until-idle`);
+  if (queued.reopened.length > 0) console.log(`Reopened (their tests must pass now, assertions may not drop): ${queued.reopened.join(', ')}`);
   return 0;
 }
 
@@ -346,43 +323,13 @@ async function submitQa(pool: Pool, args: string[]): Promise<number> {
   const goal = option(args, '--goal');
   // Without the intent of the change, a rework can only guess it (and did, from the branch name).
   if (!projectId || !branch || !goal) throw new Error('submit qa needs --project, --branch and --goal.');
-  const project = await requireProject(pool, projectId);
-  const qa = project.profile.qa;
-  if (!qa) throw new Error(`Project ${projectId} has no QA profile.`);
-  const repo = project.profile.repo;
-  if (!branchExists(repo, branch)) throw new Error(`Branch ${branch} does not exist in ${repo}.`);
-  const commit = headSha(repo, `refs/heads/${branch}`);
-  const base = mergeBase(repo, project.profile.defaultBranch, commit);
-  const subject: Subject = { repo, branch, base, commit, diff_sha256: sha256(diffText(repo, base, commit)) };
-  const now = new Date();
-  const id = newItemId(now);
-  const queued = await submit(pool, {
-    id,
-    type: 'qa',
-    pool: 'qa',
-    project_id: projectId,
-    risk: project.profile.dev.risk,
-    priority: 'P1',
-    idempotency_key: `${projectId}:qa:${commit}:${qa.suite.ref}`,
-    // The same branch sent again at a newer commit supersedes what is pending of this one (WP-ADR-038).
-    change: newChange(`qa:${projectId}:${branch}`, id, now),
-    goal,
-    inputs: [{ kind: 'commit', ...subject }],
-    scope: { allow: project.profile.dev.scopeAllow, deny: project.profile.dev.scopeDeny },
-    requires: qaRequirements(project),
-    deliverable: { kind: 'verdict' },
-    budget: { minutes_max: 30, on_exceed: 'abort' },
-    resource_id: qa.environment.resourceId,
-    subject,
-    checks: project.profile.dev.checks,
-  }, now, person());
+  const queued = await queueQa(pool, { projectId, branch, goal }, new Date(), person());
   if (!queued.created) {
-    console.log(`${branch} at ${commit.slice(0, 12)} is already queued for QA with this suite: ${queued.id}.`);
+    console.log(`${branch} at ${queued.commit.slice(0, 12)} is already queued for QA with this suite: ${queued.id}.`);
     return 0;
   }
-  console.log(`Queued ${id} (qa) for ${branch} at ${commit.slice(0, 12)}.`);
-  const superseded = (await pool.query<{ id: string }>("SELECT work_item_id AS id FROM events WHERE type = 'work_item.superseded' AND payload->>'by' = $1 ORDER BY seq", [id])).rows;
-  if (superseded.length > 0) console.log(`It supersedes what was still pending of ${branch} at an older commit: ${superseded.map((row) => row.id).join(', ')}.`);
+  console.log(`Queued ${queued.id} (qa) for ${branch} at ${queued.commit.slice(0, 12)}.`);
+  if (queued.superseded.length > 0) console.log(`It supersedes what was still pending of ${branch} at an older commit: ${queued.superseded.join(', ')}.`);
   return 0;
 }
 
@@ -896,12 +843,15 @@ async function serve(config: HarnessConfig, args: string[]): Promise<number> {
   const { token, file, created } = apiToken(config.envFile);
   const pool = createPool(config.databaseUrl, 4);
   try {
-    const server = createApiServer({ db: pool, dataDir: config.dataDir, token, now: () => new Date() });
+    // What a person does from the screen is recorded in their name, and as done from the web.
+    const readOnly = args.includes('--read-only');
+    const server = createApiServer({ db: pool, dataDir: config.dataDir, token, actor: { kind: 'human', id: `${os.userInfo().username} (web)` }, readOnly, now: () => new Date() });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, '127.0.0.1', resolve);
     });
-    console.log(`The harness API answers at http://127.0.0.1:${port}${API_PREFIX} (this machine only). Ctrl+C stops it.`);
+    console.log(`The screen of the harness is at http://127.0.0.1:${port}/ and its API at http://127.0.0.1:${port}${API_PREFIX} (this machine only). Ctrl+C stops it.`);
+    if (readOnly) console.log('Started to show only: nothing can be approved, reported or queued from it.');
     console.log(`Every call needs the token ${created ? 'just created ' : ''}in ${file.replace(/\\/g, '/')}: "Authorization: Bearer <token>".`);
     await new Promise<void>((resolve) => {
       const stop = (): void => {

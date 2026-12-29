@@ -385,13 +385,40 @@ Límites conocidos:
 - Un borrador lista hasta 20 pruebas con su mensaje; de las demás dice cuántas son y remite a la salida adjunta.
 - Cuando una prueba con ticket vuelve a fallar, el Harness no consulta si el ticket sigue abierto: eso lo muestra `ticket status`.
 
-## API del Harness (WP-ADR-047)
+## Pantalla y API del Harness (WP-ADR-047 y 048)
 
 ```
-npm run harness -- serve [--port 45800]
+npm run harness -- serve [--port 45800] [--read-only]
 ```
 
-Lo que muestra la línea de comandos, en JSON, para la pantalla web y para lo que una persona quiera correr en esta máquina. Por ahora solo lee.
+Abre en `http://127.0.0.1:45800/` la pantalla del Harness, y debajo de ella su API. La primera vez pide la clave de la instalación (el archivo `api-token`, junto al env file): se pega una vez y queda en esa pestaña del navegador, o en ese equipo si se marca recordarla.
+
+### La pantalla
+
+| Vista | Qué muestra | Qué se hace desde ella |
+|---|---|---|
+| Escritorio | Lo que espera la decisión de una persona: cambios, especificaciones, cambios a la suite, entregas y tickets, y los despliegues que le tocan a un operador | Aprobar, rechazar, leer el diff o el borrador, ver la cadena que llevó hasta ahí; tomar un despliegue, informar que se hizo o que falló, cancelarlo |
+| El pool | Los items abiertos, o todos, con su estado, y el trabajo que ningún worker vivo puede tomar | Encolar un cambio para un agente, o el QA de una rama |
+| Ambientes | Cada ambiente de QA: estado, baseline, qué está desplegado, quién lo tiene y por qué está en cuarentena | Abrir su historial de despliegues y reservas |
+| Actividad | Los últimos eventos del registro | Abrir el item de cada uno |
+
+A la derecha queda siempre "el taller": los workers en marcha (con un enlace para pedirles que paren), los ambientes y lo último que pasó. La pantalla se actualiza sola cada cinco segundos, y no redibuja lo que la persona está escribiendo.
+
+Una decisión nunca es de un solo clic:
+
+- el primer botón abre un paso que dice, con palabras, qué se aprueba y qué pasa después; recién el segundo la envía;
+- rechazar exige el motivo;
+- lo que no se puede deshacer exige además marcar que se leyó: el borrador, antes de crear un ticket; el diff, antes de aprobar una entrega;
+- si el diff o el borrador cambiaron después de que se pidió la aprobación, la pantalla lo avisa antes y el Harness rechaza la decisión, igual que en la línea de comandos;
+- lo que se decide queda registrado a nombre de la persona, como hecho desde la web. El Harness sigue sin fusionar ni subir nada: muestra el comando para que lo ejecute la persona.
+
+Con `--read-only` la pantalla muestra todo y no ofrece ninguna acción, y la API las rechaza: sirve para dejarla abierta en un monitor.
+
+La pantalla son cuatro archivos de `web/`, sin dependencias ni paso de compilación. Está en inglés y en español, con tema claro y oscuro.
+
+### La API
+
+Lo mismo que hace la línea de comandos, en JSON, para la pantalla y para lo que una persona quiera correr en esta máquina.
 
 | Dirección | Qué devuelve |
 |---|---|
@@ -403,6 +430,22 @@ Lo que muestra la línea de comandos, en JSON, para la pantalla web y para lo qu
 | `GET /api/v1/inbox` | Aprobaciones pendientes, con su tipo (cambio, spec, suite, entrega o ticket), y despliegues que esperan a un operador |
 | `GET /api/v1/workers` | Los workers con su estado y sus capacidades |
 | `GET /api/v1/events` | Los últimos eventos, o los posteriores a `after=<seq>` |
+| `GET /api/v1/approvals/<id>/diff` | El diff del cambio que se pide aprobar, y si la rama se movió desde entonces |
+| `GET /api/v1/approvals/<id>/draft` | El borrador del ticket como se lee ahora, sus adjuntos, y si cambió desde que se propuso |
+
+Las acciones son `POST` con cuerpo JSON, y siguen las mismas reglas que sus comandos:
+
+| Dirección | Cuerpo | Equivale a |
+|---|---|---|
+| `POST /api/v1/approvals/<id>/approve` | `{ "note"? }` | `approve` |
+| `POST /api/v1/approvals/<id>/reject` | `{ "note", "revise"? }` (la nota es obligatoria) | `reject` |
+| `POST /api/v1/deployments/<id>/claim` | `{}` | `deploy claim` |
+| `POST /api/v1/deployments/<id>/done` y `/failed` | `{ "commit"?, "note"?, "log"? }` | `deploy done` y `deploy failed` |
+| `POST /api/v1/deployments/<id>/cancel` | `{ "note" }` | `deploy cancel` |
+| `POST /api/v1/work-items` | `{ "type": "dev", "project", "goal", "risk"? }` o `{ "type": "qa", "project", "branch", "goal" }` | `submit dev` y `submit qa` |
+| `POST /api/v1/workers/stop` | `{ "id"? }` | `worker stop` |
+
+Una aprobación cuyo contenido cambió responde 409; un pedido mal armado, 400; un gestor de incidencias que no responde, 502.
 
 Nunca confía en el origen de un pedido:
 
@@ -410,7 +453,10 @@ Nunca confía en el origen de un pedido:
 - cada llamada lleva la clave de la instalación: `Authorization: Bearer <clave>`. Está en el archivo `api-token`, junto al env file, y se crea la primera vez. Nunca se lee de la dirección;
 - rechaza un `Host` que no sea esta máquina, para que una página de otro sitio no pueda apuntar un nombre hacia aquí;
 - rechaza los pedidos que vienen de otro sitio (`Origin`) y no envía ningún encabezado CORS;
-- un agente no puede leer la clave: su guardia solo le deja leer su worktree, y no tiene herramientas de red.
+- un agente no puede leer la clave: su guardia solo le deja leer su worktree, y no tiene herramientas de red;
+- una acción solo acepta un cuerpo `application/json` de hasta 256 KB: un formulario de otra página no puede armarlo;
+- los archivos de la pantalla se sirven sin clave (no contienen ningún dato), bajo una política de contenido que no permite nada de otro sitio ni código en línea, y no se pueden mostrar dentro de otra página;
+- todo texto que escribió un agente o una suite se muestra como texto, nunca como marcado.
 
 ## Respaldo y mudanza (WP-ADR-025)
 
@@ -540,7 +586,9 @@ src/upstream.ts, src/delivery.ts espejo de la rama del equipo y entrega con push
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash
-src/api/server.ts                API HTTP local, de solo lectura (WP-ADR-047)
+src/api/server.ts                API HTTP local y archivos de la pantalla (WP-ADR-047 y 048)
+web/                             la pantalla: una página, sus estilos, su comportamiento y sus textos
+src/submit.ts                    encolar un cambio o un QA, para la línea de comandos y la API
 src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del ticket y su propuesta (WP-ADR-031)
 templates/tickets/               la plantilla de ticket que se usa cuando un proyecto no declara la suya (WP-ADR-046)
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos

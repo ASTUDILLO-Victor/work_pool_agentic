@@ -1,0 +1,218 @@
+/* Work Pool: the desk of whoever signs off the work of a team of agents.
+   One loud thing: the tag strip of a ticket that waits for a decision. Everything else stays flat.
+   Colour says status and nothing else. Type is the DIN of industrial signage, as the system has it. */
+
+:root {
+  --paper: #f1f3ee;
+  --sheet: #fbfcf9;
+  --ink: #1b2a26;
+  --ink-soft: #4d5c57;
+  --rule: #c9d0c8;
+  --tag: #f2c230;
+  --tag-ink: #3d2f00;
+  --go: #1f7a4d;
+  --go-ink: #ffffff;
+  --stop: #b3261e;
+  --hold: #8a5a00;
+  --run: #1f6079;
+  --focus: #0b57d0;
+
+  --sign: Bahnschrift, "DIN Alternate", "DIN Condensed", "Segoe UI Variable Display", "Roboto Condensed", "Arial Narrow", system-ui, sans-serif;
+  --text: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --code: "Cascadia Mono", Consolas, ui-monospace, "SF Mono", Menlo, monospace;
+
+  --step--1: 0.8125rem;
+  --step-0: 0.9375rem;
+  --step-1: 1.125rem;
+  --step-2: 1.5rem;
+  --step-3: 2.25rem;
+  --gap: 1rem;
+}
+
+:root[data-theme="dark"] {
+  --paper: #17302b;
+  --sheet: #1e3a34;
+  --ink: #edf2ec;
+  --ink-soft: #b3c2bb;
+  --rule: #3a5850;
+  --tag: #f2c230;
+  --tag-ink: #2a2000;
+  --go: #5fd39a;
+  --go-ink: #06281a;
+  --stop: #ff9a90;
+  --hold: #f0c36a;
+  --run: #8ccbe2;
+  --focus: #a8c7fa;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+/* What is hidden stays hidden, whatever layout its class gives it. */
+[hidden] { display: none !important; }
+
+html { color-scheme: light; }
+html[data-theme="dark"] { color-scheme: dark; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: var(--step-0)/1.5 var(--text);
+}
+
+h1, h2, h3, .brand { font-family: var(--sign); font-weight: 600; line-height: 1.15; margin: 0; letter-spacing: 0.005em; }
+h2 { font-size: var(--step-2); }
+h3 { font-size: var(--step-1); }
+p { margin: 0; max-width: 72ch; }
+code, .code { font-family: var(--code); font-size: 0.92em; overflow-wrap: anywhere; }
+a { color: inherit; }
+
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip { position: absolute; left: -999px; top: 0; background: var(--sheet); padding: 0.5rem 0.75rem; }
+.skip:focus { left: 0.5rem; top: 0.5rem; z-index: 10; }
+
+/* The bar */
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.5rem; padding: 0.75rem 1.5rem; border-bottom: 2px solid var(--ink); }
+.brand { font-size: var(--step-2); font-stretch: 85%; }
+.views { display: flex; flex-wrap: wrap; gap: 0.25rem; flex: 1; }
+.view { font: 600 var(--step-0)/1 var(--sign); color: var(--ink); background: none; border: 0; border-bottom: 3px solid transparent; padding: 0.55rem 0.7rem; cursor: pointer; }
+.view:hover { border-bottom-color: var(--rule); }
+.view[aria-current="page"] { border-bottom-color: var(--ink); }
+.count { display: inline-block; min-width: 1.5em; padding: 0.1em 0.4em; margin-left: 0.2em; background: var(--tag); color: var(--tag-ink); font-variant-numeric: tabular-nums; text-align: center; }
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.tool, select { font: var(--step--1)/1.2 var(--text); color: var(--ink); background: var(--sheet); border: 1px solid var(--rule); padding: 0.4rem 0.6rem; cursor: pointer; }
+label.tool { border: 0; padding: 0; background: none; }
+.pulse { font-size: var(--step--1); color: var(--ink-soft); }
+.pulse[data-state="lost"] { color: var(--stop); font-weight: 600; }
+
+/* The desk and the floor */
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem); gap: 2rem; padding: 1.5rem; align-items: start; }
+main { min-width: 0; }
+main > h2 { margin-bottom: var(--gap); }
+main > h2 + .lede { color: var(--ink-soft); margin: -0.5rem 0 var(--gap); }
+.floor { border-left: 1px solid var(--rule); padding-left: 1.5rem; }
+.floor h2 { font-size: var(--step-1); margin-bottom: 0.75rem; }
+.floor h3 { font-size: var(--step-0); margin: 1.25rem 0 0.4rem; color: var(--ink-soft); font-weight: 600; }
+.floor section:first-of-type h3 { margin-top: 0; }
+
+.empty { color: var(--ink-soft); padding: 1.25rem 0; border-top: 1px solid var(--rule); }
+
+/* A ticket: the one object with a body. The strip is the tag that says "this waits for you". */
+.ticket { position: relative; background: var(--sheet); border: 1px solid var(--rule); padding: 1rem 1.25rem 1rem 2.6rem; margin-bottom: 1rem; }
+.ticket::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 1.35rem; background: var(--tag); }
+.ticket::after { content: ""; position: absolute; left: 0.4rem; top: 0.85rem; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--paper); }
+.ticket[data-settled]::before { background: var(--rule); }
+.ticket-kind { font: 600 var(--step--1)/1.2 var(--sign); color: var(--ink-soft); }
+.ticket h3 { margin: 0.15rem 0 0.6rem; overflow-wrap: anywhere; }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.2rem 1rem; margin: 0 0 0.9rem; }
+.facts dt { color: var(--ink-soft); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 0.75rem; }
+/* What there is to read sits apart from what decides; alone, it starts the row. */
+.actions .reading { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-left: auto; }
+.actions .reading:first-child { margin-left: -0.2rem; }
+button.primary, button.go, button.stop, button.plain, button.quiet { font: 600 var(--step-0)/1.1 var(--sign); padding: 0.65rem 1rem; cursor: pointer; border: 2px solid var(--ink); background: var(--sheet); color: var(--ink); }
+button.primary { background: var(--ink); color: var(--paper); }
+/* Approving and rejecting never look alike: one is filled, the other only outlined, and they sit apart. */
+button.go { background: var(--go); border-color: var(--go); color: var(--go-ink); }
+button.stop { background: transparent; border-color: var(--stop); color: var(--stop); }
+button.quiet { border-color: transparent; background: none; text-decoration: underline; text-underline-offset: 0.2em; font-weight: 400; padding-inline: 0.2rem; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* The second step of a decision: it says what will happen before anything does. */
+.confirm { margin-top: 1rem; padding: 1rem; border: 2px solid var(--ink); background: var(--paper); }
+.confirm[data-decision="approve"] { border-color: var(--go); }
+.confirm[data-decision="reject"] { border-color: var(--stop); }
+.confirm > p { font-weight: 600; margin-bottom: 0.75rem; }
+.field { display: grid; gap: 0.25rem; margin-bottom: 0.75rem; }
+.field label, .field .label { color: var(--ink-soft); font-size: var(--step--1); }
+input[type="text"], input[type="password"], textarea, .field select { font: var(--step-0)/1.4 var(--text); color: var(--ink); background: var(--sheet); border: 1px solid var(--ink-soft); padding: 0.5rem 0.6rem; width: 100%; max-width: 44rem; }
+textarea { min-height: 4.5rem; resize: vertical; }
+.check { display: flex; gap: 0.5rem; align-items: baseline; margin-bottom: 0.75rem; }
+.check input { width: 1.1rem; height: 1.1rem; }
+
+.problem { color: var(--stop); font-weight: 600; margin-top: 0.6rem; }
+.notice { margin-top: 0.6rem; }
+.outcome { margin-top: 0.75rem; display: grid; gap: 0.5rem; }
+.outcome-word { font: 600 var(--step-1)/1.2 var(--sign); }
+.outcome-word[data-decision="approved"] { color: var(--go); }
+.outcome-word[data-decision="rejected"] { color: var(--stop); }
+.command { display: flex; flex-wrap: wrap; align-items: start; gap: 0.5rem; }
+.command code { flex: 1 1 18rem; background: var(--paper); border: 1px solid var(--rule); padding: 0.5rem 0.6rem; }
+
+/* Lists are ruled, not boxed */
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+caption { text-align: left; font: 600 var(--step-1)/1.2 var(--sign); padding: 1.25rem 0 0.4rem; }
+th { text-align: left; font-weight: 600; color: var(--ink-soft); font-size: var(--step--1); padding: 0.35rem 0.75rem 0.35rem 0; border-bottom: 1px solid var(--ink-soft); white-space: nowrap; }
+td { padding: 0.5rem 0.75rem 0.5rem 0; border-bottom: 1px solid var(--rule); vertical-align: top; overflow-wrap: anywhere; }
+td.nowrap { white-space: nowrap; }
+.table-wrap { overflow-x: auto; }
+.linkish { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 0.2em; cursor: pointer; text-align: left; }
+
+/* Status: a word and a mark, never colour alone */
+.status { white-space: nowrap; }
+.status::before { content: ""; display: inline-block; width: 0.6rem; height: 0.6rem; margin-right: 0.4rem; background: var(--ink-soft); }
+.status[data-tone="go"]::before { background: var(--go); border-radius: 50%; }
+.status[data-tone="stop"]::before { background: var(--stop); transform: rotate(45deg); }
+.status[data-tone="hold"]::before { background: var(--hold); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.status[data-tone="run"]::before { background: none; border: 2px solid var(--run); border-radius: 50%; }
+.status[data-tone="you"]::before { background: var(--tag); outline: 1px solid var(--tag-ink); }
+
+.rows { list-style: none; margin: 0; padding: 0; }
+.rows li { padding: 0.5rem 0; border-top: 1px solid var(--rule); display: grid; gap: 0.15rem; }
+.rows .sub { color: var(--ink-soft); font-size: var(--step--1); overflow-wrap: anywhere; }
+.rows .row-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 0.75rem; }
+
+/* A sheet: one environment, or the form that queues work */
+.panel { border: 1px solid var(--rule); background: var(--sheet); padding: 1rem 1.25rem; margin-bottom: 1.5rem; }
+.panel > h3 { margin-bottom: 0.75rem; }
+.panel > .actions { margin-top: 0.75rem; }
+.panel > .warning { background: var(--paper); }
+.queue-form .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0 1rem; max-width: 44rem; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-bottom: 0.5rem; }
+.warning { border-left: 0.5rem solid var(--hold); padding: 0.5rem 0.75rem; background: var(--sheet); margin-bottom: 1rem; }
+
+/* Reading a diff or a draft */
+pre { font: var(--step--1)/1.45 var(--code); background: var(--sheet); border: 1px solid var(--rule); padding: 0.75rem; margin: 0.5rem 0 0; overflow: auto; max-height: 60vh; white-space: pre; tab-size: 2; }
+pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-add { color: var(--go); }
+.diff-del { color: var(--stop); }
+.diff-meta { color: var(--ink-soft); }
+
+/* The drawer: how an item got here */
+.drawer { position: fixed; inset: 0; background: rgb(0 0 0 / 0.45); display: flex; justify-content: flex-end; z-index: 20; }
+.drawer[hidden] { display: none; }
+.drawer-panel { width: min(46rem, 100%); height: 100%; overflow: auto; background: var(--paper); border-left: 2px solid var(--ink); padding: 1.25rem 1.5rem 2rem; }
+.drawer-head { display: flex; justify-content: space-between; align-items: start; gap: 1rem; margin-bottom: 1rem; }
+.drawer-head h2 { overflow-wrap: anywhere; }
+.drawer h3 { margin: 1.25rem 0 0.4rem; }
+.chain { list-style: none; margin: 0; padding: 0; border-left: 3px solid var(--ink); }
+.chain li { padding: 0.4rem 0 0.4rem 0.9rem; display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; align-items: baseline; }
+.chain li[data-current] { background: var(--sheet); font-weight: 600; }
+.chain .step-type { font-family: var(--sign); min-width: 6.5rem; }
+
+/* Sign in */
+.signin { max-width: 38rem; margin: 12vh auto 0; padding: 1.5rem; }
+.signin h1 { font-size: var(--step-3); margin-bottom: 1rem; }
+.signin-form { display: grid; gap: 0.6rem; margin-top: 1.25rem; justify-items: start; }
+.signin-form input[type="password"] { max-width: 100%; font-family: var(--code); }
+
+@media (max-width: 60rem) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .floor { border-left: 0; border-top: 2px solid var(--ink); padding: 1.25rem 0 0; }
+}
+@media (max-width: 36rem) {
+  .bar, .layout { padding-inline: 1rem; }
+  .facts { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .facts dd { margin-bottom: 0.4rem; }
+  .actions .reading { margin-left: -0.2rem; }
+}
+
+/* The one moment of motion: a decision opening its second step. */
+@media (prefers-reduced-motion: no-preference) {
+  .confirm { animation: open 160ms ease-out; }
+  @keyframes open { from { opacity: 0; transform: translateY(-0.35rem); } }
+}
