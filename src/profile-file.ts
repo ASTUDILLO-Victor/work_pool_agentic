@@ -7,6 +7,7 @@
 // ${PROFILE_DIR}, the folder of the file that holds the text. A relative path means relative to that folder.
 import fs from 'node:fs';
 import path from 'node:path';
+import { codeHostProfileProblems, type CodeHostProfile } from './codehost/types.ts';
 import { knowledgeProfileProblems } from './knowledge/draft.ts';
 import type { KnowledgeProfile } from './knowledge/types.ts';
 import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand, TicketSettings } from './projects.ts';
@@ -67,6 +68,8 @@ export interface ProfileFile {
   queue?: QueueSettings;
   /** The knowledge base of the project (WP-ADR-050): its folders and templates are files next to the profile. */
   knowledge?: KnowledgeProfile;
+  /** Where the team keeps its merge requests and pipelines (WP-ADR-052). */
+  codeHost?: CodeHostProfile;
 }
 
 /** Placeholders a later step fills in for each request or run: registration leaves them as they are. */
@@ -216,6 +219,7 @@ export function profileProblems(raw: unknown): string[] {
   if (raw.tickets !== undefined && !(isObject(raw.tickets) && isText(raw.tickets.template))) problems.push('tickets.template is the file with the text of the project\'s tickets');
   problems.push(...queueSettingsProblems(raw.queue));
   if (raw.knowledge !== undefined) problems.push(...knowledgeProfileProblems(raw.knowledge));
+  if (raw.codeHost !== undefined) problems.push(...codeHostProfileProblems(raw.codeHost));
   return problems;
 }
 
@@ -267,6 +271,7 @@ function withResolvedPaths(raw: unknown, dir: string): unknown {
     if (isObject(raw.knowledge.record) && 'template' in raw.knowledge.record) knowledge.record = { ...raw.knowledge.record, template: resolve(raw.knowledge.record.template) };
     result.knowledge = knowledge;
   }
+  if (isObject(raw.codeHost) && 'feedbackTemplate' in raw.codeHost) result.codeHost = { ...raw.codeHost, feedbackTemplate: resolve(raw.codeHost.feedbackTemplate) };
   return result;
 }
 

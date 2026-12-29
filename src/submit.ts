@@ -90,6 +90,8 @@ export interface QaRequest {
   goal: string;
   /** The queue class (WP-ADR-049). Default: the project's. */
   queueClass?: string;
+  /** What else travels with the item: the merge request the branch is the head of (WP-ADR-052). */
+  fields?: Record<string, unknown>;
 }
 
 export interface QueuedQa {
@@ -135,6 +137,7 @@ export async function queueQa(db: Pool, request: QaRequest, now: Date, actor: Ac
     resource_id: qa.environment.resourceId,
     subject,
     checks: project.profile.dev.checks,
+    ...request.fields,
   }, now, actor);
   if (!queued.created) return { id: queued.id, created: false, commit, superseded: [], queueClass };
   const superseded = (await db.query<{ id: string }>("SELECT work_item_id AS id FROM events WHERE type = 'work_item.superseded' AND payload->>'by' = $1 ORDER BY seq", [id])).rows.map((row) => row.id);

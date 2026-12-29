@@ -470,10 +470,15 @@ function itemLink(id) {
 function queueForm() {
   const problem = h('p', { class: 'problem', role: 'alert', hidden: true });
   const done = h('p', { class: 'notice', role: 'status', hidden: true });
-  const type = h('select', { id: 'queue-type', name: 'type' }, h('option', { value: 'dev' }, t('pool.type.dev')), h('option', { value: 'qa' }, t('pool.type.qa')));
+  // QA of a merge request is offered only when some project names where its merge requests live.
+  const hosted = state.projects.some((entry) => entry.qa && entry.codeHost);
+  const type = h('select', { id: 'queue-type', name: 'type' }, h('option', { value: 'dev' }, t('pool.type.dev')), h('option', { value: 'qa' }, t('pool.type.qa')), hosted ? h('option', { value: 'mr' }, t('pool.type.mr')) : null);
   const project = h('select', { id: 'queue-project', name: 'project', required: true });
   const branch = h('input', { type: 'text', id: 'queue-branch', name: 'branch', spellcheck: 'false' });
   const branchField = h('div', { class: 'field', hidden: true }, h('label', { for: 'queue-branch' }, t('pool.branch')), branch);
+  const mergeRequest = h('input', { type: 'number', id: 'queue-mr', name: 'mr', min: '1', step: '1', inputmode: 'numeric' });
+  const mergeRequestField = h('div', { class: 'field', hidden: true }, h('label', { for: 'queue-mr' }, t('pool.mr')), mergeRequest);
+  const goal = h('textarea', { id: 'queue-goal', name: 'goal', required: true });
   const risk = h('select', { id: 'queue-risk', name: 'risk' }, h('option', { value: '' }, t('pool.risk.default')), ['R0', 'R1', 'R2', 'R3'].map((level) => h('option', { value: level }, level)));
   const riskField = h('div', { class: 'field' }, h('label', { for: 'queue-risk' }, t('pool.risk')), risk);
   const queueClass = h('select', { id: 'queue-class', name: 'class' });
@@ -487,13 +492,18 @@ function queueForm() {
   const goalLabel = h('label', { for: 'queue-goal' }, t('pool.goal.dev'));
   const submit = h('button', { type: 'submit', class: 'primary' }, t('pool.submit.dev'));
   const sync = () => {
-    const qa = type.value === 'qa';
-    const usable = state.projects.filter((entry) => !qa || entry.qa);
+    const kind = type.value;
+    const qa = kind !== 'dev';
+    const usable = state.projects.filter((entry) => !qa || (entry.qa && (kind !== 'mr' || entry.codeHost)));
     fill(project, ...usable.map((entry) => h('option', { value: entry.id }, entry.id)));
-    branchField.hidden = !qa;
-    branch.required = qa;
+    branchField.hidden = kind !== 'qa';
+    branch.required = kind === 'qa';
+    mergeRequestField.hidden = kind !== 'mr';
+    mergeRequest.required = kind === 'mr';
     riskField.hidden = qa;
-    goalLabel.textContent = t(qa ? 'pool.goal.qa' : 'pool.goal.dev');
+    // A merge request brings its own title: the goal is only needed to say it another way.
+    goal.required = kind !== 'mr';
+    goalLabel.textContent = t(kind === 'mr' ? 'pool.goal.mr' : qa ? 'pool.goal.qa' : 'pool.goal.dev');
     submit.textContent = t(qa ? 'pool.submit.qa' : 'pool.submit.dev');
     submit.disabled = usable.length === 0;
     classesOf();
@@ -505,10 +515,11 @@ function queueForm() {
       h('div', { class: 'field' }, h('label', { for: 'queue-type' }, t('pool.type')), type),
       h('div', { class: 'field' }, h('label', { for: 'queue-project' }, t('pool.project')), project),
       branchField,
+      mergeRequestField,
       riskField,
       h('div', { class: 'field' }, h('label', { for: 'queue-class' }, t('pool.class')), queueClass),
     ),
-    h('div', { class: 'field' }, goalLabel, h('textarea', { id: 'queue-goal', name: 'goal', required: true })),
+    h('div', { class: 'field' }, goalLabel, goal),
     h('div', { class: 'actions' }, submit),
     done,
     problem,
@@ -519,10 +530,12 @@ function queueForm() {
     problem.hidden = true;
     done.hidden = true;
     try {
-      const qa = type.value === 'qa';
-      const queued = await api('/work-items', { type: type.value, project: project.value, goal: form.elements.goal.value, ...(queueClass.value ? { class: queueClass.value } : {}), ...(qa ? { branch: branch.value } : risk.value ? { risk: risk.value } : {}) });
-      form.elements.goal.value = '';
+      const kind = type.value;
+      const how = kind === 'qa' ? { branch: branch.value } : kind === 'mr' ? { mr: mergeRequest.value } : risk.value ? { risk: risk.value } : {};
+      const queued = await api('/work-items', { type: kind === 'dev' ? 'dev' : 'qa', project: project.value, goal: goal.value, ...(queueClass.value ? { class: queueClass.value } : {}), ...how });
+      goal.value = '';
       branch.value = '';
+      mergeRequest.value = '';
       done.textContent = t(queued.created === false ? 'pool.already' : 'pool.queued', { id: queued.id });
       done.hidden = false;
       announce(done.textContent);
@@ -737,6 +750,7 @@ async function openItem(id, opener) {
     const item = await api(`/work-items/${encodeURIComponent(id)}`);
     openDrawer(`${item.type === 'approval' ? t(`kind.${item.kind}`) : item.type} ${item.id}`, [
       h('h3', {}, t('detail.goal')), h('p', {}, item.goal),
+      item.mergeRequest ? [h('h3', {}, t('detail.mr')), h('p', {}, `!${item.mergeRequest.iid} ${item.mergeRequest.title}, `, code(short(item.mergeRequest.headSha)), ' ', webLink(item.mergeRequest.url))] : null,
       h('h3', {}, t('detail.outcome')), h('p', {}, statusWord(item)),
       item.note ? h('p', {}, item.note) : null,
       item.completion?.reasons.length ? [h('h3', {}, t('detail.reasons')), h('ul', {}, item.completion.reasons.map((reason) => h('li', {}, h('pre', { class: 'wrap' }, reason))))] : null,

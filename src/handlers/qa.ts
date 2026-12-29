@@ -8,6 +8,7 @@
 // again, runs the suite, decides, and hands the environment to the operator's restore.
 import fs from 'node:fs';
 import path from 'node:path';
+import { ciEvidence, publishVerdict, type EvidenceFile } from '../codehost.ts';
 import type { Queryable } from '../db/pool.ts';
 import { emit, tx, type Actor } from '../events.ts';
 import { acquireLease, activeLease, addSeconds, releaseLease, transferLease, type Lease } from '../leases.ts';
@@ -85,7 +86,7 @@ async function runSuite(run: QaRun, healthy: () => Promise<boolean>): Promise<{ 
   return { suite, healthyAfter: await healthy() };
 }
 
-function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown, lead: LeadResult | null) {
+function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown, lead: LeadResult | null, ci: EvidenceFile[]) {
   return writeEvidence(path.join(run.ctx.dataDir, 'evidence', run.item.id), run.item.id, [
     { name: 'deployment.json', kind: 'deployment', content: JSON.stringify(deployment, null, 2) },
     { name: 'version.json', kind: 'version', content: JSON.stringify(verification, null, 2) },
@@ -93,8 +94,25 @@ function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verifica
     { name: 'suite-output.txt', kind: 'suite-output', content: suite?.output ?? '' },
     logs,
     ...classificationFile(lead),
+    // What the CI of the code host kept for this commit, when the run tests a merge request (WP-ADR-052).
+    ...ci,
     { name: 'verdict.json', kind: 'verdict', content: JSON.stringify(verdict, null, 2) },
   ]);
+}
+
+/** The verdict goes back to the merge request the run tested, when the profile asks for it; it never changes the run. */
+function reportToCodeHost(run: QaRun, judgement: DevJudgement, counts: string, level: VerificationLevel, manifestSha256: string, suite: SuiteResult | null): Promise<void> {
+  return publishVerdict(run.ctx, run.project, run.item, {
+    verdict: judgement.verdict,
+    commit: run.subject.commit,
+    counts,
+    level,
+    manifestSha256,
+    failures: (suite?.failures ?? []).map((failure) => failure.name),
+    environment: run.resource.id,
+    suiteKind: run.qa.suite.kind,
+    suiteRef: run.qa.suite.ref,
+  });
 }
 
 /**
@@ -344,7 +362,8 @@ async function composeQa(run: QaRun): Promise<void> {
   const lead = await analysed(run, () => classify(run, computed, finalSuite, verification.level, logs, [lease]));
   const classified = lead?.judgement ?? computed;
   const writing = ctx.now();
-  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter), lead);
+  const ci = await ciEvidence(ctx, run.project, item, subject.commit);
+  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter), lead, ci);
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
   await recordSeconds(ctx.db, item, 'evidence_collection', (collectingMs + ctx.now().getTime() - writing.getTime()) / 1000, ctx.now()).catch(() => undefined);
 
@@ -367,6 +386,7 @@ async function composeQa(run: QaRun): Promise<void> {
     for (const draft of tickets.envelopes) await submit(client, draft, ctx.now(), actor);
   });
   ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; environment ${restored ? 'restored' : 'QUARANTINED'}) -> ${followUp.type} ${followUp.id}${tickets.log}`);
+  await reportToCodeHost(run, judgement, counts, verification.level, evidence.manifestSha256, finalSuite);
 }
 
 /** Manual, first turn: ask an operator to deploy the exact commit, and wait without holding the environment. */
@@ -419,6 +439,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
   const lead = await analysed(run, () => classify(run, computed, finalSuite, verification.level, operatorLog, [lease, resourceLease]));
   const judgement = lead?.judgement ?? computed;
   const writing = ctx.now();
+  const ci = await ciEvidence(ctx, run.project, item, subject.commit);
   const evidence = writeQaEvidence(
     run,
     { commit: subject.commit, adapter: 'manual', ...recorded.details },
@@ -427,6 +448,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     { name: 'operator-log.txt', kind: 'logs', content: operatorLog },
     verdictRecord(run, judgement, computed, healthyAfter),
     lead,
+    ci,
   );
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
   await note(ctx, item, 'evidence_collection', writing, ctx.now());
@@ -459,6 +481,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     for (const draft of tickets.envelopes) await submit(client, draft, now, actor);
   });
   ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; ${restore ? `restore requested: ${restore.id}` : 'environment released'}) -> ${followUp.type} ${followUp.id}${tickets.log}`);
+  await reportToCodeHost(run, judgement, counts, verification.level, evidence.manifestSha256, finalSuite);
 }
 
 function readText(file: string): string {

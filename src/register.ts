@@ -4,6 +4,7 @@
 // already fail on the base branch, pins the QA suite and registers the project with its QA environment.
 import fs from 'node:fs';
 import path from 'node:path';
+import { verdictTemplateProblems } from './codehost.ts';
 import { REPO_ROOT } from './config.ts';
 import type { Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
@@ -184,6 +185,17 @@ export async function registerProject(db: Queryable, dataDir: string, file: stri
       : { ...declared, ...(declared.record ? { record: { ...declared.record, ...(kept !== undefined ? { template: kept } : {}) } } : {}) };
   }
 
+  let codeHost: ProjectProfile['codeHost'];
+  if (described.codeHost) {
+    const template = described.codeHost.feedbackTemplate;
+    if (template !== undefined) {
+      if (!fs.existsSync(template)) throw new ProfileError(loaded.files.join(' + '), [`codeHost.feedbackTemplate does not exist: ${template}`]);
+      const wrong = verdictTemplateProblems(fs.readFileSync(template, 'utf8'));
+      if (wrong.length > 0) throw new ProfileError(loaded.files.join(' + '), wrong.map((problem) => `codeHost.feedbackTemplate (${template}): ${problem}`));
+    }
+    codeHost = { ...described.codeHost, ...(template !== undefined ? { feedbackTemplate: insideHarness(template) ? path.relative(REPO_ROOT, template).replace(/\\/g, '/') : template } : {}) };
+  }
+
   const profile: ProjectProfile = {
     repo,
     defaultBranch: branch,
@@ -199,6 +211,7 @@ export async function registerProject(db: Queryable, dataDir: string, file: stri
     ...(tickets ? { tickets } : {}),
     ...(described.queue ? { queue: described.queue } : {}),
     ...(knowledge ? { knowledge } : {}),
+    ...(codeHost ? { codeHost } : {}),
   };
   await upsertProject(db, described.id, profile, now, actor);
   if (resource) await upsertResource(db, { id: resource.id, projectId: described.id, url: resource.url, baselineSha: baseSha }, now, actor);

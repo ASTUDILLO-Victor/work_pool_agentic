@@ -22,10 +22,12 @@ export interface EvidencePackage {
 
 const hashFile = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
-export function writeEvidence(dir: string, workItemId: string, files: Array<{ name: string; kind: string; content: string }>): EvidencePackage {
+export function writeEvidence(dir: string, workItemId: string, files: Array<{ name: string; kind: string; content: string | Buffer }>): EvidencePackage {
   fs.mkdirSync(dir, { recursive: true });
   const entries: EvidenceEntry[] = files.map((file) => {
     const target = path.join(dir, file.name);
+    // A name may sit in a folder of the package, as the artifacts of the CI do.
+    fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, file.content);
     return { path: file.name, kind: file.kind, sha256: hashFile(target), sizeBytes: fs.statSync(target).size };
   });

@@ -267,6 +267,21 @@ describe('registering a project from its profile', () => {
     assert.match(text({ path: 'app', branch: 'main', auth: { secret: 'TEAM_READ_TOKEN' } }), /repository\.auth only applies to a repository\.source read over https/, 'a local repository takes no token');
   });
 
+  test('a project declares its code host, and the template of what the harness writes there', async () => {
+    initRepo('app', { 'src/index.js': 'export const one = 1;\n' });
+    write('host/verdict.md', 'QA {{verdict}} on {{commit}}: {{counts}}\n{{#failures}}\n- {{name}}\n{{/failures}}\n');
+    const declared = { kind: 'gitlab', url: 'https://gitlab.example.com', project: 'team/shop', feedback: 'comment', feedbackTemplate: 'host/verdict.md', artifacts: { jobs: ['unit-tests'] } };
+    const registered = await registerProject(pool, dataDir, write('shop.json', { ...BASE, codeHost: declared }), new Date());
+    assert.deepEqual(registered.profile.codeHost, { ...declared, feedbackTemplate: path.join(dir, 'host', 'verdict.md') }, 'a server is registered without being called');
+    assert.deepEqual((await registerProject(pool, dataDir, write('quiet.json', { ...BASE, codeHost: { kind: 'gitlab', url: 'https://gitlab.example.com', project: '125' } }), new Date())).profile.codeHost, { kind: 'gitlab', url: 'https://gitlab.example.com', project: '125' }, 'without feedback, nothing will be written there');
+    assert.equal((await registerProject(pool, dataDir, write('plain.json', BASE), new Date())).profile.codeHost, undefined);
+
+    write('host/unknown.md', 'QA {{verdict}} by {{reviewer}}\n');
+    await assert.rejects(registerProject(pool, dataDir, write('unknown.json', { ...BASE, codeHost: { ...declared, feedbackTemplate: 'host/unknown.md' } }), new Date()), /codeHost\.feedbackTemplate \(.*unknown\.md\): it uses \{\{reviewer\}\}, which the harness does not provide/);
+    await assert.rejects(registerProject(pool, dataDir, write('missing.json', { ...BASE, codeHost: { ...declared, feedbackTemplate: 'host/nope.md' } }), new Date()), /codeHost\.feedbackTemplate does not exist/);
+    await assert.rejects(registerProject(pool, dataDir, write('wrong.json', { ...BASE, codeHost: { ...declared, feedback: 'always' } }), new Date()), /codeHost\.feedback is none .* or comment/);
+  });
+
   test('a project declares its knowledge base: a folder next to the profile, or a server and the tools to call', async () => {
     initRepo('app', { 'src/index.js': 'export const one = 1;\n' });
     write('kb/how-we-round.md', '# How we round\n\nOnce, when a total is shown.\n');

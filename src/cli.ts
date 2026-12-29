@@ -6,6 +6,8 @@ import path from 'node:path';
 import { API_PREFIX, apiToken, createApiServer, DEFAULT_API_PORT } from './api/server.ts';
 import { decideApproval, decider, inbox, staleReason } from './approvals.ts';
 import { composeBase, createBackup, restoreBackup, verifyBackup } from './backup.ts';
+import { codeHostFor, queueQaForMergeRequest } from './codehost.ts';
+import type { CodeHostProfile } from './codehost/types.ts';
 import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
 import { notifiersFor } from './notify.ts';
 import { listWorkers, requestStop, uncoveredRequirements, workerIds, workerState } from './workers.ts';
@@ -91,6 +93,10 @@ Work
                              pass and their assertions may not drop. Forbidden zones never open.
   submit qa --project <id> --branch <name> --goal "<what the change is meant to do>" [--class <name>]
                              Queue QA for the head of an existing branch. The goal guides any rework.
+  submit qa --project <id> --mr <number> [--goal "<text>"] [--class <name>]
+                             Queue QA for a merge request of the project's code host, at the head the host
+                             names; the goal defaults to its title. A newer head supersedes what is still
+                             pending of the older one (WP-ADR-052).
   --class <name>             The queue class of what you submit: hotfix (P0), merge-request and smoke (P1),
                              regression and performance (P2), nightly and maintenance (P3), or the ones of
                              the project's profile. A worker takes the highest priority first, then the
@@ -156,6 +162,13 @@ Product bugs in the team's tracker (WP-ADR-031)
                              The issue an approved ticket became, and its status in the tracker now.
                              Approving a ticket creates the issue exactly as proposed, unless one with
                              the same subject exists. The harness never edits nor closes an issue.
+
+Code host of a project (WP-ADR-052; optional, declared in its profile as "codeHost")
+  codehost check <project>   Ask the host, reading only: whose token it is and which project it sees, and
+                             what the harness will and will not write there.
+  codehost mr <project> <number>
+                             What the host says of a merge request now: its head, its files, and the jobs
+                             of that commit. Nothing is queued.
 
 Knowledge base of a project (WP-ADR-050; optional, declared in its profile as "knowledge")
   knowledge check <project>  Ask the base, reading only: that it answers and offers what the profile names.
@@ -361,11 +374,24 @@ async function specShow(pool: Pool, args: string[]): Promise<number> {
 
 async function submitQa(pool: Pool, args: string[]): Promise<number> {
   const projectId = option(args, '--project');
-  const branch = option(args, '--branch');
   const goal = option(args, '--goal');
-  // Without the intent of the change, a rework can only guess it (and did, from the branch name).
-  if (!projectId || !branch || !goal) throw new Error('submit qa needs --project, --branch and --goal.');
   const queueClass = option(args, '--class');
+  const mergeRequest = option(args, '--mr');
+  if (mergeRequest !== undefined) {
+    if (!projectId) throw new Error('submit qa --mr <number> needs --project.');
+    if (option(args, '--branch')) throw new Error('submit qa takes --mr <number> or --branch <name>, not both.');
+    const queued = await queueQaForMergeRequest(pool, { projectId, iid: Number(mergeRequest.replace(/^!/, '')), ...(goal ? { goal } : {}), ...(queueClass ? { queueClass } : {}) }, new Date(), person());
+    const { mergeRequest: found } = queued;
+    console.log(`Merge request !${found.iid}: ${found.title} (${found.sourceBranch} into ${found.targetBranch}${found.draft ? ', draft' : ''}).`);
+    console.log(queued.created
+      ? `Queued ${queued.id} (qa, ${queued.queueClass.name} ${queued.queueClass.priority}) for its head ${queued.commit.slice(0, 12)}, kept here as ${queued.branch}.`
+      : `Its head ${queued.commit.slice(0, 12)} is already queued for QA with this suite: ${queued.id}.`);
+    if (queued.superseded.length > 0) console.log(`It supersedes what was still pending of an older head: ${queued.superseded.join(', ')}.`);
+    return 0;
+  }
+  const branch = option(args, '--branch');
+  // Without the intent of the change, a rework can only guess it (and did, from the branch name).
+  if (!projectId || !branch || !goal) throw new Error('submit qa needs --project, --branch and --goal (or --mr <number>, for a merge request of the project\'s code host).');
   const queued = await queueQa(pool, { projectId, branch, goal, ...(queueClass ? { queueClass } : {}) }, new Date(), person());
   if (!queued.created) {
     console.log(`${branch} at ${queued.commit.slice(0, 12)} is already queued for QA with this suite: ${queued.id}.`);
@@ -542,6 +568,7 @@ function showRegistration(result: Registration): void {
   if (profile.qa) console.log(`QA: ${profile.qa.suite.kind} suite pinned at ${profile.qa.suite.ref.slice(0, 12)}; environment ${profile.qa.environment.resourceId}, deployed by ${profile.qa.environment.manual ? 'a person (deploy claim / deploy done)' : 'the harness with Docker Compose'}.`);
   else console.log('It declares no QA: its changes go from review to you.');
   console.log(profile.tracker ? `Product bugs: ${profile.tracker.kind} ${profile.tracker.url}, project ${profile.tracker.project}.` : 'It declares no tracker: its findings stay in the harness.');
+  if (profile.codeHost) console.log(`Code host: ${profile.codeHost.kind} ${profile.codeHost.url}, project ${profile.codeHost.project}. ${writesOnMergeRequests(profile.codeHost)} Check it with: npm run harness -- codehost check ${result.id}`);
   if (profile.knowledge) {
     const target = knowledgeTargetOf(profile.knowledge);
     console.log(`Knowledge base: ${profile.knowledge.kind === 'files' ? profile.knowledge.dir.replace(/\\/g, '/') : profile.knowledge.url}, read when an agent starts an item; ${target ? `an approved change gets the draft of its entry for ${describeTarget(target)}` : 'only read'}. Check it with: npm run harness -- knowledge check ${result.id}`);
@@ -580,6 +607,49 @@ async function ticketPropose(config: HarnessConfig, pool: Pool, args: string[]):
   const item = await getWorkItem(pool, id);
   if (!item) throw new Error(`No item ${id}.`);
   showProposed(item.type === 'qa' ? await proposeFromQaItem(pool, config.dataDir, id, option(args, '--test'), now, person()) : await proposeAgain(pool, id, now, person()));
+  return 0;
+}
+
+const writesOnMergeRequests = (profile: CodeHostProfile): string =>
+  (profile.feedback === 'comment' ? 'After each QA run of a merge request, its verdict is written there as one comment.' : 'Nothing is ever written there: the verdict of a QA run stays in the harness (set "feedback": "comment" in the profile to publish it).');
+
+/** codehost check: the code host of a project, asked without writing anything. */
+async function codeHostCheck(pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id || id.startsWith('--')) throw new Error('codehost check needs a project id.');
+  const profile = (await requireProject(pool, id)).profile.codeHost;
+  if (!profile) {
+    console.log(`Project ${id} declares no code host: QA is asked for by branch, and nothing is read from or written to a server.`);
+    return 0;
+  }
+  const probe = await codeHostFor(profile).probe();
+  console.log(`Project ${id}, code host (${profile.kind}): ${probe.project.name} (${probe.project.id}) at ${probe.project.url || profile.url}, read with the token of ${probe.user}.`);
+  console.log(writesOnMergeRequests(profile));
+  console.log(profile.artifacts ? `The artifacts of these CI jobs join the evidence of a merge request's QA: ${profile.artifacts.jobs.join(', ')}.` : 'No CI artifacts are kept with the evidence.');
+  return 0;
+}
+
+/** codehost mr: what the host says of a merge request now. Reads only. */
+async function codeHostMergeRequest(pool: Pool, args: string[]): Promise<number> {
+  const [id, number] = args.filter((arg) => !arg.startsWith('--'));
+  const iid = Number((number ?? '').replace(/^!/, ''));
+  if (!id || !Number.isInteger(iid) || iid <= 0) throw new Error('codehost mr needs a project id and the number of a merge request.');
+  const profile = (await requireProject(pool, id)).profile.codeHost;
+  if (!profile) throw new Error(`Project ${id} declares no code host.`);
+  const host = codeHostFor(profile);
+  const found = await host.mergeRequest(iid);
+  if (!found) {
+    console.log(`The project has no merge request !${iid}.`);
+    return 1;
+  }
+  console.log(`!${found.iid} ${found.title}`);
+  console.log(`  ${found.state}${found.draft ? ', draft' : ''}; ${found.sourceBranch} into ${found.targetBranch}${found.sameProject ? '' : ' (from a fork)'}`);
+  console.log(`  head ${found.headSha}`);
+  console.log(`  ${found.url}`);
+  const files = await host.changedFiles(iid);
+  console.log(`  ${files.length} file(s) changed${files.length > 0 ? `: ${files.slice(0, 15).join(', ')}${files.length > 15 ? `, and ${files.length - 15} more` : ''}` : ''}`);
+  const jobs = await host.jobs(found.headSha);
+  console.log(jobs.length === 0 ? '  no pipeline for that commit' : `  pipeline ${jobs[0]!.pipelineId}: ${jobs.map((job) => `${job.name} ${job.status}${job.artifactsBytes === null ? '' : ' (artifacts)'}`).join(', ')}`);
   return 0;
 }
 
@@ -1166,6 +1236,10 @@ async function main(argv: string[]): Promise<number> {
     case 'ticket':
       if (sub === 'propose') return withPool(config, (pool) => ticketPropose(config, pool, rest));
       if (sub === 'status') return withPool(config, (pool) => ticketStatus(pool, rest));
+      break;
+    case 'codehost':
+      if (sub === 'check') return withPool(config, (pool) => codeHostCheck(pool, rest));
+      if (sub === 'mr') return withPool(config, (pool) => codeHostMergeRequest(pool, rest));
       break;
     case 'knowledge':
       if (sub === 'check') return withPool(config, (pool) => knowledgeCheck(pool, rest));

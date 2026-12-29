@@ -1,5 +1,6 @@
 // Project registry: the profile the harness needs to work on a repository. Since workers run with no
 // settings source, the project context reaches the agent from here, not from the repository's CLAUDE.md.
+import type { CodeHostProfile } from './codehost/types.ts';
 import type { Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import type { KnowledgeProfile } from './knowledge/types.ts';
@@ -62,6 +63,8 @@ export interface ProjectProfile {
   queue?: QueueSettings;
   /** What the team wrote down about the project (WP-ADR-050). Without one, agents work from the code and the context alone. */
   knowledge?: KnowledgeProfile;
+  /** Where the team keeps its merge requests and pipelines (WP-ADR-052). Without one, QA is asked for by branch. */
+  codeHost?: CodeHostProfile;
 }
 
 export interface TicketSettings {

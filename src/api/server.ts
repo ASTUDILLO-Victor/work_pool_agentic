@@ -11,6 +11,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { decideApproval, inbox, StaleApprovalError, staleReason } from '../approvals.ts';
+import { mergeRequestOf, queueQaForMergeRequest, type CodeHostFactory } from '../codehost.ts';
+import { CodeHostError } from '../codehost/types.ts';
 import { REPO_ROOT } from '../config.ts';
 import type { Pool } from '../db/pool.ts';
 import type { Actor } from '../events.ts';
@@ -30,6 +32,7 @@ import { itemTimings, timingStats } from '../timings.ts';
 import { draftStaleReason } from '../tickets.ts';
 import { DraftError, readTicketFolder } from '../tracker/draft.ts';
 import { TrackerError } from '../tracker/types.ts';
+import { UpstreamError } from '../upstream.ts';
 import { listWorkers, requestStop, uncoveredRequirements, workerState } from '../workers.ts';
 
 export interface ApiContext {
@@ -41,6 +44,8 @@ export interface ApiContext {
   actor: Actor;
   /** Only show: every action is refused, and the screen offers none (a wall monitor, a preview). */
   readOnly?: boolean;
+  /** How the code host of a project is reached (WP-ADR-052). Default: codeHostFor. */
+  codeHosts?: CodeHostFactory;
   now: () => Date;
 }
 
@@ -120,6 +125,7 @@ function itemDetail(item: WorkItem) {
   const subject = (item.envelope.subject ?? null) as Subject | null;
   const ticket = ticketOf(item);
   const knowledge = knowledgeOf(item);
+  const mergeRequest = mergeRequestOf(item);
   const delivery = deliveryOf(item);
   const suite = suiteOverrideOf(item);
   const task = specTaskOf(item);
@@ -132,6 +138,7 @@ function itemDetail(item: WorkItem) {
     subject: subject && { repo: subject.repo, branch: subject.branch, base: subject.base, commit: subject.commit },
     ticket: ticket && { id: ticket.id, subject: ticket.subject, priority: ticket.priority, draft: path.join(ticket.dir, 'draft.md'), draftSha256: ticket.draft_sha256, attachments: ticket.attachments, tracker: ticket.tracker, tests: ticket.tests },
     knowledge: knowledge && { id: knowledge.id, title: knowledge.title, draft: draftFileOf(knowledge.dir, knowledge.target.kind), draftSha256: knowledge.draft_sha256, target: knowledge.target, source: knowledge.source },
+    mergeRequest: mergeRequest && { iid: mergeRequest.iid, title: mergeRequest.title, url: mergeRequest.url, headSha: mergeRequest.head_sha },
     delivery: delivery && { branch: delivery.branch, target: delivery.target, base: delivery.base, pushUrl: delivery.push_url, approvalId: delivery.approval_id, commits: delivery.replayed.length },
     suiteChange: suite && { ref: suite.ref, fromRef: suite.from_ref, repo: suite.subject.repo, branch: suite.subject.branch },
     spec: task && { change: task.change, index: task.index + 1, total: task.total },
@@ -181,6 +188,7 @@ async function projects(ctx: ApiContext, id?: string) {
       checks: profile.dev.checks.map((check) => [check.command, ...check.args].join(' ')),
       qa: profile.qa ? { suite: { kind: profile.qa.suite.kind, repo: profile.qa.suite.repo, ref: profile.qa.suite.ref }, environment: profile.qa.environment.resourceId, deployedBy: profile.qa.environment.manual ? 'person' : 'harness' } : null,
       tracker: profile.tracker ? { kind: profile.tracker.kind, url: profile.tracker.url, project: profile.tracker.project } : null,
+      codeHost: profile.codeHost ? { kind: profile.codeHost.kind, url: profile.codeHost.url, project: profile.codeHost.project, feedback: profile.codeHost.feedback ?? 'none', artifacts: profile.codeHost.artifacts?.jobs ?? [] } : null,
       knowledge: profile.knowledge ? { kind: profile.knowledge.kind, where: profile.knowledge.kind === 'files' ? profile.knowledge.dir : profile.knowledge.url, records: knowledgeTargetOf(profile.knowledge) } : null,
       queue: { classes: queueClassesOf(profile.queue), defaultClass: profile.queue?.defaultClass ?? DEFAULT_QUEUE_CLASS, maxConcurrent: profile.queue?.maxConcurrent ?? null },
       updatedAt: row.updated_at,
@@ -340,6 +348,11 @@ async function act(ctx: ApiContext, resource: string, id: string | undefined, ve
       const knowledgeQuery = text(body.kb);
       return queueDev(ctx.db, { projectId, goal, ...(risk ? { risk } : {}), ...(queueClass ? { queueClass } : {}), ...(knowledgeQuery ? { knowledgeQuery } : {}), allow: textList(body.allow), deny: textList(body.deny), reopen: textList(body.reopen) }, now, ctx.actor);
     }
+    if (body.type === 'qa' && body.mr !== undefined && body.mr !== null && body.mr !== '') {
+      // A merge request of the project's code host, at the head the host names (WP-ADR-052).
+      const queued = await queueQaForMergeRequest(ctx.db, { projectId, iid: Number(String(body.mr).replace(/^!/, '')), ...(goal ? { goal } : {}), ...(queueClass ? { queueClass } : {}) }, now, ctx.actor, ctx.codeHosts);
+      return { id: queued.id, created: queued.created, commit: queued.commit, superseded: queued.superseded, queueClass: queued.queueClass, branch: queued.branch, mergeRequest: { iid: queued.mergeRequest.iid, title: queued.mergeRequest.title, url: queued.mergeRequest.url } };
+    }
     if (body.type === 'qa') return queueQa(ctx.db, { projectId, goal, branch: text(body.branch) ?? '', ...(queueClass ? { queueClass } : {}) }, now, ctx.actor);
     throw new HttpError(400, 'type is "dev" (a change for an agent) or "qa" (QA of an existing branch).');
   }
@@ -437,7 +450,7 @@ function failure(error: unknown): { status: number; error: string } {
   const message = error instanceof Error ? error.message : String(error);
   if (error instanceof HttpError) return { status: error.status, error: message };
   if (error instanceof StaleApprovalError || error instanceof LeaseStateError) return { status: 409, error: message };
-  if (error instanceof TrackerError || error instanceof KnowledgeError) return { status: 502, error: message };
+  if (error instanceof TrackerError || error instanceof KnowledgeError || error instanceof CodeHostError || error instanceof UpstreamError) return { status: 502, error: message };
   if (error instanceof RequestError || error instanceof AdmissionError || error instanceof DraftError) return { status: 400, error: message };
   // What the domain refuses in its own words (an item that is not an approval, a project that is not registered).
   return error instanceof Error && !(error instanceof TypeError) && !('code' in error) ? { status: 422, error: message } : { status: 500, error: 'The harness could not answer that.' };

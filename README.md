@@ -158,6 +158,7 @@ Qué puede declarar:
 - **`tickets`:** `{ "template": "<archivo>" }`, la plantilla con la que el proyecto escribe sus tickets (WP-ADR-046).
 - **`queue`:** `{ "classes": { "<nombre>": "P0".."P3" }, "defaultClass": "<nombre>", "maxConcurrent": <n> }`, las clases de cola del proyecto y cuántos de sus items pueden estar en manos de workers a la vez (WP-ADR-049). Todo es opcional.
 - **`knowledge`:** la base de conocimiento del equipo, una carpeta de archivos o un servidor MCP (WP-ADR-050). Es opcional.
+- **`codeHost`:** el servidor donde el equipo tiene sus merge requests y sus pipelines (WP-ADR-052). Es opcional.
 
 Reglas del archivo:
 
@@ -508,6 +509,84 @@ Límites conocidos:
 - Si la base aceptó la entrada y el registro del Harness falló justo después, aprobar otra vez la envía de nuevo. Una carpeta reconoce la entrada que ya tiene; con un servidor depende de su propia detección de duplicados.
 - El cliente MCP está probado contra un servidor de prueba en esta máquina, con respuestas en JSON y por flujo de eventos. Todavía no contra el servidor real de un equipo: `knowledge check` es la primera prueba que conviene correr.
 
+## Proveedor de código (WP-ADR-052)
+
+Un proyecto puede declarar el servidor donde su equipo tiene los merge requests y los pipelines. Es opcional. Hoy el proveedor es GitLab, detrás de una interfaz que admite otros.
+
+```json
+"repository": { "source": "https://gitlab.example.com/team/app.git", "branch": "main", "auth": { "secret": "TEAM_READ_TOKEN", "user": "deploy-token-7" } },
+"codeHost": {
+  "kind": "gitlab",
+  "url": "https://gitlab.example.com",
+  "project": "team/app",
+  "feedback": "comment",
+  "artifacts": { "jobs": ["unit-tests"], "maxMegabytes": 50 }
+}
+```
+
+```
+npm run harness -- codehost check <proyecto>              # de quién es el token y qué proyecto ve; solo lee
+npm run harness -- codehost mr <proyecto> <número>        # lo que dice el servidor de un merge request ahora
+npm run harness -- submit qa --project <proyecto> --mr <número> [--goal "<texto>"]
+```
+
+Son dos credenciales distintas, y cada una va en su archivo:
+
+| Para qué | Dónde se declara | Qué token sirve |
+|---|---|---|
+| Leer el repositorio con git: refrescar la base, traer el commit de un merge request, comprobar una entrega | `repository.auth` | Un deploy token de solo lectura, o un token de acceso que pueda leer el repositorio |
+| Hablar con la API: leer merge requests y pipelines, bajar artefactos, comentar | `codeHost.secret` (por omisión `GITLAB_API_TOKEN`) | Un token de acceso. Un deploy token no puede usar la API |
+
+### QA de un merge request
+
+- **Se prueba el commit que el servidor nombra como cabeza del merge request, y ningún otro.** El Harness lo trae con el token de lectura y lo compara con lo que dijo la API; si el merge request se movió entre las dos lecturas, pregunta de nuevo.
+- **El objetivo es su título,** salvo que se indique otro con `--goal`.
+- **Una cabeza nueva reemplaza lo pendiente de la anterior;** la misma cabeza pedida dos veces es el mismo item.
+- **Lo que se rechaza antes de encolar nada:** un merge request cerrado o ya integrado, uno que apunta a otra rama que la base del proyecto, y uno que viene de otro proyecto (un fork).
+- **La cabeza queda en el clon del Harness** como la rama `mr/<número>`.
+- En la pantalla, "QA de un merge request" aparece en El pool cuando algún proyecto declara su proveedor.
+
+### Lo que el Harness escribe en el servidor
+
+Por omisión, nada: el veredicto de QA queda en el Harness. Con `"feedback": "comment"`, al terminar el QA de un merge request publica **un comentario** con lo que calculó el código y nada más:
+
+- el veredicto, el commit probado y cómo fueron las pruebas;
+- el ambiente, el nivel de verificación del despliegue, la suite y el manifiesto de la evidencia;
+- los nombres de las pruebas que fallaron (hasta 20), como texto: un nombre no puede mencionar a nadie ni ejecutar un comando del servidor;
+- un aviso si el merge request ya tiene otra cabeza que la probada.
+
+El texto sale de una plantilla, con la misma sintaxis que la del ticket: `feedbackTemplate` en el perfil, o `templates/codehost/verdict.en.md`.
+
+| Valor | Qué es |
+|---|---|
+| `verdict`, `passed` | El veredicto, y si fue aprobado |
+| `commit`, `commitFull` | El commit probado, corto y completo |
+| `counts` | Cómo fueron las pruebas, en pocas palabras |
+| `environment`, `level` | El ambiente de QA y el nivel de verificación del despliegue |
+| `suiteKind`, `suiteRef` | El tipo de suite y su versión fijada |
+| `manifest`, `item` | El manifiesto de la evidencia y el item de QA |
+| `failures`, `hasFailures`, `more` | Las pruebas fallidas (`name` de cada una), si hay alguna y cuántas quedaron fuera |
+| `moved`, `currentHead` | Si el merge request ya tiene otra cabeza, y cuál |
+
+Un comentario que no se pudo publicar no cambia nada del QA: queda el evento `codehost.feedback_failed` con el motivo. Uno publicado deja `codehost.feedback_published` con su dirección.
+
+### Artefactos de CI en la evidencia
+
+Con `artifacts.jobs`, el QA de un merge request guarda junto a su evidencia lo que dejó el CI para ese mismo commit:
+
+- `ci/jobs.json`: los jobs del pipeline más nuevo del commit, con su estado.
+- `ci/<job>-<id>.zip`: el archivo de artefactos de cada job nombrado, pedido por el id del job y nunca por la rama.
+- `ci/notes.txt`: lo que no se pudo obtener (un job que no existe, uno sin artefactos, uno que pasa el límite de tamaño, el servidor caído).
+
+Todo entra en el manifiesto de la evidencia con su hash. El límite por archivo es de 50 MB, o el que indique `maxMegabytes`. Que falte un artefacto nunca cambia el veredicto.
+
+Límites conocidos:
+
+- El adaptador está probado contra un servidor de prueba en esta máquina, y la lectura con git contra un servidor git de prueba que exige el token. Todavía no contra el servidor real de un equipo: `codehost check` es la primera prueba, y solo lee.
+- El Harness no dispara pipelines ni lee sus registros: solo guarda los artefactos de los jobs nombrados.
+- No hay bloqueo del merge request según el veredicto (los "status checks" del servidor): el comentario informa, no impide.
+- El QA de un merge request se pide a mano, por línea de comandos o desde la pantalla. Que lo pida el servidor por su cuenta es lo que agregan los webhooks.
+
 ## Clases de cola y tiempos por etapa (WP-ADR-049)
 
 Un worker toma siempre lo de mayor prioridad y, dentro de ella, lo más antiguo. La prioridad sale de la **clase de cola** con la que se encola el trabajo:
@@ -600,7 +679,7 @@ Lo mismo que hace la línea de comandos, en JSON, para la pantalla y para lo que
 | Dirección | Qué devuelve |
 |---|---|
 | `GET /api/v1/summary` | Items por estado, la bandeja, los workers, los ambientes y el trabajo que ningún worker vivo puede tomar |
-| `GET /api/v1/projects` y `/projects/<id>` | Los proyectos registrados: repositorio, rama base, checks, QA, gestor y base de conocimiento |
+| `GET /api/v1/projects` y `/projects/<id>` | Los proyectos registrados: repositorio, rama base, checks, QA, gestor, proveedor de código y base de conocimiento |
 | `GET /api/v1/environments` y `/environments/<id>` | Estado, baseline, quién lo tiene reservado y por qué está en cuarentena; con el id, sus despliegues y reservas |
 | `GET /api/v1/work-items` | Items, del más nuevo al más viejo. Filtros: `project`, `status`, `type`, `pool` (varios con coma) y `limit` |
 | `GET /api/v1/work-items/<id>` | El item, su cadena completa, su resultado, sus corridas, su evidencia y cuánto tardó cada etapa |
@@ -620,11 +699,11 @@ Las acciones son `POST` con cuerpo JSON, y siguen las mismas reglas que sus coma
 | `POST /api/v1/deployments/<id>/claim` | `{}` | `deploy claim` |
 | `POST /api/v1/deployments/<id>/done` y `/failed` | `{ "commit"?, "note"?, "log"? }` | `deploy done` y `deploy failed` |
 | `POST /api/v1/deployments/<id>/cancel` | `{ "note" }` | `deploy cancel` |
-| `POST /api/v1/work-items` | `{ "type": "dev", "project", "goal", "risk"?, "class"?, "kb"? }` o `{ "type": "qa", "project", "branch", "goal", "class"? }` | `submit dev` y `submit qa` |
+| `POST /api/v1/work-items` | `{ "type": "dev", "project", "goal", "risk"?, "class"?, "kb"? }`, `{ "type": "qa", "project", "branch", "goal", "class"? }` o `{ "type": "qa", "project", "mr", "goal"?, "class"? }` | `submit dev`, `submit qa --branch` y `submit qa --mr` |
 | `POST /api/v1/work-items/<id>/prioritize` | `{ "class" }` | `prioritize` |
 | `POST /api/v1/workers/stop` | `{ "id"? }` | `worker stop` |
 
-Una aprobación cuyo contenido cambió responde 409; un pedido mal armado, 400; un gestor de incidencias o una base de conocimiento que no responde, 502.
+Una aprobación cuyo contenido cambió responde 409; un pedido mal armado, 400; un gestor de incidencias, una base de conocimiento o un proveedor de código que no responde, 502.
 
 Nunca confía en el origen de un pedido:
 
@@ -762,7 +841,9 @@ src/queue.ts, src/leases.ts      work items y leases con fencing
 src/events.ts                    registro de eventos encadenado por hash
 src/guard/                       guardia de política (decisión pura + hook)
 src/handlers/                    spec, dev, review, qa (con el Lead), delivery; veredictos y traspasos
-src/upstream.ts, src/delivery.ts espejo de la rama del equipo y entrega con push manual (WP-ADR-032)
+src/upstream.ts, src/delivery.ts espejo de la rama del equipo, lectura con token de solo lectura y entrega con push manual (WP-ADR-032 y 052)
+src/codehost/, src/codehost.ts   proveedor de código (GitLab): QA de un merge request, artefactos de CI en la evidencia y comentario del veredicto (WP-ADR-052)
+templates/codehost/              la plantilla del comentario que se usa cuando un proyecto no declara la suya
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash
