@@ -15,7 +15,10 @@ import { REPO_ROOT } from '../config.ts';
 import type { Pool } from '../db/pool.ts';
 import type { Actor } from '../events.ts';
 import { diffText } from '../git.ts';
-import { deliveryOf, deploymentAskOf, specTaskOf, suiteOverrideOf, ticketOf, type Subject } from '../handlers/followups.ts';
+import { deliveryOf, deploymentAskOf, knowledgeOf, specTaskOf, suiteOverrideOf, ticketOf, type Subject } from '../handlers/followups.ts';
+import { entryStaleReason } from '../knowledge.ts';
+import { draftFileOf, draftText, readDraftFolder } from '../knowledge/draft.ts';
+import { KnowledgeError, targetOf as knowledgeTargetOf } from '../knowledge/types.ts';
 import { LeaseStateError, toLease, type Lease } from '../leases.ts';
 import { getProject } from '../projects.ts';
 import { cancelDeployment, claimDeployment, openDeployments, reportDeployment } from '../qa/deploy-manual.ts';
@@ -83,6 +86,7 @@ export function refusal(request: { method?: string | undefined; headers: http.In
 const approvalKind = (item: WorkItem): string => {
   if (item.type !== 'approval') return item.type;
   if (ticketOf(item)) return 'ticket';
+  if (knowledgeOf(item)) return 'knowledge';
   if (item.envelope.approves === 'spec') return 'spec';
   if (item.envelope.approves === 'suite') return 'suite';
   if (deliveryOf(item)) return 'delivery';
@@ -115,6 +119,7 @@ function itemSummary(item: WorkItem) {
 function itemDetail(item: WorkItem) {
   const subject = (item.envelope.subject ?? null) as Subject | null;
   const ticket = ticketOf(item);
+  const knowledge = knowledgeOf(item);
   const delivery = deliveryOf(item);
   const suite = suiteOverrideOf(item);
   const task = specTaskOf(item);
@@ -126,6 +131,7 @@ function itemDetail(item: WorkItem) {
     resourceId: item.resourceId,
     subject: subject && { repo: subject.repo, branch: subject.branch, base: subject.base, commit: subject.commit },
     ticket: ticket && { id: ticket.id, subject: ticket.subject, priority: ticket.priority, draft: path.join(ticket.dir, 'draft.md'), draftSha256: ticket.draft_sha256, attachments: ticket.attachments, tracker: ticket.tracker, tests: ticket.tests },
+    knowledge: knowledge && { id: knowledge.id, title: knowledge.title, draft: draftFileOf(knowledge.dir, knowledge.target.kind), draftSha256: knowledge.draft_sha256, target: knowledge.target, source: knowledge.source },
     delivery: delivery && { branch: delivery.branch, target: delivery.target, base: delivery.base, pushUrl: delivery.push_url, approvalId: delivery.approval_id, commits: delivery.replayed.length },
     suiteChange: suite && { ref: suite.ref, fromRef: suite.from_ref, repo: suite.subject.repo, branch: suite.subject.branch },
     spec: task && { change: task.change, index: task.index + 1, total: task.total },
@@ -175,6 +181,7 @@ async function projects(ctx: ApiContext, id?: string) {
       checks: profile.dev.checks.map((check) => [check.command, ...check.args].join(' ')),
       qa: profile.qa ? { suite: { kind: profile.qa.suite.kind, repo: profile.qa.suite.repo, ref: profile.qa.suite.ref }, environment: profile.qa.environment.resourceId, deployedBy: profile.qa.environment.manual ? 'person' : 'harness' } : null,
       tracker: profile.tracker ? { kind: profile.tracker.kind, url: profile.tracker.url, project: profile.tracker.project } : null,
+      knowledge: profile.knowledge ? { kind: profile.knowledge.kind, where: profile.knowledge.kind === 'files' ? profile.knowledge.dir : profile.knowledge.url, records: knowledgeTargetOf(profile.knowledge) } : null,
       queue: { classes: queueClassesOf(profile.queue), defaultClass: profile.queue?.defaultClass ?? DEFAULT_QUEUE_CLASS, maxConcurrent: profile.queue?.maxConcurrent ?? null },
       updatedAt: row.updated_at,
     });
@@ -287,7 +294,7 @@ async function act(ctx: ApiContext, resource: string, id: string | undefined, ve
   const note = text(body.note);
   if (resource === 'approvals' && id && (verb === 'approve' || verb === 'reject')) {
     if (verb === 'reject' && !note) throw new HttpError(400, 'Rejecting needs a note with the reason.');
-    const result = await decideApproval(ctx.db, id, verb === 'approve' ? 'approved' : 'rejected', ctx.actor, note, now, { revise: body.revise === true });
+    const result = await decideApproval(ctx.db, id, verb === 'approve' ? 'approved' : 'rejected', ctx.actor, note, now, { revise: body.revise === true, dataDir: ctx.dataDir });
     return {
       id,
       decision: verb === 'approve' ? 'approved' : 'rejected',
@@ -298,6 +305,7 @@ async function act(ctx: ApiContext, resource: string, id: string | undefined, ve
       queued: result.queued,
       notices: result.notices,
       issue: result.issue ? { id: result.issue.issue.id, url: result.issue.issue.url, status: result.issue.issue.status, created: result.issue.created } : null,
+      entry: result.entry ? { ref: result.entry.ref, created: result.entry.created } : null,
     };
   }
   if (resource === 'deployments' && id && verb) {
@@ -329,7 +337,8 @@ async function act(ctx: ApiContext, resource: string, id: string | undefined, ve
     const queueClass = text(body.class);
     if (body.type === 'dev') {
       const risk = text(body.risk);
-      return queueDev(ctx.db, { projectId, goal, ...(risk ? { risk } : {}), ...(queueClass ? { queueClass } : {}), allow: textList(body.allow), deny: textList(body.deny), reopen: textList(body.reopen) }, now, ctx.actor);
+      const knowledgeQuery = text(body.kb);
+      return queueDev(ctx.db, { projectId, goal, ...(risk ? { risk } : {}), ...(queueClass ? { queueClass } : {}), ...(knowledgeQuery ? { knowledgeQuery } : {}), allow: textList(body.allow), deny: textList(body.deny), reopen: textList(body.reopen) }, now, ctx.actor);
     }
     if (body.type === 'qa') return queueQa(ctx.db, { projectId, goal, branch: text(body.branch) ?? '', ...(queueClass ? { queueClass } : {}) }, now, ctx.actor);
     throw new HttpError(400, 'type is "dev" (a change for an agent) or "qa" (QA of an existing branch).');
@@ -342,13 +351,24 @@ async function act(ctx: ApiContext, resource: string, id: string | undefined, ve
 
 const MAX_DIFF_CHARS = 300_000;
 
-/** What a person reads before deciding: the draft of a ticket as it is now, or the diff of a change. */
+/** What a person reads before deciding: the draft of a ticket or of a knowledge base entry as it is now, or the diff of a change. */
 async function approvalMaterial(ctx: ApiContext, id: string, what: string): Promise<unknown> {
   const item = await getWorkItem(ctx.db, id);
   if (!item || item.type !== 'approval') return notFound(`Approval ${id}`);
   if (what === 'draft') {
+    const knowledge = knowledgeOf(item);
+    if (knowledge) {
+      const file = draftFileOf(knowledge.dir, knowledge.target.kind);
+      const shared = { id, kind: 'knowledge', subject: knowledge.title, priority: null, attachments: [], file, target: knowledge.target, proposedSha256: knowledge.draft_sha256 };
+      try {
+        const folder = readDraftFolder(knowledge.dir, knowledge.target, knowledge.filename ?? undefined);
+        return { ...shared, description: draftText(folder.draft), currentSha256: folder.hash, stale: entryStaleReason(knowledge) };
+      } catch (error) {
+        return { ...shared, description: null, currentSha256: null, stale: (error as Error).message };
+      }
+    }
     const ticket = ticketOf(item);
-    if (!ticket) return notFound(`A ticket draft for ${id}`);
+    if (!ticket) return notFound(`A draft for ${id}`);
     const stale = draftStaleReason(ticket);
     try {
       const folder = readTicketFolder(ticket.dir);
@@ -417,7 +437,7 @@ function failure(error: unknown): { status: number; error: string } {
   const message = error instanceof Error ? error.message : String(error);
   if (error instanceof HttpError) return { status: error.status, error: message };
   if (error instanceof StaleApprovalError || error instanceof LeaseStateError) return { status: 409, error: message };
-  if (error instanceof TrackerError) return { status: 502, error: message };
+  if (error instanceof TrackerError || error instanceof KnowledgeError) return { status: 502, error: message };
   if (error instanceof RequestError || error instanceof AdmissionError || error instanceof DraftError) return { status: 400, error: message };
   // What the domain refuses in its own words (an item that is not an approval, a project that is not registered).
   return error instanceof Error && !(error instanceof TypeError) && !('code' in error) ? { status: 422, error: message } : { status: 500, error: 'The harness could not answer that.' };

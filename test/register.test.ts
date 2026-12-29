@@ -256,6 +256,27 @@ describe('registering a project from its profile', () => {
     await assert.rejects(registerProject(pool, dataDir, write('shape.json', { ...BASE, tickets: { language: 'es' } }), new Date()), /tickets\.template is the file with the text/);
   });
 
+  test('a project declares its knowledge base: a folder next to the profile, or a server and the tools to call', async () => {
+    initRepo('app', { 'src/index.js': 'export const one = 1;\n' });
+    write('kb/how-we-round.md', '# How we round\n\nOnce, when a total is shown.\n');
+    write('kb/entry.md', '# {{title}}\n\n{{summary}}\n\n{{#files}}\n- {{path}}\n{{/files}}\n');
+    const folder = await registerProject(pool, dataDir, write('shop.json', { ...BASE, knowledge: { kind: 'files', dir: 'kb', recordDir: 'kb/changes', template: 'kb/entry.md', context: { maxEntries: 3 } } }), new Date());
+    assert.deepEqual(folder.profile.knowledge, { kind: 'files', dir: path.join(dir, 'kb'), recordDir: path.join(dir, 'kb', 'changes'), template: path.join(dir, 'kb', 'entry.md'), context: { maxEntries: 3 } }, 'its paths are relative to the profile file');
+    assert.deepEqual((await requireProject(pool, 'shop-api')).profile.knowledge, folder.profile.knowledge);
+
+    const server = { kind: 'mcp', url: 'https://kb.example.com/mcp', tokenSecret: 'KB_TOKEN', search: { tool: 'search', arguments: { project: 'SHOP', q: '{{query}}', top: '{{limit}}' } }, record: { tool: 'create', arguments: { title: '{{title}}', commits: '{{commitShas}}', text: '{{body}}' }, template: 'kb/entry.md' } };
+    const remote = await registerProject(pool, dataDir, write('remote.json', { ...BASE, knowledge: server }), new Date());
+    assert.deepEqual(remote.profile.knowledge, { ...server, record: { ...server.record, template: path.join(dir, 'kb', 'entry.md') } }, 'a server is registered without being called, and the profile names its token, never holds it');
+    assert.equal((await registerProject(pool, dataDir, write('plain.json', BASE), new Date())).profile.knowledge, undefined, 'none declared: the project works from its code and context');
+
+    await assert.rejects(registerProject(pool, dataDir, write('nodir.json', { ...BASE, knowledge: { kind: 'files', dir: 'nope' } }), new Date()), /knowledge\.dir is not a folder/);
+    await assert.rejects(registerProject(pool, dataDir, write('notemplate.json', { ...BASE, knowledge: { kind: 'files', dir: 'kb', template: 'kb/nope.md' } }), new Date()), /the template of knowledge base entries does not exist/);
+    write('kb/unknown.md', '# {{title}}\n\nBy {{author}}\n');
+    await assert.rejects(registerProject(pool, dataDir, write('unknown.json', { ...BASE, knowledge: { kind: 'files', dir: 'kb', template: 'kb/unknown.md' } }), new Date()), /it uses \{\{author\}\}, which the harness does not provide/);
+    await assert.rejects(registerProject(pool, dataDir, write('noquery.json', { ...BASE, knowledge: { ...server, search: { tool: 'search', arguments: { q: 'fixed' } } } }), new Date()), /knowledge\.search\.arguments must use \{\{query\}\}/);
+    await assert.rejects(registerProject(pool, dataDir, write('clear.json', { ...BASE, knowledge: { ...server, url: 'http://kb.example.com/mcp' } }), new Date()), /knowledge\.url must be https/);
+  });
+
   test('a repository, a branch or a suite that is not there stops the registration before anything is recorded', async () => {
     const file = write('shop.json', BASE);
     await assert.rejects(registerProject(pool, dataDir, file, new Date()), /is not a git repository/);

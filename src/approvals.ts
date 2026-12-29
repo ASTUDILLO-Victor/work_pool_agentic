@@ -7,7 +7,10 @@ import type { Pool, PoolClient, Queryable } from './db/pool.ts';
 import { planDelivery, pushCommand, type PushCommand } from './delivery.ts';
 import { canonicalJson, emit, tx, type Actor } from './events.ts';
 import { branchExists, diffText, git, headSha, sha256 } from './git.ts';
-import { approvalItem, deliveryOf, specRevisionItem, specTaskItem, specTaskOf, suiteOverrideOf, ticketOf, type Subject, type TicketRef } from './handlers/followups.ts';
+import { approvalItem, deliveryOf, knowledgeOf, specRevisionItem, specTaskItem, specTaskOf, suiteOverrideOf, ticketOf, type KnowledgeRef, type Subject, type TicketRef } from './handlers/followups.ts';
+import { entryStaleReason, knowledgeFor, proposalAfterDecision, type KnowledgeFactory } from './knowledge.ts';
+import { readDraftFolder } from './knowledge/draft.ts';
+import { describeTarget, sameTarget as sameKnowledgeTarget, targetOf as knowledgeTargetOf, type Recorded } from './knowledge/types.ts';
 import { requireProject, upsertProject } from './projects.ts';
 import { closeHumanItem, getWorkItem, submit, type WorkItem, type WorkItemEnvelope } from './queue.ts';
 import type { SpecPlan } from './spec/plan.ts';
@@ -61,6 +64,8 @@ export interface DecisionResult {
   notices: string[];
   /** For an approved ticket (WP-ADR-031): the issue in the tracker, created now or found already there. */
   issue?: Filed | null;
+  /** For an approved knowledge base entry (WP-ADR-050): what it became in the base. */
+  entry?: Recorded | null;
 }
 
 const approvesSpec = (item: WorkItem): boolean => item.envelope.approves === 'spec';
@@ -187,6 +192,69 @@ async function decideTicket(db: Pool, item: WorkItem, ticket: TicketRef, decisio
   }
 }
 
+const KNOWLEDGE_LOCK_KEY = 727_050;
+
+/**
+ * Deciding on a knowledge base entry (WP-ADR-050, an A4 action). Approving covers the draft exactly
+ * as it was proposed and the place it was proposed for: if its text changed since, or the project now
+ * records elsewhere, the approval is refused. Only then the base is written to, and what it answered
+ * goes into the ledger. The write comes before the record: a folder of files finds the entry already
+ * there if the record failed and the person approves again; a server is asked again, and its own
+ * duplicate detection is what stands between that and a second entry.
+ */
+async function decideKnowledge(db: Pool, item: WorkItem, knowledge: KnowledgeRef, decision: 'approved' | 'rejected', actor: Actor, note: string | undefined, now: Date, bases: KnowledgeFactory): Promise<DecisionResult> {
+  const binding = { knowledge: knowledge.id, draft_sha256: knowledge.draft_sha256, target: knowledge.target };
+  const subjectHash = sha256(canonicalJson({ subject: binding, policy: APPROVAL_POLICY_VERSION }));
+  const lock = await db.connect();
+  try {
+    await lock.query('SELECT pg_advisory_lock($1, hashtext($2))', [KNOWLEDGE_LOCK_KEY, item.id]);
+    const current = await getWorkItem(db, item.id);
+    if (current?.status !== 'queued') throw new StaleApprovalError(`${item.id} is not waiting for a person (${current?.status ?? 'gone'}).`);
+
+    let recorded: Recorded | null = null;
+    if (decision === 'approved') {
+      const again = `Propose it as it is now with: npm run harness -- knowledge propose ${item.id}`;
+      const stale = entryStaleReason(knowledge);
+      if (stale) throw new StaleApprovalError(`Approval refused: ${stale}. ${again}`);
+      const project = await requireProject(db, item.projectId);
+      const profile = project.profile.knowledge;
+      const target = profile ? knowledgeTargetOf(profile) : null;
+      if (!profile || !target || !sameKnowledgeTarget(target, knowledge.target)) throw new StaleApprovalError(`Approval refused: project ${project.id} no longer records its knowledge in ${describeTarget(knowledge.target)}. ${again}`);
+      recorded = await bases(profile).record(readDraftFolder(knowledge.dir, knowledge.target, knowledge.filename ?? undefined).draft);
+    }
+
+    const closed = await tx(db, async (client) => {
+      await client.query(
+        'INSERT INTO approvals (work_item_id, decision, subject, subject_hash, decided_by, decided_at, note) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [item.id, decision, binding, subjectHash, actor.id, now, note ?? null],
+      );
+      const entry = recorded ? { entry: recorded.ref } : {};
+      const done = await closeHumanItem(client, item.id, { status: 'completed', verdict: decision === 'approved' ? 'PASSED' : 'FAILED', details: { decision, subjectHash, note: note ?? null, ...entry } }, now, actor);
+      emit(client, { type: 'approval.decided', actor, occurredAt: now, projectId: item.projectId, workItemId: item.id, payload: { decision, subjectHash, commit: null, policy: APPROVAL_POLICY_VERSION } });
+      if (recorded) {
+        emit(client, {
+          type: recorded.created ? 'knowledge.entry_recorded' : 'knowledge.entry_found',
+          actor,
+          occurredAt: now,
+          projectId: item.projectId,
+          workItemId: item.id,
+          payload: { ...entry, target: knowledge.target, knowledge: knowledge.id, draft_sha256: knowledge.draft_sha256, key: knowledge.key, source: knowledge.source, title: knowledge.title },
+        });
+      }
+      return done;
+    });
+    const notices = recorded
+      ? [recorded.created
+        ? `Registered in the knowledge base (${describeTarget(knowledge.target)}): ${recorded.ref}`
+        : `Nothing was written: the knowledge base already had this entry (${recorded.ref}). It is recorded as the entry of this change.`]
+      : [`Nothing was written to the knowledge base. The draft stays in ${knowledge.dir}.`];
+    return { item: closed, subjectHash, mergeCommand: null, push: null, queued: [], notices, entry: recorded };
+  } finally {
+    await lock.query('SELECT pg_advisory_unlock($1, hashtext($2))', [KNOWLEDGE_LOCK_KEY, item.id]).catch(() => undefined);
+    lock.release();
+  }
+}
+
 export async function decideApproval(
   db: Pool,
   itemId: string,
@@ -194,7 +262,8 @@ export async function decideApproval(
   actor: Actor,
   note: string | undefined,
   now: Date,
-  options: { revise?: boolean; trackers?: TrackerFactory } = {},
+  /** `dataDir`: where the draft of a knowledge base entry is written when the decision closes a change (WP-ADR-050); without it none is drafted. */
+  options: { revise?: boolean; trackers?: TrackerFactory; knowledge?: KnowledgeFactory; dataDir?: string } = {},
 ): Promise<DecisionResult> {
   const item = await getWorkItem(db, itemId);
   if (!item || item.type !== 'approval') throw new Error(`${itemId} is not an approval item.`);
@@ -208,12 +277,18 @@ export async function decideApproval(
   if (revise && !note?.trim()) throw new Error('--revise needs --note with the changes you want.');
   const ticket = ticketOf(item);
   if (ticket) return decideTicket(db, item, ticket, decision, actor, note, now, options.trackers ?? trackerFor);
+  const knowledge = knowledgeOf(item);
+  if (knowledge) return decideKnowledge(db, item, knowledge, decision, actor, note, now, options.knowledge ?? knowledgeFor);
 
   if (decision === 'approved' && subject) {
     const reason = staleReason(subject);
     if (reason) throw new StaleApprovalError(`Approval refused: ${reason}. Submit the change again so it is reviewed and tested as it is now.`);
   }
   const subjectHash = subject ? sha256(canonicalJson({ subject, policy: APPROVAL_POLICY_VERSION })) : null;
+  // A change that closes here gets the draft of its entry for the project's knowledge base (WP-ADR-050).
+  const entry = decision === 'approved' && options.dataDir
+    ? await proposalAfterDecision(db, options.dataDir, item, await requireProject(db, item.projectId), actor, now)
+    : { envelope: null, notice: null };
 
   const { closed, queued, notices, project } = await tx(db, async (client) => {
     await client.query(
@@ -241,6 +316,11 @@ export async function decideApproval(
         queued.push({ id: plan.envelope.id, description: `delivery to ${target}: the change is replayed on ${target} and checked${project.profile.qa ? ' and tested' : ''} again; then you approve the push` });
       }
     }
+    if (entry.envelope) {
+      await submit(client, entry.envelope, now, actor);
+      queued.push({ id: entry.envelope.id, description: 'the entry that describes this change for the knowledge base: read its draft, then approve or reject it' });
+    }
+    if (entry.notice) notices.push(entry.notice);
     return { closed: done, queued, notices, project };
   });
 

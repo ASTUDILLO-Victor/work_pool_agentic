@@ -9,6 +9,7 @@ import type { Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import { branchExists, git, headSha } from './git.ts';
 import { checkEnvironment, jestFailures, resolveCommand, runSetup } from './handlers/context.ts';
+import { entryTemplateProblems } from './knowledge/draft.ts';
 import { runProcess } from './process.ts';
 import { baselineChecks, contextText, loadProfileFile, ProfileError, type ProfileFile } from './profile-file.ts';
 import { getProject, upsertProject, type ProjectProfile, type SetupCommand } from './projects.ts';
@@ -165,6 +166,24 @@ export async function registerProject(db: Queryable, dataDir: string, file: stri
     tickets = { ...described.tickets, template: insideHarness(template) ? path.relative(REPO_ROOT, template).replace(/\\/g, '/') : template };
   }
 
+  let knowledge: ProjectProfile['knowledge'];
+  if (described.knowledge) {
+    const declared = described.knowledge;
+    const wrong: string[] = [];
+    if (declared.kind === 'files' && !(fs.existsSync(declared.dir) && fs.statSync(declared.dir).isDirectory())) wrong.push(`knowledge.dir is not a folder: ${declared.dir}`);
+    const template = declared.kind === 'files' ? declared.template : declared.record?.template;
+    if (template !== undefined) {
+      if (!fs.existsSync(template)) wrong.push(`the template of knowledge base entries does not exist: ${template}`);
+      else wrong.push(...entryTemplateProblems(fs.readFileSync(template, 'utf8')).map((problem) => `the template of knowledge base entries (${template}): ${problem}`));
+    }
+    if (wrong.length > 0) throw new ProfileError(loaded.files.join(' + '), wrong);
+    // A template of the harness itself is recorded relative to it, so the registration survives a move of the installation.
+    const kept = template !== undefined && insideHarness(template) ? path.relative(REPO_ROOT, template).replace(/\\/g, '/') : template;
+    knowledge = declared.kind === 'files'
+      ? { ...declared, ...(kept !== undefined ? { template: kept } : {}) }
+      : { ...declared, ...(declared.record ? { record: { ...declared.record, ...(kept !== undefined ? { template: kept } : {}) } } : {}) };
+  }
+
   const profile: ProjectProfile = {
     repo,
     defaultBranch: branch,
@@ -179,6 +198,7 @@ export async function registerProject(db: Queryable, dataDir: string, file: stri
     ...(tracker ? { tracker } : {}),
     ...(tickets ? { tickets } : {}),
     ...(described.queue ? { queue: described.queue } : {}),
+    ...(knowledge ? { knowledge } : {}),
   };
   await upsertProject(db, described.id, profile, now, actor);
   if (resource) await upsertResource(db, { id: resource.id, projectId: described.id, url: resource.url, baselineSha: baseSha }, now, actor);

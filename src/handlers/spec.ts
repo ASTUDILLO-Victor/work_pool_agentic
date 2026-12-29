@@ -8,6 +8,7 @@ import { tx } from '../events.ts';
 import { addWorktree, changedFiles, commitAll, diffText, headSha, removeWorktree, sha256 } from '../git.ts';
 import { matchesAny } from '../glob.ts';
 import { DEFAULT_EXTRA_TOOLS } from '../guard/policy.ts';
+import { consult } from '../knowledge/consult.ts';
 import type { Lease } from '../leases.ts';
 import { DEFAULT_SPEC_SETTINGS, requireProject } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
@@ -108,6 +109,7 @@ export async function handleSpec(ctx: HandlerContext, item: WorkItem, lease: Lea
       scopeAllow: project.profile.dev.scopeAllow,
       scopeDeny: project.profile.dev.scopeDeny,
       ...(project.profile.dev.maxDiffLines !== undefined ? { maxDiffLines: project.profile.dev.maxDiffLines } : {}),
+      knowledge: await consult(ctx, project, item),
     }),
     appendSystemPrompt: projectContext(project.profile, root),
     model: ctx.model,

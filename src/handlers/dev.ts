@@ -5,6 +5,7 @@ import { tx } from '../events.ts';
 import { addWorktree, changedFiles, commitAll, diffLineCount, diffText, headSha, removeWorktree, sha256 } from '../git.ts';
 import { matchesAny } from '../glob.ts';
 import { ALWAYS_DENIED_WRITES, DEFAULT_EXTRA_TOOLS } from '../guard/policy.ts';
+import { consult } from '../knowledge/consult.ts';
 import type { Lease } from '../leases.ts';
 import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
@@ -73,7 +74,7 @@ export async function handleDev(ctx: HandlerContext, item: WorkItem, lease: Leas
   const request: RunRequest = {
     runId: await nextRunId(ctx.db, item.id),
     cwd: root,
-    prompt: devPrompt(item),
+    prompt: devPrompt(item, await consult(ctx, project, item)),
     appendSystemPrompt: projectContext(project.profile, root),
     model: ctx.model,
     effort: settings.effort,

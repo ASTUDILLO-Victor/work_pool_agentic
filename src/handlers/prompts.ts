@@ -1,5 +1,6 @@
 // Prompts the harness sends. They state the task and its limits; the project context goes in the
 // system prompt (see projects.ts), and the result format in the JSON schema.
+import { knowledgeLines, type Consulted } from '../knowledge/prompt.ts';
 import type { WorkItem } from '../queue.ts';
 import { PLAN_FILE } from '../spec/plan.ts';
 import { commandLine } from './context.ts';
@@ -65,7 +66,7 @@ function contractLines(item: WorkItem): string[] {
   ];
 }
 
-export function devPrompt(item: WorkItem): string {
+export function devPrompt(item: WorkItem, knowledge: Consulted | null = null): string {
   const scope = item.envelope.scope;
   const checks = (item.envelope.checks ?? []).map(commandLine);
   const pathCommands = (item.envelope.checks ?? []).filter((check) => check.acceptsPaths).map(commandLine);
@@ -84,12 +85,13 @@ export function devPrompt(item: WorkItem): string {
     ...contractLines(item),
     ...reopenedLines(item, false),
     ...baselineLines(item),
+    ...knowledgeLines(knowledge),
     'Do not commit, push or change git state: the harness commits for you. Change nothing the goal does not need.',
     ENVELOPE_RULE,
   ].join('\n');
 }
 
-export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[], pathCommands: string[] = []): string {
+export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[], pathCommands: string[] = [], knowledge: Consulted | null = null): string {
   const truncated = diff.length > MAX_DIFF_CHARS;
   return [
     'You are an independent reviewer. You did not write this change; you see only its result.',
@@ -100,6 +102,7 @@ export function reviewPrompt(item: WorkItem, diff: string, checksPassed: string[
     ...contractLines(item),
     ...reopenedLines(item, true),
     ...baselineLines(item),
+    ...knowledgeLines(knowledge),
     'Your working directory is the repository at the reviewed commit; read any file you need. Do not modify files.',
     ...(checksPassed.length > 0
       ? [`You may run ${checksPassed.map((c) => `\`${c}\``).join(', ')} yourself, exactly as written and one at a time. No other command is allowed.`, ...pathCommandLines(pathCommands)]
@@ -123,6 +126,8 @@ export interface SpecPromptContext {
   scopeAllow: string[];
   scopeDeny: string[];
   maxDiffLines?: number;
+  /** What the project's knowledge base returned for the request (WP-ADR-050). */
+  knowledge?: Consulted | null;
 }
 
 /** The spec agent turns a one-line request into an OpenSpec change and a plan of dev items (WP-ADR-028). */
@@ -143,6 +148,7 @@ export function specPrompt(item: WorkItem, context: SpecPromptContext): string {
     '- tasks.md: "## 1. <group>" headings and "- [ ] 1.1 <task>" lines.',
     'Read the code before writing: every requirement describes what the code must do, grounded in the files that exist. Scenario names must be unique across the change. ' +
       'Write the specification in the language of the request; keep the OpenSpec keywords (SHALL, WHEN, THEN, AND) in English.',
+    ...knowledgeLines(context.knowledge),
     `Then write ${PLAN_FILE} in the repository root: how the change splits into dev items, in this exact JSON shape:`,
     '{ "items": [ { "tasks": ["1.1", "1.2"], "goal": "<one line>", "allow": ["<file>", "<folder>/**"], "risk": "R1", "scenarios": ["<scenario name>"] } ] }',
     'Rules for the plan:',

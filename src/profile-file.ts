@@ -7,6 +7,8 @@
 // ${PROFILE_DIR}, the folder of the file that holds the text. A relative path means relative to that folder.
 import fs from 'node:fs';
 import path from 'node:path';
+import { knowledgeProfileProblems } from './knowledge/draft.ts';
+import type { KnowledgeProfile } from './knowledge/types.ts';
 import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand, TicketSettings } from './projects.ts';
 import type { Environment, SuiteProfile } from './qa/adapters.ts';
 import { RISKS, type Check } from './queue.ts';
@@ -60,6 +62,8 @@ export interface ProfileFile {
   tickets?: TicketSettings;
   /** Queue classes and how many items may be in hand at once (WP-ADR-049). */
   queue?: QueueSettings;
+  /** The knowledge base of the project (WP-ADR-050): its folders and templates are files next to the profile. */
+  knowledge?: KnowledgeProfile;
 }
 
 /** Placeholders a later step fills in for each request or run: registration leaves them as they are. */
@@ -209,6 +213,7 @@ export function profileProblems(raw: unknown): string[] {
 
   if (raw.tickets !== undefined && !(isObject(raw.tickets) && isText(raw.tickets.template))) problems.push('tickets.template is the file with the text of the project\'s tickets');
   problems.push(...queueSettingsProblems(raw.queue));
+  if (raw.knowledge !== undefined) problems.push(...knowledgeProfileProblems(raw.knowledge));
   return problems;
 }
 
@@ -254,6 +259,12 @@ function withResolvedPaths(raw: unknown, dir: string): unknown {
     result.qa = qa;
   }
   if (isObject(raw.tickets) && 'template' in raw.tickets) result.tickets = { ...raw.tickets, template: resolve(raw.tickets.template) };
+  if (isObject(raw.knowledge)) {
+    const knowledge: Record<string, unknown> = { ...raw.knowledge };
+    for (const key of ['dir', 'recordDir', 'template']) if (key in raw.knowledge) knowledge[key] = resolve(raw.knowledge[key]);
+    if (isObject(raw.knowledge.record) && 'template' in raw.knowledge.record) knowledge.record = { ...raw.knowledge.record, template: resolve(raw.knowledge.record.template) };
+    result.knowledge = knowledge;
+  }
   return result;
 }
 

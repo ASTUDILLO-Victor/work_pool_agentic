@@ -13,7 +13,9 @@ import { inbox } from '../src/approvals.ts';
 import { REPO_ROOT } from '../src/config.ts';
 import type { Pool } from '../src/db/pool.ts';
 import { diffText, git, sha256 } from '../src/git.ts';
+import { writeDraftFolder } from '../src/knowledge/draft.ts';
 import { acquireLease } from '../src/leases.ts';
+import { upsertProject } from '../src/projects.ts';
 import { setResourceStatus, upsertResource } from '../src/qa/resources.ts';
 import { completeItem, claimNext, getWorkItem, submit, type WorkItemEnvelope } from '../src/queue.ts';
 import { STAGES } from '../src/timings.ts';
@@ -255,6 +257,42 @@ describe('what a person does through the API', () => {
     assert.equal((await post('/api/v1/approvals/DEV-nope/approve', {})).status, 422);
   });
 
+  test('an entry for the knowledge base is read as it is now and, once approved, written as it was read', async () => {
+    const recordDir = path.join(project.dir, 'kb', 'changes');
+    const target = { kind: 'files' as const, where: recordDir.replace(/\\/g, '/'), tool: null };
+    fs.mkdirSync(path.join(project.dir, 'kb'), { recursive: true });
+    await upsertProject(pool, 'demo', { ...project.profile, knowledge: { kind: 'files', dir: path.join(project.dir, 'kb'), recordDir } }, new Date());
+    const folder = writeDraftFolder(path.join(project.dataDir, 'knowledge', 'KE-1'), { kind: 'files', filename: '2026-12-29-round-totals.md', text: '# Round totals to cents\n\nWhat was done.\n' }, target);
+    const knowledge = { id: 'KE-1', dir: folder.dir, draft_sha256: folder.hash, title: 'Round totals to cents', target, filename: '2026-12-29-round-totals.md', key: 'k1', source: 'AP-0' };
+    await submit(pool, approval('AP-K', { goal: 'Register in the knowledge base: Round totals to cents', approves: 'knowledge', knowledge, note: 'Read the draft.' }), new Date());
+
+    const [waiting] = (await json('/api/v1/inbox')).approvals;
+    assert.equal(waiting.kind, 'knowledge');
+    assert.deepEqual(waiting.knowledge, { id: 'KE-1', title: 'Round totals to cents', draft: folder.file, draftSha256: folder.hash, target, source: 'AP-0' });
+    assert.deepEqual((await json('/api/v1/projects/demo')).knowledge, { kind: 'files', where: path.join(project.dir, 'kb'), records: target });
+
+    const draft = await json('/api/v1/approvals/AP-K/draft');
+    assert.deepEqual([draft.kind, draft.subject, draft.description, draft.stale, draft.currentSha256], ['knowledge', 'Round totals to cents', '# Round totals to cents\n\nWhat was done.\n', null, folder.hash]);
+    assert.deepEqual(draft.target, target);
+
+    fs.writeFileSync(folder.file, '# Round totals to cents\n\nEdited after it was proposed.\n');
+    const edited = await json('/api/v1/approvals/AP-K/draft');
+    assert.match(edited.stale, /the draft changed after it was proposed/);
+    assert.equal(edited.description, '# Round totals to cents\n\nEdited after it was proposed.\n', 'the person reads what is there now');
+    const refused = await post('/api/v1/approvals/AP-K/approve', {});
+    assert.equal(refused.status, 409);
+    assert.ok(!fs.existsSync(recordDir), 'an edited draft is not what was proposed: nothing is written');
+
+    fs.writeFileSync(folder.file, '# Round totals to cents\n\nWhat was done.\n');
+    const approved = await post('/api/v1/approvals/AP-K/approve', { note: 'read' });
+    assert.equal(approved.status, 200);
+    const body = (await approved.json()) as any;
+    assert.deepEqual([body.decision, body.entry.created, body.mergeCommand, body.issue], ['approved', true, null, null]);
+    assert.equal(fs.readFileSync(path.join(recordDir, '2026-12-29-round-totals.md'), 'utf8'), '# Round totals to cents\n\nWhat was done.\n');
+    assert.deepEqual((await pool.query('SELECT decided_by FROM approvals')).rows, [{ decided_by: 'owner (web)' }]);
+    assert.equal((await get('/api/v1/approvals/AP-1/draft')).status, 404, 'an approval that does not exist has no draft');
+  });
+
   test('an action is refused without the token, from another site, or when it is not sent as JSON', async () => {
     await submit(pool, approval('AP-1'), new Date());
     assert.equal((await post('/api/v1/approvals/AP-1/approve', {}, { 'content-type': 'application/json' })).status, 401);
@@ -268,10 +306,11 @@ describe('what a person does through the API', () => {
   });
 
   test('work is queued as from the command line: a change for an agent, or QA of a branch', async () => {
-    const dev = await post('/api/v1/work-items', { type: 'dev', project: 'demo', goal: 'Round totals to cents', risk: 'R0', deny: ['src/legacy/**'] });
+    const dev = await post('/api/v1/work-items', { type: 'dev', project: 'demo', goal: 'Round totals to cents', risk: 'R0', deny: ['src/legacy/**'], kb: ' money cents ' });
     assert.equal(dev.status, 200);
     const queued = (await dev.json()) as any;
     const item = (await getWorkItem(pool, queued.id))!;
+    assert.equal(item.envelope.knowledge_query, 'money cents', 'the words to search the knowledge base for travel with the item');
     assert.deepEqual([item.type, item.risk, item.envelope.goal, item.envelope.scope.deny], ['dev', 'R0', 'Round totals to cents', ['test/**', 'src/legacy/**']]);
     const { rows } = await pool.query("SELECT actor_id FROM events WHERE work_item_id = $1 AND type = 'work_item.submitted'", [queued.id]);
     assert.equal(rows[0].actor_id, 'owner (web)');
@@ -443,7 +482,7 @@ describe('the screen', () => {
     for (const match of html.matchAll(/data-i18n="([^"]+)"/g)) used.add(match[1]!);
     // The words the screen asks for by a name it builds: one per status, kind, worker state and report.
     for (const status of ['queued', 'leased', 'running', 'waiting_dependency', 'awaiting_approval', 'blocked', 'retry_scheduled', 'completed', 'failed', 'cancelled', 'superseded', 'dead_letter']) used.add(`status.${status}`);
-    for (const kind of ['change', 'spec', 'suite', 'delivery', 'ticket']) used.add(`kind.${kind}`);
+    for (const kind of ['change', 'spec', 'suite', 'delivery', 'ticket', 'knowledge']) used.add(`kind.${kind}`);
     for (const state of ['alive', 'stopping', 'stopped', 'silent']) used.add(`state.${state}`);
     for (const verb of ['done', 'failed', 'cancel']) used.add(`deploy.says.${verb}`);
     for (const stage of STAGES) used.add(`stage.${stage}`);

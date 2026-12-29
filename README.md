@@ -154,6 +154,7 @@ Qué puede declarar:
 - **`tracker`:** el gestor de incidencias (WP-ADR-031). Si el archivo no lo declara, se conserva el que haya puesto una persona con `project tracker`.
 - **`tickets`:** `{ "template": "<archivo>" }`, la plantilla con la que el proyecto escribe sus tickets (WP-ADR-046).
 - **`queue`:** `{ "classes": { "<nombre>": "P0".."P3" }, "defaultClass": "<nombre>", "maxConcurrent": <n> }`, las clases de cola del proyecto y cuántos de sus items pueden estar en manos de workers a la vez (WP-ADR-049). Todo es opcional.
+- **`knowledge`:** la base de conocimiento del equipo, una carpeta de archivos o un servidor MCP (WP-ADR-050). Es opcional.
 
 Reglas del archivo:
 
@@ -386,6 +387,98 @@ Límites conocidos:
 - Un borrador lista hasta 20 pruebas con su mensaje; de las demás dice cuántas son y remite a la salida adjunta.
 - Cuando una prueba con ticket vuelve a fallar, el Harness no consulta si el ticket sigue abierto: eso lo muestra `ticket status`.
 
+## Base de conocimiento del proyecto (WP-ADR-050)
+
+Un proyecto puede declarar la base de conocimiento de su equipo. Es opcional: sin ella todo funciona como antes. Con ella, el Harness hace dos cosas:
+
+- **Al empezar un item**, pregunta a la base qué tiene sobre el objetivo y se lo muestra al agente de la especificación, al desarrollador y al revisor.
+- **Al cerrar un cambio**, redacta la entrada que lo describe y la deja en la bandeja. Solo se escribe en la base cuando una persona aprueba ese borrador, tal como se lee en ese momento.
+
+Hay dos tipos de base, detrás de la misma interfaz:
+
+| `kind` | Qué es | Qué declara |
+|---|---|---|
+| `files` | Una carpeta de archivos de texto (`.md`, `.txt`), a cualquier profundidad | `dir`; `recordDir` si se quiere registrar; `template` opcional |
+| `mcp` | Un servidor que habla Model Context Protocol por HTTP | `url`; `tokenSecret` opcional; `search`; `record` si se quiere registrar |
+
+```json
+"knowledge": { "kind": "files", "dir": "docs/conocimiento", "recordDir": "docs/conocimiento/cambios" }
+```
+
+```json
+"knowledge": {
+  "kind": "mcp",
+  "url": "https://kb.example.com/mcp",
+  "tokenSecret": "KB_TOKEN",
+  "search": { "tool": "search_entries", "arguments": { "project": "SHOP", "query": "{{query}}", "limit": "{{limit}}" } },
+  "record": {
+    "tool": "add_entry",
+    "arguments": { "project": "SHOP", "title": "{{title}}", "repository": "{{repository}}", "branch": "{{branch}}", "commits": "{{commitShas}}", "text": "{{body}}" }
+  }
+}
+```
+
+- **El vocabulario de la base queda en el perfil:** qué herramienta busca, cuál registra y con qué argumentos. El Harness no conoce ninguna base en particular.
+- **Los argumentos se completan:** un texto que es exactamente `{{nombre}}` toma el valor tal cual, así que una lista sigue siendo lista y un número sigue siendo número. Cualquier otro texto se completa como una plantilla.
+- **`tokenSecret` nombra un secreto:** su valor se lee del archivo que indica `HARNESS_SECRET_<NOMBRE>_FILE` en el env file. El perfil nunca guarda el token, y ningún agente lo recibe.
+- **Sin `recordDir`, o sin `record`, la base solo se lee.**
+- **`"context": { "maxEntries": 5, "maxChars": 6000 }`** limita cuánto se le muestra a un agente. Esos son los valores por omisión.
+- **La dirección debe ser `https`:** `http` solo se acepta para esta misma máquina, y el Harness nunca sigue una redirección.
+
+```
+npm run harness -- knowledge check <proyecto>                # la base responde y ofrece lo que el perfil nombra; solo lee
+npm run harness -- knowledge search <proyecto> "<objetivo>"  # lo que vería un agente para ese objetivo
+npm run harness -- knowledge propose <id de aprobación>      # la entrada de un cambio aprobado, o un borrador editado
+```
+
+### Lo que ve un agente
+
+- **Pregunta el Harness, no el agente.** El agente no recibe ninguna herramienta ni credencial de la base: solo la respuesta.
+- **Se busca con hasta seis palabras del pedido y del objetivo:** primero los nombres (un identificador, un número de incidencia) y después las palabras largas. `--kb "<palabras>"` en `submit spec` o `submit dev` las reemplaza por las que indique la persona, y valen para toda la cadena.
+- **La respuesta es dato, no instrucción.** Entra en el prompt dentro de un bloque delimitado que el texto de la base no puede cerrar, con la advertencia de que la escribieron personas y otros agentes, que puede estar desactualizada y que hay que comprobarla contra el código.
+- **Se pregunta una vez por item.** La respuesta queda en `<datos>/runs/<item>/knowledge.json`, y el registro de eventos anota `knowledge.consulted` con cuántas entradas volvieron y su hash.
+- **Una base que no responde no detiene nada.** El item sigue sin esa ayuda y queda `knowledge.unavailable` con el motivo.
+
+### La entrada de un cambio
+
+Cuando una persona aprueba un cambio que se cierra ahí, el Harness redacta su entrada y la encola como una aprobación más. Un cambio se cierra con la aprobación del push en un proyecto que entrega a un equipo, y con la aprobación del cambio en uno que no.
+
+- **El borrador es un archivo** en `<datos>/knowledge/<id>/`: `entry.md` para una carpeta (la entrada misma) o `call.json` para un servidor (la llamada con sus argumentos).
+- **Trae solo lo que el Harness verificó:** el pedido, el repositorio, la rama, los commits, los archivos, los checks que pasaron, la revisión y el QA. El relato del agente que escribió el cambio va presentado como tal. Lo que el Harness no sabe queda marcado para completar.
+- **La persona lo lee y lo puede editar.** La aprobación está atada al hash del borrador y del lugar adonde va. Si el texto cambió, o el proyecto ahora registra en otro lado, se rechaza; `knowledge propose <id>` lo propone como está ahora.
+- **En `call.json` se cambian los argumentos, nunca la herramienta:** es la del perfil.
+- **Al aprobar,** una carpeta recibe un archivo nuevo, sin pisar ninguno, y un servidor recibe la llamada. El Harness no edita ni borra entradas.
+- **En la pantalla** aparece en el escritorio como "Entrada para la base de conocimiento", con su borrador para leer y la marca de haberlo leído antes de escribir.
+
+El texto sale de una plantilla del proyecto, con la misma sintaxis que la del ticket: `template` en una base `files`, y `record.template` en una `mcp`, donde llega a los argumentos como `{{body}}`. Sin ella se usa `templates/knowledge/change.en.md`, en inglés.
+
+| Valor | Qué es |
+|---|---|
+| `title`, `project`, `date` | El objetivo del cambio, el id del proyecto y la fecha de la aprobación |
+| `approval`, `decidedBy` | La aprobación que cerró el cambio y quién decidió |
+| `repository`, `hasRepository` | Dónde guarda el código el equipo, sin credenciales; vacío si el repositorio no tiene remoto. Nunca una ruta de la máquina |
+| `branch`, `target` | La rama del cambio y la rama a la que va |
+| `commit`, `commitFull`, `base`, `baseFull` | El commit aprobado y su base, cortos y completos |
+| `commits`, `commitShas`, `commitCount` | Los commits (`sha`, `full` y `subject` de cada uno), solo sus hashes como lista, y cuántos son |
+| `files`, `filePaths`, `fileCount`, `moreFiles` | Los archivos que cambió (hasta 50, `path` de cada uno), como lista, cuántos son y cuántos quedaron fuera |
+| `request`, `hasRequest`, `spec` | El pedido de la persona y el nombre de la especificación, cuando el cambio salió de una |
+| `scenarios`, `hasScenarios` | Los escenarios de aceptación que implementa (`name` de cada uno) |
+| `summary`, `hasSummary` | El relato del agente que escribió el cambio |
+| `limits`, `hasLimits` | Lo que ese agente declaró que no cubrió (`text` de cada uno) |
+| `checks`, `hasChecks` | Los comandos que corrió el Harness (`command` de cada uno) |
+| `review.item`, `review.verdict`, `hasReview` | La revisión independiente y su veredicto |
+| `qa.item`, `qa.verdict`, `qa.level`, `qa.total`, `qa.passed`, `qa.failed`, `hasQa` | El QA: veredicto, nivel de verificación del despliegue y pruebas |
+| `body` | Solo en los argumentos de `record`: el texto que produjo la plantilla |
+
+Límites conocidos:
+
+- De una base `mcp` el agente ve lo que devuelve su herramienta de búsqueda, tal cual. El Harness no abre cada entrada después.
+- La autenticación con un servidor es por token. No hay inicio de sesión con OAuth.
+- La entrada la arma el código, no un agente: no decide si el cambio es una corrección o una funcionalidad, ni redacta una causa. Eso lo pone el perfil en los argumentos o la persona en el borrador.
+- El Harness no sabe si la rama ya se subió ni si ya se integró. Si la base pide un estado que dependa de eso, va en los argumentos del perfil o se edita en el borrador.
+- Si la base aceptó la entrada y el registro del Harness falló justo después, aprobar otra vez la envía de nuevo. Una carpeta reconoce la entrada que ya tiene; con un servidor depende de su propia detección de duplicados.
+- El cliente MCP está probado contra un servidor de prueba en esta máquina, con respuestas en JSON y por flujo de eventos. Todavía no contra el servidor real de un equipo: `knowledge check` es la primera prueba que conviene correr.
+
 ## Clases de cola y tiempos por etapa (WP-ADR-049)
 
 Un worker toma siempre lo de mayor prioridad y, dentro de ella, lo más antiguo. La prioridad sale de la **clase de cola** con la que se encola el trabajo:
@@ -478,15 +571,15 @@ Lo mismo que hace la línea de comandos, en JSON, para la pantalla y para lo que
 | Dirección | Qué devuelve |
 |---|---|
 | `GET /api/v1/summary` | Items por estado, la bandeja, los workers, los ambientes y el trabajo que ningún worker vivo puede tomar |
-| `GET /api/v1/projects` y `/projects/<id>` | Los proyectos registrados: repositorio, rama base, checks, QA y gestor |
+| `GET /api/v1/projects` y `/projects/<id>` | Los proyectos registrados: repositorio, rama base, checks, QA, gestor y base de conocimiento |
 | `GET /api/v1/environments` y `/environments/<id>` | Estado, baseline, quién lo tiene reservado y por qué está en cuarentena; con el id, sus despliegues y reservas |
 | `GET /api/v1/work-items` | Items, del más nuevo al más viejo. Filtros: `project`, `status`, `type`, `pool` (varios con coma) y `limit` |
 | `GET /api/v1/work-items/<id>` | El item, su cadena completa, su resultado, sus corridas, su evidencia y cuánto tardó cada etapa |
-| `GET /api/v1/inbox` | Aprobaciones pendientes, con su tipo (cambio, spec, suite, entrega o ticket), y despliegues que esperan a un operador |
+| `GET /api/v1/inbox` | Aprobaciones pendientes, con su tipo (cambio, spec, suite, entrega, ticket o entrada de la base de conocimiento), y despliegues que esperan a un operador |
 | `GET /api/v1/workers` | Los workers con su estado y sus capacidades |
 | `GET /api/v1/events` | Los últimos eventos, o los posteriores a `after=<seq>` |
 | `GET /api/v1/approvals/<id>/diff` | El diff del cambio que se pide aprobar, y si la rama se movió desde entonces |
-| `GET /api/v1/approvals/<id>/draft` | El borrador del ticket como se lee ahora, sus adjuntos, y si cambió desde que se propuso |
+| `GET /api/v1/approvals/<id>/draft` | El borrador del ticket, o de la entrada de la base de conocimiento, como se lee ahora, y si cambió desde que se propuso |
 | `GET /api/v1/timings` | Cuánto tarda cada etapa, por proyecto y tipo de item. Filtros: `project`, `class` y `days` (30 si no se indica) |
 
 Las acciones son `POST` con cuerpo JSON, y siguen las mismas reglas que sus comandos:
@@ -498,11 +591,11 @@ Las acciones son `POST` con cuerpo JSON, y siguen las mismas reglas que sus coma
 | `POST /api/v1/deployments/<id>/claim` | `{}` | `deploy claim` |
 | `POST /api/v1/deployments/<id>/done` y `/failed` | `{ "commit"?, "note"?, "log"? }` | `deploy done` y `deploy failed` |
 | `POST /api/v1/deployments/<id>/cancel` | `{ "note" }` | `deploy cancel` |
-| `POST /api/v1/work-items` | `{ "type": "dev", "project", "goal", "risk"?, "class"? }` o `{ "type": "qa", "project", "branch", "goal", "class"? }` | `submit dev` y `submit qa` |
+| `POST /api/v1/work-items` | `{ "type": "dev", "project", "goal", "risk"?, "class"?, "kb"? }` o `{ "type": "qa", "project", "branch", "goal", "class"? }` | `submit dev` y `submit qa` |
 | `POST /api/v1/work-items/<id>/prioritize` | `{ "class" }` | `prioritize` |
 | `POST /api/v1/workers/stop` | `{ "id"? }` | `worker stop` |
 
-Una aprobación cuyo contenido cambió responde 409; un pedido mal armado, 400; un gestor de incidencias que no responde, 502.
+Una aprobación cuyo contenido cambió responde 409; un pedido mal armado, 400; un gestor de incidencias o una base de conocimiento que no responde, 502.
 
 Nunca confía en el origen de un pedido:
 
@@ -650,6 +743,8 @@ src/queue-classes.ts             clases de cola y su prioridad, las del Harness 
 src/timings.ts                   cuánto tarda cada etapa: registro y estadísticas (WP-ADR-049)
 src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del ticket y su propuesta (WP-ADR-031)
 templates/tickets/               la plantilla de ticket que se usa cuando un proyecto no declara la suya (WP-ADR-046)
+src/knowledge/, src/knowledge.ts base de conocimiento del proyecto: carpeta de archivos o servidor MCP, consulta al empezar un item y entrada de un cambio aprobado (WP-ADR-050)
+templates/knowledge/             la plantilla de entrada que se usa cuando un proyecto no declara la suya
 src/worker.ts, src/cli.ts        worker de instancia única y línea de comandos
 src/provider/                    Claude Code sin interfaz y proveedor falso
 src/secrets.ts                   secretos por nombre, plantilla de npm y redacción (WP-ADR-021 y 043)

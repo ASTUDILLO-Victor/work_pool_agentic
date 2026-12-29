@@ -2,6 +2,7 @@
 // settings source, the project context reaches the agent from here, not from the repository's CLAUDE.md.
 import type { Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
+import type { KnowledgeProfile } from './knowledge/types.ts';
 import type { Effort } from './provider/types.ts';
 import type { Environment, SuiteProfile, VerificationLevel } from './qa/adapters.ts';
 import type { Check, Risk } from './queue.ts';
@@ -59,6 +60,8 @@ export interface ProjectProfile {
   tickets?: TicketSettings;
   /** Its queue classes and how many of its items may be in hand at once (WP-ADR-049). Default: the classes of the harness, no limit. */
   queue?: QueueSettings;
+  /** What the team wrote down about the project (WP-ADR-050). Without one, agents work from the code and the context alone. */
+  knowledge?: KnowledgeProfile;
 }
 
 export interface TicketSettings {

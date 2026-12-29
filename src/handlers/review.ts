@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import { tx } from '../events.ts';
 import { addWorktree, diffText, removeWorktree } from '../git.ts';
 import { DEFAULT_EXTRA_TOOLS } from '../guard/policy.ts';
+import { consult } from '../knowledge/consult.ts';
+import type { Consulted } from '../knowledge/prompt.ts';
 import type { Lease } from '../leases.ts';
 import { requireProject, type Project } from '../projects.ts';
 import type { RunRequest } from '../provider/types.ts';
@@ -17,13 +19,13 @@ import { reviewPrompt } from './prompts.ts';
 import { deriveReviewVerdict, type DevJudgement } from './verdicts.ts';
 
 /** The review run: read tools plus the item's checks, no write rule, a guard with no writable path. */
-export function buildReviewRequest(options: { item: WorkItem; project: Project; root: string; diff: string; runId: string; rawDir: string; model: string }): RunRequest {
+export function buildReviewRequest(options: { item: WorkItem; project: Project; root: string; diff: string; runId: string; rawDir: string; model: string; knowledge?: Consulted | null }): RunRequest {
   const settings = options.project.profile.review;
   const { commands, pathCommands, allowedTools } = checkPermissions(options.item.envelope.checks ?? []);
   return {
     runId: options.runId,
     cwd: options.root,
-    prompt: reviewPrompt(options.item, options.diff, commands, pathCommands),
+    prompt: reviewPrompt(options.item, options.diff, commands, pathCommands, options.knowledge ?? null),
     appendSystemPrompt: projectContext(options.project.profile, options.root),
     model: options.model,
     effort: settings.effort,
@@ -52,7 +54,7 @@ export async function handleReview(ctx: HandlerContext, item: WorkItem, lease: L
   const setup = project.profile.setup ?? [];
   if (setup.length > 0) await withHeartbeat(ctx, lease, () => runSetup(setup, root, ctx.dataDir));
   const diff = diffText(subject.repo, subject.base, subject.commit);
-  const request = buildReviewRequest({ item, project, root, diff, runId: await nextRunId(ctx.db, item.id), rawDir: runsDir(ctx, item.id), model: ctx.model });
+  const request = buildReviewRequest({ item, project, root, diff, runId: await nextRunId(ctx.db, item.id), rawDir: runsDir(ctx, item.id), model: ctx.model, knowledge: await consult(ctx, project, item) });
 
   const startedAt = ctx.now();
   ctx.log(`${item.id}: review run started (effort ${request.effort})`);

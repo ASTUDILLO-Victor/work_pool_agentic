@@ -38,6 +38,8 @@ export interface DevRequest {
   reopen?: string[];
   /** The queue class (WP-ADR-049). Default: the project's. */
   queueClass?: string;
+  /** What to search the project's knowledge base for, instead of the words of the goal (WP-ADR-050). */
+  knowledgeQuery?: string;
 }
 
 export interface QueuedDev {
@@ -75,6 +77,7 @@ export async function queueDev(db: Pool, request: DevRequest, now: Date, actor: 
     budget: { minutes_max: dev.timeoutMinutes, on_exceed: 'abort', usd_max: dev.budgetUsd },
     checks: opened.checks,
     ...(opened.reopened.length > 0 ? { reopened: opened.reopened } : {}),
+    ...(request.knowledgeQuery?.trim() ? { knowledge_query: request.knowledgeQuery.trim() } : {}),
   };
   await submit(db, envelope, now, actor);
   return { id, risk, reopened: opened.reopened, queueClass };

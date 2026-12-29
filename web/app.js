@@ -271,11 +271,16 @@ function noteField(label, required) {
   return h('div', { class: 'field' }, h('label', { for: id }, label), h('textarea', { id, name: 'note', required }));
 }
 
+/** Where an entry of the knowledge base goes, in one line: the folder or the server, and the tool when there is one. */
+const baseWords = (target) => (target.tool ? `${target.where} (${target.tool})` : target.where);
+
 function approveSays(approval) {
   const subject = approval.subject ?? {};
   switch (approval.kind) {
     case 'ticket':
       return t('confirm.approve.ticket', { tracker: `${approval.ticket.tracker.kind} (${approval.ticket.tracker.url})`, project: approval.ticket.tracker.project });
+    case 'knowledge':
+      return t('confirm.approve.knowledge', { where: baseWords(approval.knowledge.target) });
     case 'delivery':
       return t('confirm.approve.delivery', { branch: approval.delivery?.branch ?? subject.branch ?? '' });
     case 'spec':
@@ -292,8 +297,8 @@ function askApprove(ticket, approval) {
     decision: 'approve',
     says: approveSays(approval),
     fields: noteField(t('confirm.note.optional'), false),
-    mustTick: approval.kind === 'ticket' ? t('confirm.read.ticket') : approval.kind === 'delivery' ? t('confirm.read.delivery') : null,
-    submitLabel: approval.kind === 'ticket' ? t('confirm.submit.ticket') : t('confirm.submit.approve'),
+    mustTick: approval.kind === 'ticket' || approval.kind === 'knowledge' ? t('confirm.read.ticket') : approval.kind === 'delivery' ? t('confirm.read.delivery') : null,
+    submitLabel: approval.kind === 'ticket' ? t('confirm.submit.ticket') : approval.kind === 'knowledge' ? t('confirm.submit.knowledge') : t('confirm.submit.approve'),
     send: async (form) => settle(approval, await api(`/approvals/${encodeURIComponent(approval.id)}/approve`, { note: form.elements.note.value })),
   });
 }
@@ -337,12 +342,13 @@ function settledTicket({ approval, result }, index) {
   const approved = result.decision === 'approved';
   return h('article', { class: 'ticket', dataset: { settled: true } },
     h('p', { class: 'ticket-kind' }, `${t(`kind.${approval.kind}`)}, ${approval.projectId}`),
-    h('h3', {}, approval.ticket?.subject ?? approval.goal),
+    h('h3', {}, approval.ticket?.subject ?? approval.knowledge?.title ?? approval.goal),
     h('div', { class: 'outcome' },
       h('p', { class: 'outcome-word', dataset: { decision: result.decision } }, t(approved ? 'result.approved' : 'result.rejected')),
       result.mergeCommand ? [h('p', {}, t('result.merge')), command(result.mergeCommand)] : null,
       result.push ? [h('p', {}, t('result.push')), command(result.push)] : null,
       result.issue ? h('p', {}, t(result.issue.created ? 'result.issue.created' : 'result.issue.linked', { id: result.issue.id }), ' ', webLink(result.issue.url)) : null,
+      result.entry ? h('p', {}, t(result.entry.created ? 'result.entry.created' : 'result.entry.found'), ' ', code(result.entry.ref)) : null,
       (result.queued ?? []).length > 0 ? [h('p', {}, t('result.queued')), h('ul', {}, result.queued.map((next) => h('li', {}, itemLink(next.id), ` ${next.description}`)))] : null,
       (result.notices ?? []).map((notice) => h('p', { class: 'notice' }, notice)),
     ),
@@ -357,6 +363,7 @@ function approvalTicket(approval) {
     [t('ticket.project'), approval.projectId],
     approval.kind === 'ticket' ? [t('ticket.goal'), approval.goal] : null,
     approval.ticket ? [t('ticket.tracker'), `${approval.ticket.tracker.kind}, ${approval.ticket.tracker.url}, ${approval.ticket.tracker.project}`] : null,
+    approval.knowledge ? [t('ticket.tracker'), baseWords(approval.knowledge.target)] : null,
     approval.ticket ? [t('ticket.priority'), approval.ticket.priority] : null,
     approval.ticket?.attachments.length ? [t('ticket.attachments'), approval.ticket.attachments.join(', ')] : null,
     subject ? [t('ticket.branch'), subject.branch] : null,
@@ -367,13 +374,13 @@ function approvalTicket(approval) {
   ].filter(Boolean);
   ticket.append(
     h('p', { class: 'ticket-kind' }, t(`kind.${approval.kind}`)),
-    h('h3', {}, approval.ticket?.subject ?? approval.goal),
+    h('h3', {}, approval.ticket?.subject ?? approval.knowledge?.title ?? approval.goal),
     h('dl', { class: 'facts' }, facts.map(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])),
     h('div', { class: 'actions' },
       state.canAct ? h('button', { type: 'button', class: 'go', onclick: () => askApprove(ticket, approval) }, t('action.approve')) : null,
       state.canAct ? h('button', { type: 'button', class: 'stop', onclick: () => askReject(ticket, approval) }, t('action.reject')) : null,
       h('span', { class: 'reading' },
-        approval.ticket ? h('button', { type: 'button', class: 'quiet', onclick: (event) => openDraft(approval, event.currentTarget) }, t('action.draft')) : null,
+        approval.ticket || approval.knowledge ? h('button', { type: 'button', class: 'quiet', onclick: (event) => openDraft(approval, event.currentTarget) }, t('action.draft')) : null,
         subject ? h('button', { type: 'button', class: 'quiet', onclick: (event) => openDiff(approval, event.currentTarget) }, t('action.diff')) : null,
         h('button', { type: 'button', class: 'quiet', onclick: (event) => openItem(approval.id, event.currentTarget) }, t('action.chain')),
       ),
@@ -815,10 +822,12 @@ async function openDraft(approval, opener) {
     const draft = await api(`/approvals/${encodeURIComponent(approval.id)}/draft`);
     openDrawer(draft.subject, [
       draft.stale ? h('p', { class: 'warning' }, t('stale', { reason: draft.stale })) : null,
-      h('dl', { class: 'facts' },
-        h('dt', {}, t('ticket.priority')), h('dd', {}, draft.priority),
-        h('dt', {}, t('ticket.attachments')), h('dd', {}, draft.attachments.length > 0 ? draft.attachments.map((file) => file.name).join(', ') : t('detail.none')),
-      ),
+      draft.kind === 'knowledge'
+        ? h('dl', { class: 'facts' }, h('dt', {}, t('ticket.tracker')), h('dd', {}, baseWords(draft.target)))
+        : h('dl', { class: 'facts' },
+          h('dt', {}, t('ticket.priority')), h('dd', {}, draft.priority),
+          h('dt', {}, t('ticket.attachments')), h('dd', {}, draft.attachments.length > 0 ? draft.attachments.map((file) => file.name).join(', ') : t('detail.none')),
+        ),
       draft.description === null ? null : h('pre', { class: 'wrap' }, draft.description),
       h('p', { class: 'sub' }, code(draft.file)),
     ], opener);

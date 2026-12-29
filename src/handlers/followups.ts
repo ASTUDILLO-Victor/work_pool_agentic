@@ -2,6 +2,7 @@
 // item with parent_id, never a conversation.
 import crypto from 'node:crypto';
 import type { Queryable } from '../db/pool.ts';
+import { describeTarget, type KnowledgeTarget } from '../knowledge/types.ts';
 import type { Project } from '../projects.ts';
 import type { VerificationLevel } from '../qa/adapters.ts';
 import type { WorkItem, WorkItemEnvelope } from '../queue.ts';
@@ -161,15 +162,24 @@ export function changeOf(item: Pick<WorkItem, 'envelope'>): ChangeRef | null {
 
 export const newChange = (key: string, origin: string, now: Date): ChangeRef => ({ key, origin, at: now.toISOString() });
 
+/** The words a person gave to search the project's knowledge base for, instead of the ones the harness takes from the goal (WP-ADR-050). */
+export function knowledgeQueryOf(item: Pick<WorkItem, 'envelope'>): string | null {
+  const query = item.envelope.knowledge_query;
+  return typeof query === 'string' && query.trim() ? query.trim() : null;
+}
+
 function child(parent: WorkItem, now: Date, type: WorkItemEnvelope['type'], pool: string, fields: Partial<WorkItemEnvelope>): WorkItemEnvelope {
   const contract = contractOf(parent);
   const reopened = reopenedOf(parent);
   const specTask = specTaskOf(parent);
   const delivery = deliveryOf(parent);
   const change = changeOf(parent);
+  const knowledgeQuery = knowledgeQueryOf(parent);
   return {
     // The whole chain of a version of a change is superseded together by a newer version (WP-ADR-038).
     ...(change ? { change } : {}),
+    // What the person said to search the knowledge base for reaches every agent of the chain (WP-ADR-050).
+    ...(knowledgeQuery ? { knowledge_query: knowledgeQuery } : {}),
     ...(contract.length > 0 ? { contract } : {}),
     // Reopened baseline test files stay reopened down the chain, so reviewer and rework see them (WP-ADR-022).
     ...(reopened.length > 0 ? { reopened } : {}),
@@ -437,6 +447,57 @@ export function ticketApprovalItem(project: Project, parent: WorkItem | null, ti
   } as WorkItemEnvelope;
 }
 
+/** The draft of a knowledge base entry, waiting for a person (WP-ADR-050): envelope.knowledge. */
+export interface KnowledgeRef {
+  /** Names the folder of the draft, which outlives the approvals that propose it. */
+  id: string;
+  dir: string;
+  /** Hash of the draft and of where it goes, as proposed: the approval covers exactly this. */
+  draft_sha256: string;
+  title: string;
+  /** Where the entry would be recorded. */
+  target: KnowledgeTarget;
+  /** The name the entry takes in a folder of files; null for a base that names its own entries. */
+  filename: string | null;
+  /** Names this proposal: a newer one with the same key supersedes it while it is pending. */
+  key: string;
+  /** The approval of the change the entry describes. */
+  source: string;
+}
+
+export function knowledgeOf(item: Pick<WorkItem, 'envelope'>): KnowledgeRef | null {
+  return (item.envelope.knowledge as KnowledgeRef | undefined) ?? null;
+}
+
+/**
+ * Writing to the team's knowledge base is an A4 action: the person approves this draft, and only this
+ * text. A newer proposal with the same key (the draft as the person edited it) supersedes one still
+ * pending (WP-ADR-038). `source` is the approval of the change the entry describes.
+ */
+export function knowledgeApprovalItem(source: WorkItem, knowledge: KnowledgeRef, note: string, now: Date): WorkItemEnvelope {
+  const id = newItemId(now);
+  return child(source, now, 'approval', 'human', {
+    id,
+    // The same text proposed twice is the same proposal; an edited text is a new one.
+    idempotency_key: `${source.projectId}:knowledge:${knowledge.key}:${knowledge.draft_sha256}`,
+    change: newChange(`knowledge:${source.projectId}:${knowledge.key}`, id, now),
+    goal: `Register in the knowledge base (${describeTarget(knowledge.target)}): ${knowledge.title}`,
+    inputs: [{ kind: 'knowledge_draft', dir: knowledge.dir, sha256: knowledge.draft_sha256 }],
+    requires: [],
+    deliverable: { kind: 'knowledge_entry' },
+    subject: null,
+    note,
+    approves: 'knowledge',
+    knowledge,
+    // An entry is not a change: it is never merged, delivered, nor a step of a specification.
+    delivery: undefined,
+    spec_task: undefined,
+    contract: undefined,
+    reopened: undefined,
+    knowledge_query: undefined,
+  });
+}
+
 // Specifications (WP-ADR-028): spec -> approval -> dev item 1 -> ... -> approval -> dev item 2 -> ...
 
 /** Where a new attempt at a specification starts: the last approved commit, or what the failed attempt started from. */
@@ -535,7 +596,9 @@ export function specTaskItem(approval: WorkItem, project: Project, index: number
   const change = String(approval.envelope.change);
   const scenarios = (approval.envelope.scenarios as SpecScenario[]).filter((s) => planned.scenarios.includes(s.name));
   const dev = project.profile.dev;
+  const knowledgeQuery = knowledgeQueryOf(approval);
   return {
+    ...(knowledgeQuery ? { knowledge_query: knowledgeQuery } : {}),
     id: newItemId(now),
     type: 'dev',
     pool: 'dev',

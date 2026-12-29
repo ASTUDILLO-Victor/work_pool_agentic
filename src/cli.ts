@@ -16,7 +16,11 @@ import { formatReport, runDoctor } from './doctor.ts';
 import { verifyChain, type Actor } from './events.ts';
 import { existsAt, fileAt, filesAt, headSha } from './git.ts';
 import type { HandlerContext } from './handlers/context.ts';
-import { deliveryOf, newItemId, specTaskOf, ticketOf, type Subject } from './handlers/followups.ts';
+import { deliveryOf, knowledgeOf, newItemId, specTaskOf, ticketOf, type Subject } from './handlers/followups.ts';
+import { entryStaleReason, knowledgeFor, proposeEntry } from './knowledge.ts';
+import { keywordsOf } from './knowledge/consult.ts';
+import { draftFileOf } from './knowledge/draft.ts';
+import { DEFAULT_MAX_ENTRIES, describeTarget, targetOf as knowledgeTargetOf } from './knowledge/types.ts';
 import { attachmentsPath, draftPath, draftStaleReason, issueOfApproval, proposeAgain, proposeFromFile, proposeFromQaItem, trackerFor, type Proposed } from './tickets.ts';
 import type { TrackerProfile } from './tracker/types.ts';
 import { queueDelivery, verifyDelivery } from './delivery.ts';
@@ -76,12 +80,12 @@ Setup
                              default branch. Fast; it does not reinstall nor re-record failing tests.
 
 Work
-  submit spec --project <id> --request "<one sentence>" [--change <kebab-name>] [--class <name>]
+  submit spec --project <id> --request "<one sentence>" [--change <kebab-name>] [--class <name>] [--kb "<words>"]
                              An agent turns the request into an OpenSpec change and a plan of dev items,
                              each with its scope and risk. You approve it in the inbox; then the items
                              run one after another, each approved by you before the next (WP-ADR-028).
   spec show <id>             The specification and plan of a spec item, its approval or any item built on it.
-  submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b] [--reopen a,b] [--class <name>]
+  submit dev --project <id> --goal "<text>" [--risk R0..R3] [--allow a,b] [--deny a,b] [--reopen a,b] [--class <name>] [--kb "<words>"]
                              Queue a change for an agent. Checks and scope default to the project profile.
                              --reopen opens test files that fail on the base branch: their tests must
                              pass and their assertions may not drop. Forbidden zones never open.
@@ -91,6 +95,8 @@ Work
                              regression and performance (P2), nightly and maintenance (P3), or the ones of
                              the project's profile. A worker takes the highest priority first, then the
                              oldest; everything handed off from an item keeps its class (WP-ADR-049).
+  --kb "<words>"             What to search the project's knowledge base for when its agents start, instead
+                             of the words the harness takes from the request or the goal (WP-ADR-050).
   prioritize <id> --class <name>
                              Move an item, and what came from it that is still open, to another class.
   times [--project <id>] [--days <n>] [--class <name>]
@@ -145,6 +151,16 @@ Product bugs in the team's tracker (WP-ADR-031)
                              The issue an approved ticket became, and its status in the tracker now.
                              Approving a ticket creates the issue exactly as proposed, unless one with
                              the same subject exists. The harness never edits nor closes an issue.
+
+Knowledge base of a project (WP-ADR-050; optional, declared in its profile as "knowledge")
+  knowledge check <project>  Ask the base, reading only: that it answers and offers what the profile names.
+  knowledge search <project> "<a goal or some words>" [--exact]
+                             What an agent would be shown for that goal. --exact searches the words as
+                             given, like --kb; without it the harness picks the words, as it does for an item.
+  knowledge propose <approval id>
+                             Draft the entry of a change you approved, or propose again a draft you
+                             edited. Approving a change that closes does this on its own. Nothing is
+                             written to the base until you approve the draft, exactly as it reads then.
 
 Operator (QA environments a person deploys, WP-ADR-033; the inbox lists their requests)
   deploy claim <request id>  Reserve the environment for this deployment and print its steps. Refused,
@@ -241,8 +257,9 @@ async function submitDev(pool: Pool, args: string[]): Promise<number> {
   if (!projectId || !goal) throw new Error('submit dev needs --project and --goal.');
   const risk = option(args, '--risk');
   const queueClass = option(args, '--class');
+  const knowledgeQuery = option(args, '--kb');
   // --allow narrows the scope; --deny adds to the profile's denials, never replaces them (forbidden zones stay closed).
-  const queued = await queueDev(pool, { projectId, goal, ...(risk ? { risk } : {}), ...(queueClass ? { queueClass } : {}), allow: list(option(args, '--allow')) ?? [], deny: list(option(args, '--deny')) ?? [], reopen: list(option(args, '--reopen')) ?? [] }, new Date(), person());
+  const queued = await queueDev(pool, { projectId, goal, ...(risk ? { risk } : {}), ...(queueClass ? { queueClass } : {}), ...(knowledgeQuery ? { knowledgeQuery } : {}), allow: list(option(args, '--allow')) ?? [], deny: list(option(args, '--deny')) ?? [], reopen: list(option(args, '--reopen')) ?? [] }, new Date(), person());
   console.log(`Queued ${queued.id} (dev, ${queued.risk}, ${queued.queueClass.name} ${queued.queueClass.priority}) for ${projectId}. Run: npm run harness -- worker --until-idle`);
   if (queued.reopened.length > 0) console.log(`Reopened (their tests must pass now, assertions may not drop): ${queued.reopened.join(', ')}`);
   return 0;
@@ -281,6 +298,7 @@ async function submitSpec(pool: Pool, args: string[]): Promise<number> {
     budget: { minutes_max: settings.timeoutMinutes, on_exceed: 'abort', usd_max: settings.budgetUsd },
     change,
     request: request.trim(),
+    ...(option(args, '--kb')?.trim() ? { knowledge_query: option(args, '--kb')!.trim() } : {}),
   }, now, person());
   console.log(`Queued ${id} (spec "${change}") for ${projectId}. The inbox gets it when the specification is ready.`);
   return 0;
@@ -420,6 +438,7 @@ async function status(pool: Pool, args: string[]): Promise<number> {
     for (const reason of reasons.slice(0, 5)) console.log(`${'  '.repeat(level)}         - ${reason.split('\n')[0]}`);
     if (step.type === 'approval' && typeof step.envelope.note === 'string') console.log(`${'  '.repeat(level)}         note: ${step.envelope.note}`);
     if (typeof done?.issue === 'string') console.log(`${'  '.repeat(level)}         ticket: ${done.issue}${typeof done.issue_url === 'string' ? ` (${done.issue_url})` : ''}`);
+    if (typeof done?.entry === 'string') console.log(`${'  '.repeat(level)}         knowledge base entry: ${done.entry}`);
   }
   return 0;
 }
@@ -458,6 +477,7 @@ async function showInbox(pool: Pool): Promise<number> {
     const task = specTaskOf(item);
     const delivery = deliveryOf(item);
     const ticket = ticketOf(item);
+    const knowledge = knowledgeOf(item);
     console.log(`${item.id}  ${item.projectId}  ${item.createdAt.toISOString().slice(0, 19)}`);
     console.log(`  goal: ${item.envelope.goal}`);
     if (item.envelope.approves === 'spec') {
@@ -475,6 +495,10 @@ async function showInbox(pool: Pool): Promise<number> {
       console.log(`  ticket (A4): ${ticket.tracker.kind} ${ticket.tracker.url}, project ${ticket.tracker.project}, priority ${ticket.priority}${files}`);
       console.log(`  read it: ${draftPath(ticket).replace(/\\/g, '/')}   (draft ${ticket.draft_sha256.slice(0, 12)})`);
       console.log(`  approving creates the issue exactly as proposed, unless one with the same subject exists; if you edit the draft, propose it again: npm run harness -- ticket propose ${item.id}`);
+    } else if (knowledge) {
+      console.log(`  knowledge base entry (A4): ${describeTarget(knowledge.target)}, for the change approved in ${knowledge.source}`);
+      console.log(`  read it: ${draftFileOf(knowledge.dir, knowledge.target.kind).replace(/\\/g, '/')}   (draft ${knowledge.draft_sha256.slice(0, 12)})`);
+      console.log(`  approving ${knowledge.target.kind === 'files' ? 'writes the entry' : `calls ${knowledge.target.tool}`} exactly as proposed; if you edit the draft, propose it again: npm run harness -- knowledge propose ${item.id}`);
     } else if (delivery && subject) {
       console.log(`  delivery (A4): ${subject.branch} at ${subject.commit.slice(0, 12)}, ${delivery.replayed.length} commit(s) of ${delivery.approval_id} replayed on ${delivery.target} at ${delivery.base.slice(0, 12)}`);
       console.log(`  approving prints the push to ${delivery.push_url}, as a draft merge request into ${delivery.target}`);
@@ -489,12 +513,12 @@ async function showInbox(pool: Pool): Promise<number> {
   return 0;
 }
 
-async function decide(pool: Pool, args: string[], decision: 'approved' | 'rejected'): Promise<number> {
+async function decide(config: HarnessConfig, pool: Pool, args: string[], decision: 'approved' | 'rejected'): Promise<number> {
   const id = args[0];
   const note = option(args, '--note');
   if (!id) throw new Error(`${decision === 'approved' ? 'approve' : 'reject'} needs an item id.`);
   if (decision === 'rejected' && !note) throw new Error('reject needs --note with the reason.');
-  const result = await decideApproval(pool, id, decision, decider(option(args, '--delegated-to'), note, os.userInfo().username), note, new Date(), { revise: args.includes('--revise') });
+  const result = await decideApproval(pool, id, decision, decider(option(args, '--delegated-to'), note, os.userInfo().username), note, new Date(), { revise: args.includes('--revise'), dataDir: config.dataDir });
   console.log(`${id}: ${decision}${result.subjectHash ? ` (subject ${result.subjectHash.slice(0, 12)})` : ''}.`);
   if (result.mergeCommand) console.log(`The harness does not merge. To merge, run:\n  ${result.mergeCommand}`);
   if (result.push) {
@@ -513,6 +537,10 @@ function showRegistration(result: Registration): void {
   if (profile.qa) console.log(`QA: ${profile.qa.suite.kind} suite pinned at ${profile.qa.suite.ref.slice(0, 12)}; environment ${profile.qa.environment.resourceId}, deployed by ${profile.qa.environment.manual ? 'a person (deploy claim / deploy done)' : 'the harness with Docker Compose'}.`);
   else console.log('It declares no QA: its changes go from review to you.');
   console.log(profile.tracker ? `Product bugs: ${profile.tracker.kind} ${profile.tracker.url}, project ${profile.tracker.project}.` : 'It declares no tracker: its findings stay in the harness.');
+  if (profile.knowledge) {
+    const target = knowledgeTargetOf(profile.knowledge);
+    console.log(`Knowledge base: ${profile.knowledge.kind === 'files' ? profile.knowledge.dir.replace(/\\/g, '/') : profile.knowledge.url}, read when an agent starts an item; ${target ? `an approved change gets the draft of its entry for ${describeTarget(target)}` : 'only read'}. Check it with: npm run harness -- knowledge check ${result.id}`);
+  }
   if (result.baselineFailures.length > 0) {
     console.log(`Failing tests on the base branch, kept as the baseline (${result.baselineFailures.length}):`);
     for (const failure of result.baselineFailures) console.log(`  - ${failure}`);
@@ -547,6 +575,52 @@ async function ticketPropose(config: HarnessConfig, pool: Pool, args: string[]):
   const item = await getWorkItem(pool, id);
   if (!item) throw new Error(`No item ${id}.`);
   showProposed(item.type === 'qa' ? await proposeFromQaItem(pool, config.dataDir, id, option(args, '--test'), now, person()) : await proposeAgain(pool, id, now, person()));
+  return 0;
+}
+
+/** knowledge check: the base of a project, asked without writing anything. */
+async function knowledgeCheck(pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id || id.startsWith('--')) throw new Error('knowledge check needs a project id.');
+  const profile = (await requireProject(pool, id)).profile.knowledge;
+  if (!profile) {
+    console.log(`Project ${id} declares no knowledge base: its agents work from the code and the context of its profile.`);
+    return 0;
+  }
+  console.log(`Project ${id}, knowledge base (${profile.kind}): ${await knowledgeFor(profile).probe()}`);
+  const target = knowledgeTargetOf(profile);
+  console.log(target ? `An approved change gets the draft of its entry; nothing is written to ${describeTarget(target)} until you approve that draft.` : 'It is only read: approved changes get no entry.');
+  return 0;
+}
+
+/** knowledge search: what an agent would be shown for a goal. */
+async function knowledgeSearch(pool: Pool, args: string[]): Promise<number> {
+  const [id, text] = args.filter((arg) => !arg.startsWith('--'));
+  if (!id || !text?.trim()) throw new Error('knowledge search needs a project id and, in quotes, a goal or the words to search for.');
+  const profile = (await requireProject(pool, id)).profile.knowledge;
+  if (!profile) throw new Error(`Project ${id} declares no knowledge base.`);
+  const query = args.includes('--exact') ? text.trim() : keywordsOf(text).join(' ');
+  if (!query) throw new Error('That text has no word worth searching for. Give the words yourself with --exact.');
+  const entries = await knowledgeFor(profile).search(query, profile.context?.maxEntries ?? DEFAULT_MAX_ENTRIES);
+  console.log(`Searched for "${query}": ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}.`);
+  for (const entry of entries) console.log(`\n### ${entry.title ? `${entry.title} (${entry.ref})` : entry.ref}\n${entry.text}`);
+  return 0;
+}
+
+/** knowledge propose: the entry of an approved change, or a draft the person edited. */
+async function knowledgePropose(config: HarnessConfig, pool: Pool, args: string[]): Promise<number> {
+  const id = args[0];
+  if (!id || id.startsWith('--')) throw new Error('knowledge propose needs the id of the approval of a change, or of the approval of an entry you edited.');
+  const proposed = await proposeEntry(pool, config.dataDir, id, new Date(), person());
+  const { knowledge } = proposed;
+  if (!proposed.created) {
+    console.log(`That draft was already proposed as ${proposed.id}: nothing changed in it since.`);
+    return 0;
+  }
+  console.log(`Queued ${proposed.id}: the draft of an entry for the knowledge base (${describeTarget(knowledge.target)}), waiting for you in the inbox.`);
+  console.log(`  title: ${knowledge.title}`);
+  console.log(`  read it: ${draftFileOf(knowledge.dir, knowledge.target.kind).replace(/\\/g, '/')}   (draft ${knowledge.draft_sha256.slice(0, 12)})`);
+  console.log('Nothing is written to the base until you approve it.');
   return 0;
 }
 
@@ -735,11 +809,12 @@ async function restore(config: HarnessConfig, backupDir: string): Promise<number
     const stale = pending.flatMap((item) => {
       const subject = item.envelope.subject as Subject | undefined;
       const ticket = ticketOf(item);
-      const reason = ticket ? draftStaleReason(ticket) : subject ? staleReason(subject) : null;
+      const knowledge = knowledgeOf(item);
+      const reason = ticket ? draftStaleReason(ticket) : knowledge ? entryStaleReason(knowledge) : subject ? staleReason(subject) : null;
       return reason ? [`${item.id}: ${reason}`] : [];
     });
     problems.push(...stale);
-    console.log(`Pending approvals: ${pending.length - stale.length} of ${pending.length} still match what was reviewed (commit and diff, or the draft of a ticket) at the new paths.`);
+    console.log(`Pending approvals: ${pending.length - stale.length} of ${pending.length} still match what was reviewed (commit and diff, or the draft of a ticket or of a knowledge base entry) at the new paths.`);
 
     if (problems.length > 0) {
       console.error(`The restored copy has problems:\n- ${problems.join('\n- ')}`);
@@ -1066,9 +1141,9 @@ async function main(argv: string[]): Promise<number> {
     case 'inbox':
       return withPool(config, showInbox);
     case 'approve':
-      return withPool(config, (pool) => decide(pool, argv.slice(1), 'approved'));
+      return withPool(config, (pool) => decide(config, pool, argv.slice(1), 'approved'));
     case 'reject':
-      return withPool(config, (pool) => decide(pool, argv.slice(1), 'rejected'));
+      return withPool(config, (pool) => decide(config, pool, argv.slice(1), 'rejected'));
     case 'deliver':
       return withPool(config, (pool) => deliver(pool, argv.slice(1)));
     case 'delivery':
@@ -1077,6 +1152,11 @@ async function main(argv: string[]): Promise<number> {
     case 'ticket':
       if (sub === 'propose') return withPool(config, (pool) => ticketPropose(config, pool, rest));
       if (sub === 'status') return withPool(config, (pool) => ticketStatus(pool, rest));
+      break;
+    case 'knowledge':
+      if (sub === 'check') return withPool(config, (pool) => knowledgeCheck(pool, rest));
+      if (sub === 'search') return withPool(config, (pool) => knowledgeSearch(pool, rest));
+      if (sub === 'propose') return withPool(config, (pool) => knowledgePropose(config, pool, rest));
       break;
     case 'deploy':
       return withPool(config, (pool) => deploy(pool, sub, rest));

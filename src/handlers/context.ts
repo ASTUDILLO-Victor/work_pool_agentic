@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Pool } from '../db/pool.ts';
 import type { Actor } from '../events.ts';
+import type { KnowledgeFactory } from '../knowledge/consult.ts';
 import { heartbeat, type Lease } from '../leases.ts';
 import { runProcess } from '../process.ts';
 import type { ProjectProfile, SetupCommand } from '../projects.ts';
@@ -24,6 +25,8 @@ export interface HandlerContext {
   log: (message: string) => void;
   /** Deployment and suite adapters; required only by QA items. */
   qa?: QaAdapters;
+  /** How the knowledge base of a project is reached (WP-ADR-050). Default: knowledgeFor. */
+  knowledge?: KnowledgeFactory;
 }
 
 export const actorOf = (ctx: HandlerContext): Actor => ({ kind: 'system', id: ctx.workerId });
