@@ -10,7 +10,7 @@ import type { ProjectProfile, SetupCommand } from '../projects.ts';
 import type { Provider } from '../provider/types.ts';
 import type { QaAdapters } from '../qa/adapters.ts';
 import type { Check } from '../queue.ts';
-import { redact, resolveSecrets } from '../secrets.ts';
+import { configuredSecretNames, redact, resolveSecrets, withoutSecretVariables } from '../secrets.ts';
 import type { CheckResult } from './verdicts.ts';
 
 export interface HandlerContext {
@@ -78,7 +78,8 @@ export async function withHeartbeat<T>(ctx: HandlerContext, leases: Lease | Leas
  */
 export function checkEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(env)) {
+  // A secret reaches a command only when a setup step declares it: one set in the shell does not ride along.
+  for (const [key, value] of Object.entries(withoutSecretVariables(env, configuredSecretNames(env)))) {
     // npm_* and INIT_CWD come from launching the harness with `npm run`: an inner `npm ci` inherited
     // its silent log level and settings, and failed with no output. Checks must not depend on that.
     if (key === 'NODE_TEST_CONTEXT' || key === 'INIT_CWD' || /^npm_/i.test(key)) continue;

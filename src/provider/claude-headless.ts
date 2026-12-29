@@ -6,6 +6,7 @@ import path from 'node:path';
 import { envFilePath, readEnvFile, REPO_ROOT } from '../config.ts';
 import type { GuardPolicy } from '../guard/policy.ts';
 import { runProcess, type ProcessResult } from '../process.ts';
+import { configuredSecretNames, withoutSecretVariables } from '../secrets.ts';
 import { envelopeProblems, RESULT_SCHEMA_JSON, type ResultEnvelope } from './envelope.ts';
 import type { EnvelopeSource, GuardSummary, PermissionDenial, Provider, RunOutcome, RunRequest, RunStatus, TokenUsage } from './types.ts';
 
@@ -84,7 +85,8 @@ const NOT_FOR_AGENTS = /^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_EFFORT$|^CLAUDE_PID$|
 
 export function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(env)) {
+  // Whatever a project named as a secret (a tracker token, the token of a knowledge base) is not the agent's either.
+  for (const [key, value] of Object.entries(withoutSecretVariables(env, configuredSecretNames(env)))) {
     if (NOT_FOR_AGENTS.test(key)) continue;
     clean[key] = value;
   }

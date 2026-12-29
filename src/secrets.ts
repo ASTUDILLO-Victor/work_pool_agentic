@@ -78,12 +78,28 @@ export function resolveSecrets(names: string[], env: NodeJS.ProcessEnv = process
   return values;
 }
 
+/** The names of the secrets this machine has configured: the ones from before the rule, and every HARNESS_SECRET_<NAME>_FILE. */
+export function configuredSecretNames(env: NodeJS.ProcessEnv = process.env): string[] {
+  const keys = [...Object.keys(env), ...Object.keys(readEnvFile(envFilePath(env)) ?? {})];
+  const general = keys.map((key) => GENERAL_SOURCE.exec(key)?.[1]).filter((name): name is string => name !== undefined);
+  return [...new Set([...Object.keys(NAMED_SOURCES), ...general])];
+}
+
+/**
+ * An environment without the variables named like a secret of this machine. A secret reaches a child
+ * process only when the harness hands it over by name (WP-ADR-021): a variable with that name set in
+ * the shell the harness was started from, as another tool's installer may leave it, does not ride
+ * along to an agent or to a project's own commands.
+ */
+export function withoutSecretVariables(env: NodeJS.ProcessEnv, names: string[] = configuredSecretNames()): NodeJS.ProcessEnv {
+  const hidden = new Set([...names, NPMRC].map((name) => name.toUpperCase()));
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !hidden.has(key.toUpperCase())));
+}
+
 /** Every secret this machine has configured, to redact a text that leaves the harness. One that cannot be read is left out. */
 export function configuredSecrets(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const values: Record<string, string> = {};
-  const keys = [...Object.keys(env), ...Object.keys(readEnvFile(envFilePath(env)) ?? {})];
-  const general = keys.map((key) => GENERAL_SOURCE.exec(key)?.[1]).filter((name): name is string => name !== undefined);
-  for (const name of new Set([...Object.keys(NAMED_SOURCES), ...general])) {
+  for (const name of configuredSecretNames(env)) {
     try {
       Object.assign(values, resolveSecrets([name], env));
     } catch {

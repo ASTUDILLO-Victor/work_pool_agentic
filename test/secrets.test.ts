@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { decide, DEFAULT_EXTRA_TOOLS, type GuardPolicy } from '../src/guard/policy.ts';
+import { checkEnvironment } from '../src/handlers/context.ts';
 import { childEnvironment } from '../src/provider/claude-headless.ts';
-import { configuredSecrets, DEFAULT_NPMRC, findSecretCopies, npmrcSecretNames, npmrcTemplate, redact, resolveSecrets, SecretError, secretSourceKey } from '../src/secrets.ts';
+import { configuredSecretNames, configuredSecrets, DEFAULT_NPMRC, findSecretCopies, npmrcSecretNames, npmrcTemplate, redact, resolveSecrets, SecretError, secretSourceKey, withoutSecretVariables } from '../src/secrets.ts';
 
 let dir: string;
 let root: string;
@@ -100,6 +101,22 @@ describe('secrets', () => {
   test('the agent environment carries no credential nor harness setting', () => {
     const env = childEnvironment({ PATH: 'p', NPM_TOKEN: 'x', NODE_AUTH_TOKEN: 'x', HARNESS_PG_PASSWORD: 'x', HARNESS_SECRET_DEPLOY_KEY_FILE: 'x', NPMRC: 'x', REDMINE_API_KEY: 'x', npm_config_userconfig: 'x', NPM_CONFIG__AUTH: 'x', CLAUDECODE: '1' });
     assert.deepEqual(Object.keys(env), ['PATH']);
+  });
+
+  test('a variable named like a secret of this machine reaches neither an agent nor a project\'s commands', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-secret-names-'));
+    try {
+      const envFile = path.join(home, 'harness.env');
+      fs.writeFileSync(envFile, 'HARNESS_SECRET_KB_TOKEN_FILE=C:/secrets/kb.txt\n');
+      // What another tool's installer may leave in the shell the harness is started from.
+      const shell = { HARNESS_ENV_FILE: envFile, HARNESS_SECRET_JIRA_API_TOKEN_FILE: 'C:/secrets/jira.txt', PATH: 'p', KB_TOKEN: 'x', kb_token: 'x', JIRA_API_TOKEN: 'x', REDMINE_API_KEY: 'x', NPM_TOKEN: 'x', NPMRC: 'x', OTHER_TOKEN: 'not a secret of this machine' };
+      assert.deepEqual(configuredSecretNames(shell).sort(), ['JIRA_API_TOKEN', 'KB_TOKEN', 'NPM_TOKEN', 'REDMINE_API_KEY']);
+      assert.deepEqual(Object.keys(withoutSecretVariables(shell, configuredSecretNames(shell))).sort(), ['HARNESS_ENV_FILE', 'HARNESS_SECRET_JIRA_API_TOKEN_FILE', 'OTHER_TOKEN', 'PATH']);
+      assert.deepEqual(Object.keys(childEnvironment(shell)).sort(), ['OTHER_TOKEN', 'PATH'], 'an agent gets neither the secrets nor where they are kept');
+      assert.deepEqual(Object.keys(checkEnvironment(shell)).sort(), ['HARNESS_ENV_FILE', 'HARNESS_SECRET_JIRA_API_TOKEN_FILE', 'OTHER_TOKEN', 'PATH'], 'a check gets no secret; a setup step that declares one is handed it by name');
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 
