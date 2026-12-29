@@ -14,18 +14,20 @@ import { requireProject, type Project } from './projects.ts';
 import { getWorkItem, submit, type Verdict, type WorkItem, type WorkItemEnvelope } from './queue.ts';
 import { configuredSecrets, redact, resolveSecrets } from './secrets.ts';
 import { ATTACHMENTS_DIR, DRAFT_FILE, draftFromQaFailures, MAX_ATTACHMENT_BYTES, parseDraft, readTicketFolder, readTicketTemplate, writeTicketFolder, type QaProductFailure, type TicketFolder } from './tracker/draft.ts';
+import { JiraAdapter } from './tracker/jira.ts';
 import { RedmineAdapter } from './tracker/redmine.ts';
-import { targetOf, type TicketAttachment, type TrackerAdapter, type TrackerIssue, type TrackerProfile } from './tracker/types.ts';
+import { DEFAULT_TRACKER_SECRET, targetOf, type TicketAttachment, type TrackerAdapter, type TrackerIssue, type TrackerProfile } from './tracker/types.ts';
 
 const SUITE_OUTPUT_FILE = 'suite-output.txt';
 const MAX_OUTPUT_CHARS = 200_000;
 
 export type TrackerFactory = (profile: TrackerProfile) => TrackerAdapter;
 
-/** The adapter of a profile, with the credential read from its secret file (WP-ADR-021). No agent ever gets it. */
+/** The adapter of a profile, with the credential read from its secret file (WP-ADR-021 and 043). No agent ever gets it. */
 export const trackerFor: TrackerFactory = (profile) => {
-  const { REDMINE_API_KEY } = resolveSecrets(['REDMINE_API_KEY']);
-  return new RedmineAdapter(profile, REDMINE_API_KEY!);
+  const name = profile.secret ?? DEFAULT_TRACKER_SECRET[profile.kind];
+  const credential = resolveSecrets([name])[name]!;
+  return profile.kind === 'jira' ? new JiraAdapter(profile, credential) : new RedmineAdapter(profile, credential);
 };
 
 const sameText = (a: string, b: string): boolean => a.replace(/\s+/g, ' ').trim().toLowerCase() === b.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -195,7 +197,7 @@ export async function proposeFromQaItem(db: Queryable, dataDir: string, qaItemId
   if (!qaItem || qaItem.type !== 'qa') throw new Error(`${qaItemId} is not a QA item.`);
   if (!['completed', 'failed', 'blocked'].includes(qaItem.status)) throw new Error(`${qaItemId} has not finished (${qaItem.status}).`);
   const project = await requireProject(db, qaItem.projectId);
-  if (!project.profile.tracker) throw new Error(`Project ${project.id} declares no tracker. Set one with: npm run harness -- project tracker ${project.id} --redmine <url> --project <identifier> --issue-type <id>`);
+  if (!project.profile.tracker) throw new Error(`Project ${project.id} declares no tracker. Set one with: npm run harness -- project tracker ${project.id} --redmine <url> (or --jira <url>) --project <identifier or key> --issue-type <id>`);
   const { rows } = await db.query<{ details: { failures?: Array<{ name: string; message: string }> } }>('SELECT details FROM qa_test_runs WHERE work_item_id = $1 ORDER BY id DESC LIMIT 1', [qaItemId]);
   const failures = rows[0]?.details.failures ?? [];
   if (failures.length === 0) throw new Error(`${qaItemId} has no failed test to report.`);

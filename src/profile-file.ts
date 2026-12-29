@@ -13,7 +13,7 @@ import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand, TicketSett
 import type { Environment, SuiteProfile } from './qa/adapters.ts';
 import { RISKS, type Check } from './queue.ts';
 import { queueSettingsProblems, type QueueSettings } from './queue-classes.ts';
-import { DRAFT_PRIORITIES, type TrackerProfile } from './tracker/types.ts';
+import { trackerProfileProblems, type TrackerProfile } from './tracker/types.ts';
 
 export class ProfileError extends Error {
   override name = 'ProfileError';
@@ -203,13 +203,7 @@ export function profileProblems(raw: unknown): string[] {
     }
   }
 
-  if (raw.tracker !== undefined) {
-    const tracker = raw.tracker;
-    if (!isObject(tracker) || tracker.kind !== 'redmine' || !isText(tracker.url) || !isText(tracker.project) || !Number.isInteger(tracker.issueType)) problems.push('tracker needs kind "redmine", url, project and issueType (a number)');
-    else if (tracker.priorities !== undefined && !(isObject(tracker.priorities) && Object.entries(tracker.priorities).every(([name, id]) => DRAFT_PRIORITIES.includes(name as (typeof DRAFT_PRIORITIES)[number]) && Number.isInteger(id)))) {
-      problems.push(`tracker.priorities maps ${DRAFT_PRIORITIES.join(', ')} to the ids of the server`);
-    }
-  }
+  if (raw.tracker !== undefined) problems.push(...trackerProfileProblems(raw.tracker));
 
   if (raw.tickets !== undefined && !(isObject(raw.tickets) && isText(raw.tickets.template))) problems.push('tickets.template is the file with the text of the project\'s tickets');
   problems.push(...queueSettingsProblems(raw.queue));

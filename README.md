@@ -317,13 +317,15 @@ npm run harness -- resource port <ambiente> <puerto>           # mueve un ambien
   - El piloto usa el 45080 e `inventario` el 45103. Antes usaban el 58080 y el 58103.
   - Un ambiente registrado antes del cambio conserva su puerto viejo hasta que se lo mueve con este comando.
 
-## Bugs de producto en el gestor de incidencias (WP-ADR-031 y 042)
+## Bugs de producto en el gestor de incidencias (WP-ADR-031, 042 y 051)
 
 ```
-# en el env file, solo la ruta del archivo con la API key (el valor nunca se copia):
-HARNESS_REDMINE_KEY_FILE=C:/ruta/a/redmine_api_key.txt
+# en el env file, solo la ruta del archivo con la credencial (el valor nunca se copia):
+HARNESS_REDMINE_KEY_FILE=C:/ruta/a/redmine_api_key.txt        # Redmine
+HARNESS_SECRET_JIRA_API_TOKEN_FILE=C:/ruta/a/jira_token.txt   # Jira
 
 npm run harness -- project tracker <proyecto> --redmine <url> --project <identificador> --issue-type <id> [--module <nombre>]
+npm run harness -- project tracker <proyecto> --jira <url> --project <CLAVE> --issue-type <id> [--user <cuenta>] [--deployment cloud|datacenter]
 npm run harness -- project tracker <proyecto>                    # muestra el gestor declarado; --none lo quita
 npm run harness -- ticket propose <item de QA> [--test "<nombre>"]  # borrador de sus fallas de producto, o de una sola prueba
 npm run harness -- ticket propose <aprobación>                   # el borrador se editó: proponerlo como está ahora
@@ -331,7 +333,7 @@ npm run harness -- ticket propose --project <proyecto> --file <borrador> [--atta
 npm run harness -- ticket status <aprobación>                    # el ticket creado y su estado actual
 ```
 
-El registro primario de un hallazgo es el Harness. El gestor del equipo recibe un ticket solo después de que la persona aprueba su texto exacto. Hoy el único gestor es Redmine.
+El registro primario de un hallazgo es el Harness. El gestor del equipo recibe un ticket solo después de que la persona aprueba su texto exacto. Los gestores son Redmine y Jira, detrás de la misma interfaz: todo lo que sigue vale para los dos.
 
 - **Qué produce un borrador:** una prueba de QA que falla y que el Lead clasificó como **producto**. Las causas de datos, automatización y ambiente no producen borrador. Una falla que el Lead no llegó a clasificar tampoco.
 - **Cuándo lo propone solo:** cuando el commit probado es la base misma, o sea un QA de la rama base. El defecto ya está en lo que tiene el equipo. Un cambio en curso que falla recibe su retrabajo y no un ticket; el borrador se puede pedir a mano con `ticket propose <item de QA>`.
@@ -346,7 +348,31 @@ El registro primario de un hallazgo es el Harness. El gestor del equipo recibe u
   - Si no existe, sube los adjuntos y lo crea.
   - El número queda en la cadena de eventos (`tracker.issue_created` o `tracker.issue_linked`), y una prueba que ya tiene ticket no se reporta otra vez: la corrida siguiente propone solo lo nuevo.
 - **Lo que el Harness nunca hace:** editar o cerrar un ticket.
-- **La API key:** se lee del archivo que indica el env file. Viaja solo en el encabezado de las llamadas al servidor configurado, solo por https (http únicamente hacia la propia máquina), y nunca llega a un agente, a un log ni a un evento. `project tracker` solo consulta: confirma el proyecto y el tipo de incidencia, y dice de qué cuenta es la clave.
+- **La credencial:** se lee del archivo que indica el env file. Viaja solo en el encabezado de las llamadas al servidor configurado, solo por https (http únicamente hacia la propia máquina), y nunca llega a un agente, a un log ni a un evento. `project tracker` solo consulta: confirma el proyecto y el tipo de incidencia, y dice de qué cuenta es la credencial.
+
+### Jira (WP-ADR-051)
+
+En el perfil, o con `project tracker --jira`:
+
+```json
+"tracker": { "kind": "jira", "url": "https://your-domain.atlassian.net", "project": "SHOP", "issueType": 10004, "user": "qa-bot@example.com" }
+```
+
+- **`project`** es la clave del proyecto (la de `SHOP-123`), e **`issueType`** el id del tipo de incidencia para un bug. `project tracker` confirma los dos contra el servidor antes de guardar nada.
+- **Jira Cloud** firma con la cuenta y su token de API: el perfil lleva `user`, y el token va en el archivo que indica `HARNESS_SECRET_JIRA_API_TOKEN_FILE`.
+- **Jira Data Center** recibe un token de acceso personal solo: el perfil no lleva `user`.
+- **Qué producto responde** lo dice `deployment` (`cloud` o `datacenter`). Sin esa clave, una dirección `atlassian.net` es Cloud y cualquier otra es Data Center. Importa porque cada uno busca en una dirección distinta.
+- **Las prioridades** son las de un Jira recién instalado (`urgent` e `immediate` van a la más alta). Un sitio con las suyas las declara en `priorities`, con sus ids.
+- **Otro secreto:** `"secret": "<NOMBRE>"` hace que ese gestor firme con `HARNESS_SECRET_<NOMBRE>_FILE`. Sirve cuando dos proyectos usan sitios distintos. Vale también para Redmine.
+- **La plantilla es la misma:** la descripción viaja como texto, en el marcado que leen Redmine y Jira (`h2.`, listas, bloques de código).
+- **Los adjuntos van después de crear la incidencia,** porque Jira solo los acepta en una que ya existe. Si uno se rechaza, el error dice qué incidencia quedó creada; al aprobar de nuevo, el Harness la encuentra por su asunto y la enlaza, sin crear otra.
+- **La búsqueda de duplicados** manda las palabras del asunto, en minúsculas y sin signos, y compara los asuntos completos de lo que vuelve.
+
+Límites conocidos:
+
+- El adaptador está probado contra un servidor de prueba en esta máquina, en sus dos variantes. Todavía no contra un Jira real: `project tracker --jira` es la primera prueba, y solo lee.
+- En Jira Cloud la descripción entra como texto con marcado; Jira la convierte a su formato propio al guardarla.
+- No se usan campos personalizados obligatorios: si el proyecto de Jira exige alguno al crear, la creación se rechaza y el error lo nombra.
 
 ### La plantilla del ticket (WP-ADR-046)
 
@@ -650,6 +676,7 @@ registry=https://registry.npmjs.org/
 - **En la máquina:** `npm ci` recibe la plantilla como configuración y los valores por su ambiente.
 - **En la imagen de QA:** el Harness resuelve la plantilla en memoria y se la pasa a la construcción como secreto (`NPMRC`). Se monta solo durante la instalación; no queda en ninguna capa ni en disco.
 - **A quién llegan los valores:** solo al proceso que los necesita. Nunca a un agente, a un log, a un evento ni a un archivo que escriba el Harness.
+- **Una variable con el nombre de un secreto no se hereda:** si el shell desde el que arranca el Harness ya tiene una variable llamada como un secreto configurado (por ejemplo, porque la dejó el instalador de otra herramienta), no pasa a los agentes ni a los comandos del proyecto. Un paso de instalación la recibe solo si la declara.
 - **Al cambiar la plantilla** hay que registrar el proyecto de nuevo (`project add`), porque el perfil guarda qué secretos pide su instalación. Lo que una persona declaró, como el gestor de incidencias, se conserva.
 - `doctor` verifica la plantilla y que exista el archivo de cada secreto, sin mostrar ningún valor.
 
@@ -741,7 +768,7 @@ web/                             la pantalla: una página, sus estilos, su compo
 src/submit.ts                    encolar un cambio o un QA y cambiar su clase de cola, para la línea de comandos y la API
 src/queue-classes.ts             clases de cola y su prioridad, las del Harness y las de cada proyecto (WP-ADR-049)
 src/timings.ts                   cuánto tarda cada etapa: registro y estadísticas (WP-ADR-049)
-src/tracker/, src/tickets.ts     gestor de incidencias (Redmine), borrador del ticket y su propuesta (WP-ADR-031)
+src/tracker/, src/tickets.ts     gestor de incidencias (Redmine y Jira), borrador del ticket y su propuesta (WP-ADR-031 y 051)
 templates/tickets/               la plantilla de ticket que se usa cuando un proyecto no declara la suya (WP-ADR-046)
 src/knowledge/, src/knowledge.ts base de conocimiento del proyecto: carpeta de archivos o servidor MCP, consulta al empezar un item y entrada de un cambio aprobado (WP-ADR-050)
 templates/knowledge/             la plantilla de entrada que se usa cuando un proyecto no declara la suya

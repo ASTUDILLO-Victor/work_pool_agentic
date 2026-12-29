@@ -117,7 +117,7 @@ describe('a project profile file', () => {
         'qa.suite.kind is node-test or k0lmena',
         'qa.environment.composeFile is required when the harness deploys',
         'qa.environment.port is required',
-        'tracker needs kind "redmine"',
+        'tracker needs kind (redmine or jira)',
       ]) assert.ok(text.includes(expected), `missing: ${expected}\n${text}`);
       return true;
     });

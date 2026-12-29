@@ -22,7 +22,7 @@ import { keywordsOf } from './knowledge/consult.ts';
 import { draftFileOf } from './knowledge/draft.ts';
 import { DEFAULT_MAX_ENTRIES, describeTarget, targetOf as knowledgeTargetOf } from './knowledge/types.ts';
 import { attachmentsPath, draftPath, draftStaleReason, issueOfApproval, proposeAgain, proposeFromFile, proposeFromQaItem, trackerFor, type Proposed } from './tickets.ts';
-import type { TrackerProfile } from './tracker/types.ts';
+import { trackerProfileProblems, type TrackerProfile } from './tracker/types.ts';
 import { queueDelivery, verifyDelivery } from './delivery.ts';
 import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/plan.ts';
 import { expireLeases } from './leases.ts';
@@ -132,10 +132,15 @@ Person
                              upstream source shows it, and record the result.
 
 Product bugs in the team's tracker (WP-ADR-031)
-  project tracker <id> [--redmine <url> --project <identifier> --issue-type <id> [--module <name>] | --none]
+  project tracker <id> [--redmine <url> | --jira <url>] --project <identifier or key> --issue-type <id>
+                       [--module <name>] [--secret <NAME>] [--user <account>] [--deployment cloud|datacenter]
+  project tracker <id> [--none]
                              Where a project registers its product bugs; without options, show it. The
-                             server is only read to check the project and the issue type. The API key
-                             comes from the file HARNESS_REDMINE_KEY_FILE names in the env file.
+                             server is only read to check the project and the issue type. The credential
+                             comes from a file the env file names: HARNESS_REDMINE_KEY_FILE for Redmine,
+                             HARNESS_SECRET_JIRA_API_TOKEN_FILE for Jira, or HARNESS_SECRET_<NAME>_FILE
+                             with --secret. Jira Cloud also needs --user, the account of the token; Jira
+                             Data Center takes a personal access token on its own (WP-ADR-051).
   ticket propose <QA item id> [--test "<name>"]
                              Draft one ticket for the failed tests of a finished QA run whose cause is
                              the product (or for the one you name), with the team's template, and leave
@@ -653,21 +658,30 @@ async function projectTracker(pool: Pool, args: string[]): Promise<number> {
     console.log(current ? `Project ${id} no longer registers its bugs in ${current.kind} ${current.url}. Findings stay in the harness.` : `Project ${id} had no tracker.`);
     return 0;
   }
-  const url = option(args, '--redmine');
+  const redmine = option(args, '--redmine');
+  const jira = option(args, '--jira');
+  if (redmine && jira) throw new Error('project tracker takes --redmine <url> or --jira <url>, not both.');
+  const url = redmine ?? jira;
   if (!url) {
     console.log(current ? `Project ${id}: ${current.kind} ${current.url}, project ${current.project}, issue type ${current.issueType}${current.module ? `, module "${current.module}"` : ''}.` : `Project ${id} declares no tracker: its findings stay in the harness.`);
     return 0;
   }
+  const kind = jira ? 'jira' : 'redmine';
   const trackerProject = option(args, '--project');
   const issueType = Number(option(args, '--issue-type'));
-  if (!trackerProject || !Number.isInteger(issueType) || issueType <= 0) throw new Error('project tracker --redmine <url> needs --project <identifier or id> and --issue-type <id of the issue type for a bug>.');
+  if (!trackerProject || !Number.isInteger(issueType) || issueType <= 0) throw new Error(`project tracker --${kind} <url> needs --project <${jira ? 'the key of the project' : 'identifier or id'}> and --issue-type <id of the issue type for a bug>.`);
   const module = option(args, '--module');
-  const tracker: TrackerProfile = { kind: 'redmine', url: url.replace(/\/+$/, ''), project: trackerProject, issueType, ...(module ? { module } : {}) };
+  const secret = option(args, '--secret');
+  const user = option(args, '--user');
+  const deployment = option(args, '--deployment');
+  const tracker = { kind, url: url.replace(/\/+$/, ''), project: trackerProject, issueType, ...(module ? { module } : {}), ...(secret ? { secret } : {}), ...(user ? { user } : {}), ...(deployment ? { deployment } : {}) } as TrackerProfile;
+  const wrong = trackerProfileProblems(tracker);
+  if (wrong.length > 0) throw new Error(`That tracker cannot be used: ${wrong.join('; ')}. Nothing was changed.`);
   const probe = await trackerFor(tracker).probe();
   if (!probe.issueType) throw new Error(`Project ${probe.project.name} (${probe.project.id}) of ${tracker.url} does not offer the issue type ${issueType}. Nothing was changed.`);
   await upsertProject(pool, id, { ...rest, tracker }, new Date(), person());
   console.log(`Project ${id} registers its product bugs in ${tracker.url}: project ${probe.project.name} (${probe.project.id}), issue type ${probe.issueType}.`);
-  console.log(`Tickets are signed by the account of the API key: ${probe.user}. Nothing is created without your approval of each draft.`);
+  console.log(`Tickets are signed by the account of the credential: ${probe.user}. Nothing is created without your approval of each draft.`);
   return 0;
 }
 
