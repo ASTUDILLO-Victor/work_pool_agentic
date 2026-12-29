@@ -362,6 +362,7 @@ function approvalTicket(approval) {
     subject ? [t('ticket.branch'), subject.branch] : null,
     subject ? [t('ticket.commit'), code(short(subject.commit))] : null,
     approval.note ? [t('ticket.checked'), approval.note] : null,
+    approval.queueClass ? [t('col.class'), classWord(approval)] : null,
     [t('ticket.since'), ago(approval.createdAt)],
   ].filter(Boolean);
   ticket.append(

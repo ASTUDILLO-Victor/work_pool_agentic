@@ -1,6 +1,7 @@
 // Queue classes and stage times (QA.txt 14; WP-ADR-049).
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, test } from 'node:test';
+import { inbox } from '../src/approvals.ts';
 import { requireCurrentSchema } from '../src/db/migrate.ts';
 import type { Pool } from '../src/db/pool.ts';
 import { profileProblems } from '../src/profile-file.ts';
@@ -89,6 +90,15 @@ describe('queue classes', () => {
 
     await submit(pool, envelope('WI-other', { type: 'review', pool: 'review' }), at(-50));
     assert.equal((await claim('w1', at(100), ['review']))!.item.id, 'WI-review', 'ahead of an older review of ordinary work');
+  });
+
+  test('the inbox shows first what is most urgent, then what has waited longest', async () => {
+    const approval = (id: string, extra: Record<string, unknown> = {}) => envelope(id, { type: 'approval', pool: 'human', requires: [], ...extra });
+    await submit(pool, approval('AP-old'), at(0));
+    await submit(pool, approval('AP-nightly', { priority: 'P3', queue_class: 'nightly' }), at(-100));
+    await submit(pool, approval('AP-hotfix', { priority: 'P0', queue_class: 'hotfix' }), at(50));
+    await submit(pool, approval('AP-new'), at(60));
+    assert.deepEqual((await inbox(pool)).map((item) => item.id), ['AP-hotfix', 'AP-old', 'AP-new', 'AP-nightly']);
   });
 
   test('queueing a change takes the class asked for, the default of the project, or refuses an unknown one', async () => {

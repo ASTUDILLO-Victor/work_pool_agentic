@@ -22,7 +22,8 @@ export class StaleApprovalError extends Error {
 }
 
 export async function inbox(db: Queryable): Promise<WorkItem[]> {
-  const { rows } = await db.query<{ id: string }>("SELECT id FROM work_items WHERE pool = 'human' AND status = 'queued' ORDER BY created_at, id");
+  // The most urgent first, then what has waited longest: the urgency of a hotfix reaches the person too (WP-ADR-049).
+  const { rows } = await db.query<{ id: string }>("SELECT id FROM work_items WHERE pool = 'human' AND status = 'queued' ORDER BY priority, created_at, id");
   const items: WorkItem[] = [];
   for (const row of rows) items.push((await getWorkItem(db, row.id))!);
   return items;
