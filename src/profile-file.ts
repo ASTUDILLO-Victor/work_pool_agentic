@@ -14,6 +14,7 @@ import type { Environment, SuiteProfile } from './qa/adapters.ts';
 import { RISKS, type Check } from './queue.ts';
 import { queueSettingsProblems, type QueueSettings } from './queue-classes.ts';
 import { trackerProfileProblems, type TrackerProfile } from './tracker/types.ts';
+import type { ReadAccess } from './upstream.ts';
 
 export class ProfileError extends Error {
   override name = 'ProfileError';
@@ -32,10 +33,12 @@ export interface FileRepository {
   path?: string;
   /** Or a repository to mirror into a clone the harness owns (WP-ADR-019 and 032): the base branch then mirrors `ref` of it. */
   source?: string;
-  /** Ref read from the source. Default refs/remotes/origin/<branch>. */
+  /** Ref read from the source. Default: the branch itself on a server, refs/remotes/origin/<branch> in a local copy. */
   ref?: string;
   /** The base branch. */
   branch: string;
+  /** A read token for a source that asks who is reading (WP-ADR-052): the name of its secret and, for a deploy token, its user name. */
+  auth?: ReadAccess;
 }
 
 export interface FileEnvironment extends Omit<Environment, 'url'> {
@@ -139,6 +142,11 @@ export function profileProblems(raw: unknown): string[] {
     if (isText(repository.path) === isText(repository.source)) problems.push('repository needs exactly one of path (a local repository to work in) or source (a repository to mirror into a clone of the harness)');
     if (!isText(repository.branch)) problems.push('repository.branch is required: the base branch');
     if (repository.ref !== undefined && !isText(repository.source)) problems.push('repository.ref only applies with repository.source');
+    if (repository.auth !== undefined) {
+      const auth = repository.auth;
+      if (!isObject(auth) || typeof auth.secret !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(auth.secret) || (auth.user !== undefined && !isText(auth.user))) problems.push('repository.auth is { secret, user? }: the name of the secret with a read token and, for a deploy token, its user name');
+      if (!isText(repository.source) || !/^https:\/\/|^http:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/i.test(repository.source)) problems.push('repository.auth only applies to a repository.source read over https');
+    }
   }
 
   if (!isText(raw.context) && !(isTextList(raw.context) && raw.context.length > 0)) problems.push('context is required: what an agent must know about the project, as a text or a list of lines');

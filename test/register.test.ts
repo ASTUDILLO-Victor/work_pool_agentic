@@ -256,6 +256,17 @@ describe('registering a project from its profile', () => {
     await assert.rejects(registerProject(pool, dataDir, write('shape.json', { ...BASE, tickets: { language: 'es' } }), new Date()), /tickets\.template is the file with the text/);
   });
 
+  test('a repository on a server names its read token, never holds it', () => {
+    const onServer = { ...BASE, repository: { source: 'https://git.example.com/team/app.git', branch: 'main', auth: { secret: 'TEAM_READ_TOKEN', user: 'deploy-token-7' } } };
+    assert.deepEqual(profileProblems(onServer), []);
+    assert.deepEqual(profileProblems({ ...onServer, repository: { ...onServer.repository, auth: { secret: 'TEAM_READ_TOKEN' } } }), [], 'an access token needs no user name');
+    const text = (repository: unknown) => profileProblems({ ...BASE, repository }).join('\n');
+    assert.match(text({ source: 'https://git.example.com/team/app.git', branch: 'main', auth: { secret: 'glpat-not-a-name' } }), /repository\.auth is \{ secret, user\? \}: the name of the secret with a read token/);
+    assert.match(text({ source: 'https://git.example.com/team/app.git', branch: 'main', auth: 'TEAM_READ_TOKEN' }), /repository\.auth is \{ secret, user\? \}/);
+    assert.match(text({ source: 'http://git.example.com/team/app.git', branch: 'main', auth: { secret: 'TEAM_READ_TOKEN' } }), /repository\.auth only applies to a repository\.source read over https/);
+    assert.match(text({ path: 'app', branch: 'main', auth: { secret: 'TEAM_READ_TOKEN' } }), /repository\.auth only applies to a repository\.source read over https/, 'a local repository takes no token');
+  });
+
   test('a project declares its knowledge base: a folder next to the profile, or a server and the tools to call', async () => {
     initRepo('app', { 'src/index.js': 'export const one = 1;\n' });
     write('kb/how-we-round.md', '# How we round\n\nOnce, when a total is shown.\n');

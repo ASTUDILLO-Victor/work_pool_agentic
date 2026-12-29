@@ -39,6 +39,15 @@ export function git(cwd: string, ...args: string[]): string {
 }
 
 /**
+ * The same, with a given environment and a time limit: for commands that talk to another machine. A
+ * credential reaches git through that environment, as configuration, and never as an argument, which
+ * any process of the machine could read.
+ */
+export function gitRemote(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): string {
+  return retryOnLock(() => execFileSync('git', [...IDENTITY, ...args], { cwd, env, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, timeout: 10 * 60_000 })).trimEnd();
+}
+
+/**
  * The same, as raw bytes in and out: for patches, whose last line and file encodings must survive
  * untouched (git() trims its output and decodes it as UTF-8).
  */

@@ -3,7 +3,6 @@
 // harness/<delivery item>, checked and tested again, and a person pushes it with their own credentials
 // as a draft merge request. The harness holds no write credential; it only reads the upstream source,
 // the same way it reads the mirrored branch, to check what was pushed.
-import { execFileSync } from 'node:child_process';
 import type { Pool, Queryable } from './db/pool.ts';
 import { emit, tx, type Actor } from './events.ts';
 import { git, gitBytes, headSha } from './git.ts';
@@ -11,7 +10,7 @@ import { EMPTY_DIFF_SHA256 } from './handlers/dev.ts';
 import { deliveryItem, deliveryOf, specTaskOf, type Delivery, type DeliveryRequest, type Subject } from './handlers/followups.ts';
 import { requireProject, type Project } from './projects.ts';
 import { getWorkItem, submit, type WorkItem, type WorkItemEnvelope } from './queue.ts';
-import type { Upstream } from './upstream.ts';
+import { upstreamHead, type Upstream } from './upstream.ts';
 
 /** Paths that never reach the team: OpenSpec stays in the harness, the team's repository does not use it. */
 export const NOT_DELIVERED = ['openspec'];
@@ -187,23 +186,6 @@ export function branchRefInSource(upstream: Upstream, target: string, branch: st
 }
 
 /**
- * Head of a ref in another repository, or null when it does not exist. Only reads: no credential
- * helper and no prompt, so it never borrows the person's credentials nor waits for them.
- */
-export function remoteHead(cwd: string, source: string, ref: string): string | null {
-  const output = execFileSync('git', ['-c', 'credential.helper=', '-c', 'core.askPass=', 'ls-remote', source, ref], {
-    cwd,
-    encoding: 'utf8',
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 60_000,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
-  });
-  const line = lines(output).find((entry) => entry.endsWith(`\t${ref}`));
-  return line ? line.split('\t')[0]! : null;
-}
-
-/**
  * Text that goes inside double quotes on one line, and means the same in bash, PowerShell and cmd:
  * no quotes, no variable or escape characters, no line breaks.
  */
@@ -262,7 +244,7 @@ export async function verifyDelivery(db: Pool, approvalId: string, now: Date, ac
   const approved = rows[0]?.decision === 'approved';
 
   const ref = branchRefInSource(upstream, delivery.target, delivery.branch);
-  const found = remoteHead(project.profile.repo, upstream.source, ref);
+  const found = upstreamHead(project.profile.repo, upstream, ref);
   const outcome: DeliveryCheck['outcome'] = found === null ? 'absent' : found !== subject.commit ? 'mismatch' : approved ? 'pushed' : 'unapproved';
   const check: DeliveryCheck = { outcome, branch: delivery.branch, expected: subject.commit, found, source: upstream.source, ref };
   if (outcome !== 'absent') {

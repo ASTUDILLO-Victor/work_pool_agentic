@@ -17,7 +17,7 @@ import { upsertResource } from './qa/resources.ts';
 import type { Check } from './queue.ts';
 import { npmrcSecretNames, npmrcTemplate } from './secrets.ts';
 import { ticketTemplateProblems } from './tracker/draft.ts';
-import { syncMirror, type MirrorSync, type Upstream } from './upstream.ts';
+import { defaultUpstreamRef, syncMirror, type MirrorSync, type Upstream } from './upstream.ts';
 
 const insideHarness = (file: string): boolean => {
   const relative = path.relative(REPO_ROOT, file);
@@ -83,7 +83,7 @@ function prepareRepository(file: ProfileFile, dataDir: string, now: Date, log: (
     fs.mkdirSync(repo, { recursive: true });
     git(repo, 'init', '-q', '-b', repository.branch);
   }
-  const upstream: Upstream = { source, ref: repository.ref ?? `refs/remotes/origin/${repository.branch}` };
+  const upstream: Upstream = { source, ref: repository.ref ?? defaultUpstreamRef(source, repository.branch), ...(repository.auth ? { auth: repository.auth } : {}) };
   log(`Mirroring ${repository.branch} from ${upstream.ref} of ${source}`);
   const resetTag = resetBase ? `harness/pre-mirror-${now.toISOString().slice(0, 10)}` : undefined;
   const sync = syncMirror(repo, upstream, repository.branch, resetTag ? { resetTag } : {});

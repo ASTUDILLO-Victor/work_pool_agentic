@@ -142,6 +142,9 @@ Un perfil mínimo, para un repositorio local sin QA:
 Qué puede declarar:
 
 - **`repository`:** un repositorio local (`path`) en el que el Harness trabaja, o uno de un equipo (`source`, con `ref` opcional) que se copia como espejo en un clon propio. En ese caso la rama base solo avanza por fast-forward, y lo aprobado se entrega en lugar de mergearse (WP-ADR-032).
+  - `source` puede ser la dirección del servidor del equipo o una copia local de ese repositorio. En el servidor se lee la rama misma; en una copia local, su referencia remota (`refs/remotes/origin/<rama>`).
+  - `"auth": { "secret": "<NOMBRE>", "user": "<usuario>" }` nombra un token de solo lectura para un servidor que pide identificarse (WP-ADR-052). El valor va en el archivo que indica `HARNESS_SECRET_<NOMBRE>_FILE`. `user` es el usuario de un deploy token; un token de acceso no lo necesita.
+  - Con ese token el Harness refresca la base y comprueba una entrega sin usar las credenciales de la persona: nunca consulta su gestor de credenciales ni abre un diálogo. El token viaja como encabezado, solo hacia ese servidor y solo por https; no queda en ninguna dirección ni en la configuración del clon. Subir sigue siendo de la persona.
 - **`context` y `contextFiles`:** lo que un agente tiene que saber del proyecto. Los workers no leen ningún `CLAUDE.md` por su cuenta.
 - **`setup`:** los comandos de instalación de cada worktree. `"secrets": "npmrc"` pide los secretos que referencia la configuración de npm de la máquina; una lista los nombra uno por uno.
 - **`dev`, `review` y `spec`:** los checks que corre el Harness, las zonas que un agente puede tocar y las cerradas, el riesgo, y el esfuerzo, presupuesto y tiempo de cada agente.

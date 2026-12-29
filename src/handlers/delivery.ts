@@ -4,13 +4,14 @@
 // check goes back to dev as a rework on the new base, unless the change was built on approved changes
 // the base does not have yet: then it waits for them to be merged.
 import fs from 'node:fs';
-import { chainCommits, deliveredDiff, pendingApprovals, pushUrlOf, remoteHead, replayChain } from '../delivery.ts';
+import { chainCommits, deliveredDiff, pendingApprovals, pushUrlOf, replayChain } from '../delivery.ts';
 import { tx } from '../events.ts';
 import { addWorktree, diffText, headSha, removeWorktree, sha256 } from '../git.ts';
 import type { Lease } from '../leases.ts';
 import { requireProject } from '../projects.ts';
 import { completeItem, markRunning, setBranch, submit, type Verdict, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { withoutBaselineOf } from '../scope.ts';
+import { upstreamHead } from '../upstream.ts';
 import { actorOf, runChecks, runSetup, runsDir, withHeartbeat, workspaceDir, type HandlerContext } from './context.ts';
 import { approvalItem, deliveryRequestOf, MAX_REWORK_CYCLES, qaItem, reopenedOf, reworkCount, reworkItem, type Delivery, type Subject } from './followups.ts';
 import type { CheckResult } from './verdicts.ts';
@@ -114,8 +115,8 @@ export async function handleDelivery(ctx: HandlerContext, item: WorkItem, lease:
       subject = { repo, branch, base, commit: head, diff_sha256: sha256(diffText(repo, base, head)) };
       let upstreamAhead: string | null = null;
       try {
-        const upstreamHead = remoteHead(repo, upstream.source, upstream.ref);
-        if (upstreamHead && upstreamHead !== base) upstreamAhead = upstreamHead;
+        const teamHead = upstreamHead(repo, upstream, upstream.ref);
+        if (teamHead && teamHead !== base) upstreamAhead = teamHead;
       } catch (error) {
         ctx.log(`${item.id}: could not read ${upstream.ref} of ${upstream.source}: ${(error as Error).message}`);
       }
