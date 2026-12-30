@@ -20,15 +20,33 @@ export interface EvidencePackage {
   entries: EvidenceEntry[];
 }
 
-const hashFile = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+/** Hashed piece by piece: a video or a trace is not read into memory whole. */
+function hashFile(file: string): string {
+  const hash = crypto.createHash('sha256');
+  const chunk = Buffer.allocUnsafe(1024 * 1024);
+  const fd = fs.openSync(file, 'r');
+  try {
+    for (let read = fs.readSync(fd, chunk, 0, chunk.length, null); read > 0; read = fs.readSync(fd, chunk, 0, chunk.length, null)) hash.update(chunk.subarray(0, read));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
 
-export function writeEvidence(dir: string, workItemId: string, files: Array<{ name: string; kind: string; content: string | Buffer }>): EvidencePackage {
+/** A file of the package: its text or bytes, or a file to copy as it is. */
+export type PackageFile = { name: string; kind: string } & ({ content: string | Buffer } | { source: string });
+
+export function writeEvidence(dir: string, workItemId: string, files: PackageFile[]): EvidencePackage {
   fs.mkdirSync(dir, { recursive: true });
+  const root = path.resolve(dir);
   const entries: EvidenceEntry[] = files.map((file) => {
-    const target = path.join(dir, file.name);
+    const target = path.resolve(root, file.name);
+    // A name comes from what a run or a CI wrote: it stays inside the package.
+    if (target !== root && !target.startsWith(root + path.sep)) throw new Error(`The evidence file "${file.name}" would be written outside its package.`);
     // A name may sit in a folder of the package, as the artifacts of the CI do.
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, file.content);
+    if ('source' in file) fs.copyFileSync(file.source, target);
+    else fs.writeFileSync(target, file.content);
     return { path: file.name, kind: file.kind, sha256: hashFile(target), sizeBytes: fs.statSync(target).size };
   });
   const manifestPath = path.join(dir, 'manifest.json');

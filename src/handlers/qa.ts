@@ -13,7 +13,8 @@ import type { Queryable } from '../db/pool.ts';
 import { emit, tx, type Actor } from '../events.ts';
 import { acquireLease, activeLease, addSeconds, releaseLease, transferLease, type Lease } from '../leases.ts';
 import { requireProject, type Project, type QaProfile } from '../projects.ts';
-import { levelAtLeast, minimumLevelFor, type DeployResult, type Environment, type SuiteAdapter, type SuiteResult, type Verification, type VerificationLevel } from '../qa/adapters.ts';
+import { DEFAULT_EVIDENCE, levelAtLeast, minimumLevelFor, type DeployResult, type Environment, type SuiteAdapter, type SuiteResult, type Verification, type VerificationLevel } from '../qa/adapters.ts';
+import { collectArtifacts, discardArtifactsDir, limitsFor, NO_ARTIFACTS, prepareArtifactsDir, type CollectedArtifacts } from '../qa/artifacts.ts';
 import { candidateDeploymentOf, candidateRequestOf, DEFAULT_REQUEST_HOURS, holdForRestore, prepareDeployment, probeDeployment } from '../qa/deploy-manual.ts';
 import { recordEvidence, writeEvidence } from '../qa/evidence.ts';
 import { expectedFailures, NO_KNOWN_FAILURES, withoutExcused, type KnownFailures } from '../qa/known-failures.ts';
@@ -117,15 +118,19 @@ interface Tested {
   healthyAfter: boolean | null;
   /** Why the project's command could not prepare the data of the run; no test ran then. */
   dataError: string | null;
+  /** What the tests left for a person to look at: screenshots, traces, videos, reports (WP-ADR-057). */
+  artifacts: CollectedArtifacts;
 }
 
 /** Prepares the data of the run and, with it in place, runs the suite. */
 async function prepareAndTest(run: QaRun, data: TestDataSession, healthy: () => Promise<boolean>): Promise<Tested> {
   const dataError = data.settings.prepare ? await timed(run.ctx, run.item, 'test_data_preparation', () => data.prepare()) : null;
   // A command that failed does not say why: an environment that stopped answering explains it.
-  if (dataError) return { suite: null, healthyAfter: await healthy(), dataError };
+  if (dataError) return { suite: null, healthyAfter: await healthy(), dataError, artifacts: NO_ARTIFACTS };
   return { ...(await runSuite(run, data, healthy)), dataError: null };
 }
+
+const artifactsDirOf = (run: QaRun): string => path.join(run.workDir, 'artifacts');
 
 /**
  * Removes the data of the run while the candidate still runs, and records what the project's
@@ -141,10 +146,12 @@ async function settleData(run: QaRun, data: TestDataSession | null): Promise<voi
 const dirtyNote = (item: WorkItem, data: TestDataSession): string => `the test data of QA ${item.id} (${data.namespace.id}) was not verified as removed: ${data.reason}`;
 
 /** Runs the pinned suite against the environment, records it, and checks the environment is still healthy. */
-async function runSuite(run: QaRun, data: TestDataSession, healthy: () => Promise<boolean>): Promise<{ suite: SuiteResult; healthyAfter: boolean }> {
+async function runSuite(run: QaRun, data: TestDataSession, healthy: () => Promise<boolean>): Promise<{ suite: SuiteResult; healthyAfter: boolean; artifacts: CollectedArtifacts }> {
   await run.status('TESTING');
   const started = run.ctx.now();
-  const suite = await run.suiteAdapter.run(run.qa.suite, run.environment.url, path.join(run.workDir, 'suite'), { env: data.env });
+  // Outside the checkout of the suite, which the adapter gives back when the tests end.
+  const artifactsDir = prepareArtifactsDir(artifactsDirOf(run));
+  const suite = await run.suiteAdapter.run(run.qa.suite, run.environment.url, path.join(run.workDir, 'suite'), { env: data.env, artifactsDir, ...(run.qa.evidence ? { evidence: run.qa.evidence } : {}) });
   const finished = run.ctx.now();
   await recordTestRun(run.ctx.db, run.actor, run.item.id, run.suiteAdapter.name, run.qa.suite.ref, suite, started, finished);
   // The adapter reports how long the tests ran; the rest of its turn was getting the suite ready.
@@ -152,15 +159,21 @@ async function runSuite(run: QaRun, data: TestDataSession, healthy: () => Promis
   const executionStarted = new Date(finished.getTime() - Math.max(0, execution));
   await note(run.ctx, run.item, 'test_checkout', started, executionStarted);
   await note(run.ctx, run.item, 'test_execution', executionStarted, finished);
-  return { suite, healthyAfter: await healthy() };
+  const artifacts = collectArtifacts(artifactsDir, limitsFor(run.qa.evidence?.maxMb ?? DEFAULT_EVIDENCE.maxMb));
+  if (artifacts.omitted.length > 0) run.ctx.log(`${run.item.id}: ${artifacts.omitted.length} file(s) the tests left do not fit in the evidence package`);
+  return { suite, healthyAfter: await healthy(), artifacts };
 }
 
-function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown, lead: LeadResult | null, ci: EvidenceFile[], data: TestDataSession | null) {
-  return writeEvidence(path.join(run.ctx.dataDir, 'evidence', run.item.id), run.item.id, [
+function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown, lead: LeadResult | null, ci: EvidenceFile[], data: TestDataSession | null, artifacts: CollectedArtifacts) {
+  const evidence = writeEvidence(path.join(run.ctx.dataDir, 'evidence', run.item.id), run.item.id, [
     { name: 'deployment.json', kind: 'deployment', content: JSON.stringify(deployment, null, 2) },
     { name: 'version.json', kind: 'version', content: JSON.stringify(verification, null, 2) },
     ...(suite?.reports ?? []),
     { name: 'suite-output.txt', kind: 'suite-output', content: suite?.output ?? '' },
+    // What the tests left for a person to look at: screenshots, traces, videos, their own reports (WP-ADR-057).
+    ...artifacts.files.map((artifact) => ({ name: artifact.name, kind: artifact.kind, source: artifact.source })),
+    // And what they left that the package did not take, so the evidence says what it lacks.
+    ...(artifacts.omitted.length > 0 ? [{ name: 'suite-artifacts-omitted.json', kind: 'omitted', content: JSON.stringify(artifacts.omitted, null, 2) }] : []),
     // The data space of the run, what the project's commands did in it and how it was left (QA.txt section 12).
     ...(data ? [{ name: 'test-data.json', kind: 'test-data', content: JSON.stringify(data.report(), null, 2) }] : []),
     logs,
@@ -169,6 +182,9 @@ function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verifica
     ...ci,
     { name: 'verdict.json', kind: 'verdict', content: JSON.stringify(verdict, null, 2) },
   ]);
+  // Copied and hashed: the folder the tests wrote to is not needed any more.
+  discardArtifactsDir(artifactsDirOf(run));
+  return evidence;
 }
 
 /** The verdict goes back to the merge request the run tested, when the profile asks for it; it never changes the run. */
@@ -378,6 +394,7 @@ async function composeQa(run: QaRun): Promise<void> {
   let restored = false;
   let data: TestDataSession | null = null;
   let dataError: string | null = null;
+  let artifacts: CollectedArtifacts = NO_ARTIFACTS;
   // Evidence is collected in two moments (the logs, then the files): one timing for both.
   let collectingMs = 0;
   const leases = [lease, resourceLease];
@@ -395,7 +412,7 @@ async function composeQa(run: QaRun): Promise<void> {
       if (deploy.ok && verification.ready && levelAtLeast(verification.level, minimum)) {
         await run.status('READY');
         data = await openData(run);
-        ({ suite, healthyAfter, dataError } = await prepareAndTest(run, data, () => deployAdapter.healthy(environment)));
+        ({ suite, healthyAfter, dataError, artifacts } = await prepareAndTest(run, data, () => deployAdapter.healthy(environment)));
       }
       await run.status('COLLECTING');
       const collecting = ctx.now();
@@ -459,7 +476,7 @@ async function composeQa(run: QaRun): Promise<void> {
   const classified = lead?.judgement ?? computed;
   const writing = ctx.now();
   const ci = await ciEvidence(ctx, run.project, item, subject.commit);
-  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, ranSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter, known), lead, ci, session);
+  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, ranSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter, known), lead, ci, session, artifacts);
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
   await recordSeconds(ctx.db, item, 'evidence_collection', (collectingMs + ctx.now().getTime() - writing.getTime()) / 1000, ctx.now()).catch(() => undefined);
 
@@ -516,13 +533,14 @@ async function testManualDeployment(run: QaRun): Promise<void> {
   let healthyAfter: boolean | null = null;
   let data: TestDataSession | null = null;
   let dataError: string | null = null;
+  let artifacts: CollectedArtifacts = NO_ARTIFACTS;
   try {
     await withHeartbeat(ctx, [lease, resourceLease], async () => {
       // Again, now: the version the operator reported is not necessarily the one running when the suite starts.
       if (deployOk) verification = await timed(ctx, item, 'environment_readiness', () => probeDeployment(environment, subject.commit, declared));
       if (deployOk && verification.ready && levelAtLeast(verification.level, minimum)) {
         data = await openData(run);
-        ({ suite, healthyAfter, dataError } = await prepareAndTest(run, data, () => isReady(environment)));
+        ({ suite, healthyAfter, dataError, artifacts } = await prepareAndTest(run, data, () => isReady(environment)));
       }
       await run.status('COLLECTING');
       await settleData(run, data);
@@ -556,6 +574,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     lead,
     ci,
     session,
+    artifacts,
   );
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
   await note(ctx, item, 'evidence_collection', writing, ctx.now());

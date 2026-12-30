@@ -240,9 +240,52 @@ En cada QA, el Harness hace lo siguiente:
    - **tiene un paso sin definir, ambiguo o pendiente:** bloquea el QA (`BLOCKED`), porque ningún retrabajo del código arregla la suite;
    - **las dependencias no se instalan:** es `INFRA_FAILURE`.
 
-El entorno de la corrida no hereda nada de lo que lee el motor: el Harness fija `API_BASEURL`, `BASEURL`, `APP_URL`, `TAGS`, `BROWSER`, `PARALLEL=0`, `EVIDENCE` y `CI`, y el resto sale del `.env` de la suite, si lo trae. La evidencia guarda `cucumber-messages.ndjson` con todos los intentos.
+El entorno de la corrida no hereda nada de lo que lee el motor: el Harness fija `API_BASEURL`, `BASEURL`, `APP_URL`, `TAGS`, `BROWSER`, `HEADLESS`, `REPORT_DIR`, `TRACE`, `VIDEO`, `EVIDENCE`, `PARALLEL=0` y `CI`, y el resto sale del `.env` de la suite, si lo trae. La evidencia guarda `cucumber-messages.ndjson` con todos los intentos.
 
-El perfil `web` se acepta, pero no está probado: los navegadores no se instalan todavía.
+### Suites de interfaz: navegador, capturas, trazas y videos (WP-ADR-057)
+
+Una suite que maneja un navegador lo declara en el perfil:
+
+```json
+"qa": {
+  "suite": { "kind": "k0lmena", "repo": "...", "ref": "HEAD", "profile": "web", "browser": "chromium" },
+  "evidence": { "screenshots": true, "videos": "on-failure", "traces": "on-failure", "maxMb": 300 }
+}
+```
+
+| Clave | Qué hace |
+|---|---|
+| `suite.browser` | `chromium`, `firefox` o `webkit`. Al declararlo, el Harness se asegura de que ese navegador esté instalado antes de correr |
+| `suite.channel` | `chrome` o `msedge`: usa el Chrome o el Edge instalado en la máquina en lugar del que baja el motor. Sirve cuando la red no deja bajarlo |
+| `evidence.screenshots` | Una captura de cada prueba que pasa. La que falla siempre tiene la suya. Por defecto `true` |
+| `evidence.videos` y `evidence.traces` | `off`, `on-failure` u `on`. Por defecto `on-failure` |
+| `evidence.maxMb` | Cuánto toma el paquete de evidencia de una corrida. Por defecto 300 MB |
+
+**El navegador.** Cada versión de Playwright espera una compilación distinta del navegador, así que lo instala el Playwright del propio motor de la suite, en la carpeta de navegadores del usuario. Se le pregunta en cada corrida y responde enseguida si ya está. El Harness solo agrega: no borra navegadores que use otra herramienta, y nunca instala Chrome ni Edge. El navegador corre siempre sin ventana.
+
+**Lo que deja la corrida.** Cada corrida recibe una carpeta vacía, y su ruta en `QA_ARTIFACTS_DIR`. Lo que las pruebas escriben ahí pasa al paquete de evidencia bajo `suite/`, cada archivo con su hash:
+
+| Carpeta | Contenido |
+|---|---|
+| `suite/screenshots/` | La captura de cada prueba que falló |
+| `suite/evidencias/` | La captura final de cada prueba que pasó |
+| `suite/traces/` | La traza de Playwright, que se abre con `npx playwright show-trace <archivo>` |
+| `suite/videos/` | El video de la prueba |
+| `suite/dom/` | La página como estaba al fallar |
+| `suite/` | Los reportes del motor: `front-report.html` y `cucumber-report.json` |
+
+Esto vale para cualquier suite. Una suite `node:test` que maneje su propio navegador recibe la misma carpeta y lo que se pide capturar en `QA_EVIDENCE_SCREENSHOTS`, `QA_EVIDENCE_VIDEOS` y `QA_EVIDENCE_TRACES`.
+
+**Reglas:**
+- **Una corrida no puede llenar el disco.** Si lo que dejó no entra en `maxMb`, quedan primero los reportes y las capturas, después las trazas y al final los videos. Un solo archivo no toma más de un tercio del total. Lo que no entra queda nombrado, con el motivo, en `suite-artifacts-omitted.json`.
+- **Solo archivos de la carpeta.** Un enlace hacia afuera no se sigue y las carpetas de trabajo del motor no se toman.
+- **Un navegador que no arranca no es una falla del producto.** Si no se puede instalar o no abre, no se probó nada: la corrida es `INFRA_FAILURE` y se reintenta.
+
+**Probado** con un escenario real en Chromium contra una página servida en la máquina: uno que pasa y uno que falla dejaron sus capturas, la traza, el video y los reportes. Esa prueba arranca un navegador de verdad, así que corre solo cuando se la pide:
+
+```
+HARNESS_BROWSER_TESTS=1 HARNESS_BROWSER_SUITE=<repositorio de una suite k0lmena> HARNESS_BROWSER_CACHE=<datos>/suites/k0lmena node --test test/ui-suites.test.ts
+```
 
 ## Ambientes que despliega una persona (WP-ADR-033)
 
@@ -1054,6 +1097,7 @@ src/intake.ts, src/intake-server.ts  merge requests que arrancan su QA solos: we
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/qa/test-data.ts              espacio de datos de cada corrida: comandos del proyecto para prepararlo, borrarlo y verificarlo (WP-ADR-055)
+src/qa/artifacts.ts              lo que deja una corrida (capturas, trazas, videos, reportes) y cuánto de eso toma la evidencia (WP-ADR-057)
 src/qa/known-failures.ts         fallos esperados: ticket abierto en el gestor y smoke de la corrida (WP-ADR-056)
 src/qa/stats.ts                  tasas de QA: fallos, pruebas inestables, fallos excusados y retrabajos
 src/approvals.ts                 aprobación atada al hash

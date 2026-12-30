@@ -102,6 +102,9 @@ export interface SuiteReport {
   content: string;
 }
 
+export const SUITE_BROWSERS = ['chromium', 'firefox', 'webkit'] as const;
+export const BROWSER_CHANNELS = ['chrome', 'msedge'] as const;
+
 /** Everything wrong with the smoke marks of a QA profile (WP-ADR-056). */
 export function smokeProblems(value: unknown): string[] {
   return Array.isArray(value) && value.length > 0 && value.every((mark) => typeof mark === 'string' && mark.trim() !== '')
@@ -152,8 +155,14 @@ export type SuiteProfile =
       profile: string;
       /** Cucumber tag expression; @bloqueado scenarios stay out whatever it says. */
       tags?: string;
-      /** Browser of the web profile. Default "chromium": an empty value would run three. */
+      /**
+       * The browser of a suite that drives one: chromium, firefox or webkit. Declaring it (or `channel`)
+       * tells the harness the suite needs a browser, which it then makes sure is installed (WP-ADR-057).
+       * Without it the engine still gets "chromium": an empty value would run three.
+       */
       browser?: string;
+      /** Use the Chrome or the Edge installed on the worker instead of the browser the engine downloads. */
+      channel?: 'chrome' | 'msedge';
       /**
        * How many times a failed scenario runs again. One that then passes is flaky, and caps the verdict
        * at PASSED_WITH_WARNINGS (section 7.4). Default: what the suite's own cucumber.js says.
@@ -163,9 +172,56 @@ export type SuiteProfile =
 
 export type SuiteKind = SuiteProfile['kind'];
 
+export const CAPTURE_MODES = ['off', 'on-failure', 'on'] as const;
+export type CaptureMode = (typeof CAPTURE_MODES)[number];
+
+/**
+ * What a run of the suite keeps of what it saw (QA.txt section 10; WP-ADR-057). A runner that drives a
+ * browser takes these as it can; the harness keeps whatever the run leaves in its artifacts folder.
+ */
+export interface EvidenceSettings {
+  /** A screenshot of every test that passes. One that fails always gets its screenshot. Default true. */
+  screenshots?: boolean;
+  /** Default "on-failure". */
+  videos?: CaptureMode;
+  /** Default "on-failure". */
+  traces?: CaptureMode;
+  /** How much the evidence package takes from one run, in megabytes. Default 300. */
+  maxMb?: number;
+}
+
+export const DEFAULT_EVIDENCE: Required<EvidenceSettings> = { screenshots: true, videos: 'on-failure', traces: 'on-failure', maxMb: 300 };
+
+/** Everything wrong with the evidence block of a QA profile. */
+export function evidenceProblems(value: unknown): string[] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return ['qa.evidence is an object: { screenshots?, videos?, traces?, maxMb? }'];
+  const evidence = value as Record<string, unknown>;
+  const problems: string[] = [];
+  if (evidence.screenshots !== undefined && typeof evidence.screenshots !== 'boolean') problems.push('qa.evidence.screenshots is true or false');
+  for (const key of ['videos', 'traces'] as const) {
+    if (evidence[key] !== undefined && !(CAPTURE_MODES as readonly unknown[]).includes(evidence[key])) problems.push(`qa.evidence.${key} is one of ${CAPTURE_MODES.join(', ')}`);
+  }
+  if (evidence.maxMb !== undefined && !(typeof evidence.maxMb === 'number' && Number.isFinite(evidence.maxMb) && evidence.maxMb > 0 && evidence.maxMb <= 4096)) problems.push('qa.evidence.maxMb is a number of megabytes, up to 4096');
+  return problems;
+}
+
+/** The variables that tell any runner what to capture; each adapter adds the ones its own runner reads. */
+export function evidenceEnvironment(settings: EvidenceSettings | undefined, artifactsDir: string | undefined): Record<string, string> {
+  const evidence = { ...DEFAULT_EVIDENCE, ...settings };
+  return {
+    ...(artifactsDir ? { QA_ARTIFACTS_DIR: artifactsDir } : {}),
+    QA_EVIDENCE_SCREENSHOTS: evidence.screenshots ? 'on' : 'off',
+    QA_EVIDENCE_VIDEOS: evidence.videos,
+    QA_EVIDENCE_TRACES: evidence.traces,
+  };
+}
+
 export interface SuiteRunOptions {
   /** Variables of this run for the tests, such as the name of its data space (WP-ADR-055). */
   env?: Record<string, string>;
+  /** An empty folder of this run: what the tests leave there goes to the evidence package (WP-ADR-057). */
+  artifactsDir?: string;
+  evidence?: EvidenceSettings;
 }
 
 export interface SuiteAdapter {

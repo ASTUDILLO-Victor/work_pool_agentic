@@ -9,12 +9,14 @@ import path from 'node:path';
 import { addWorktree, removeWorktree } from '../git.ts';
 import { checkEnvironment, resolveCommand } from '../handlers/context.ts';
 import { runProcess } from '../process.ts';
-import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult, SuiteRunOptions, TestOutcome } from './adapters.ts';
+import { DEFAULT_EVIDENCE, evidenceEnvironment, type EvidenceSettings, type FailedTest, type SuiteAdapter, type SuiteProfile, type SuiteResult, type SuiteRunOptions, type TestOutcome } from './adapters.ts';
 
 export const DEFAULT_K0LMENA_DIR = 'herramientas/k0lmena';
 const MESSAGES = '.harness/cucumber-messages.ndjson';
 const INSTALLED = '.harness-installed';
 const CUCUMBER_BIN = ['@cucumber', 'cucumber', 'bin', 'cucumber.js'];
+const PLAYWRIGHT_CLI = ['playwright-core', 'cli.js'];
+const BROWSER_TIMEOUT_MS = 15 * 60_000;
 
 // Cucumber's order, from best to worst (getWorstTestStepResult of @cucumber/messages), except that
 // UNKNOWN goes last: a step whose result is not known fails closed.
@@ -176,13 +178,15 @@ export function variablesRead(engine: string): Set<string> {
  * from the worker's environment (a TAGS left in a terminal once ran the wrong scenario for the team);
  * what the harness does not set comes from the suite's own .env, which k0lmena loads.
  */
-export function k0lmenaEnvironment(engine: string, repoRoot: string, suite: Extract<SuiteProfile, { kind: 'k0lmena' }>, appUrl: string, run: Record<string, string> = {}): NodeJS.ProcessEnv {
+export function k0lmenaEnvironment(engine: string, repoRoot: string, suite: Extract<SuiteProfile, { kind: 'k0lmena' }>, appUrl: string, run: Record<string, string> = {}, capture: Pick<SuiteRunOptions, 'artifactsDir' | 'evidence'> = {}): NodeJS.ProcessEnv {
   const env = checkEnvironment();
   for (const name of [...variablesRead(engine), 'CLAUDE_PLUGIN_ROOT', 'K0LMENIA_CODIGO']) delete env[name];
+  const evidence = { ...DEFAULT_EVIDENCE, ...capture.evidence };
   return {
     ...env,
     // What the harness says of this run, such as the name of its data space; never over what it sets below.
     ...run,
+    ...evidenceEnvironment(capture.evidence, capture.artifactsDir),
     K0LMENIA_PROYECTO: repoRoot,
     // The web steps read BASEURL and the API steps API_BASEURL: both point at the environment under test.
     APP_URL: appUrl,
@@ -190,11 +194,39 @@ export function k0lmenaEnvironment(engine: string, repoRoot: string, suite: Extr
     API_BASEURL: appUrl,
     TAGS: suite.tags ?? '',
     BROWSER: suite.browser ?? 'chromium',
+    // The Chrome or the Edge of the worker instead of the browser the engine downloads.
+    ...(suite.channel ? { NAVEGADOR_CANAL: suite.channel } : {}),
+    // A worker has no desktop to show a browser on.
+    HEADLESS: 'true',
+    // What the browser run keeps, in the engine's own names, and where: the folder the harness collects (WP-ADR-057).
+    ...(capture.artifactsDir ? { REPORT_DIR: capture.artifactsDir } : {}),
+    TRACE: evidence.traces,
+    VIDEO: evidence.videos,
+    EVIDENCE: evidence.screenshots ? 'captura' : 'off',
     PARALLEL: '0',
-    EVIDENCE: 'captura',
     CI: '1',
     FORCE_COLOR: '0',
   };
+}
+
+/** A suite that drives a browser says so: with the browser it wants, or with the installed one to use. */
+export const drivesBrowser = (suite: Extract<SuiteProfile, { kind: 'k0lmena' }>): boolean => suite.browser !== undefined || suite.channel !== undefined;
+
+/**
+ * What the engine's own Playwright has to install for the run. With a channel the browser is the one
+ * of the worker, and only the recorder of videos is fetched, when videos are kept. Never the channel
+ * itself: installing Chrome or Edge is a change to the machine, not to the harness.
+ */
+export function browserInstallTargets(suite: Extract<SuiteProfile, { kind: 'k0lmena' }>, evidence: EvidenceSettings | undefined): string[] {
+  if (!drivesBrowser(suite)) return [];
+  if (suite.channel) return ({ ...DEFAULT_EVIDENCE, ...evidence }).videos === 'off' ? [] : ['ffmpeg'];
+  return [suite.browser ?? 'chromium'];
+}
+
+/** The line of a run's output that says the browser never started; null when it did. */
+export function browserStartProblem(output: string): string | null {
+  const line = stripAnsi(output).split(/\r?\n/).find((entry) => /browserType\.launch|Executable doesn't exist|Failed to launch|is not found at|distribution '(chrome|msedge)' is not found/i.test(entry));
+  return line ? line.trim().slice(0, 300) : null;
 }
 
 /**
@@ -231,27 +263,53 @@ export class K0lmenaSuiteAdapter implements SuiteAdapter {
       if ('error' in installed) return empty(installed.error, installed.output);
       // A junction, not a copy: the installation is hundreds of megabytes. It is unlinked before the
       // worktree goes, because `git worktree remove` leaves it behind (it never follows it).
+      const browser = await this.browser(installed.modules, suite, options.evidence);
+      if (browser) return empty(browser.error, browser.output);
       fs.symlinkSync(installed.modules, link, 'junction');
       fs.mkdirSync(path.join(engine, path.dirname(MESSAGES)), { recursive: true });
       const cli = path.join(link, ...CUCUMBER_BIN);
       const result = await runProcess(process.execPath, cucumberArguments(cli, suite), {
         cwd: engine,
         timeoutMs: this.timeoutMs,
-        env: k0lmenaEnvironment(engine, workDir, suite, appUrl, options.env),
+        env: k0lmenaEnvironment(engine, workDir, suite, appUrl, options.env, options),
       });
       const messagesPath = path.join(engine, MESSAGES);
       const messages = fs.existsSync(messagesPath) ? fs.readFileSync(messagesPath, 'utf8') : '';
+      const output = `${result.stdout}\n${result.stderr}`.trim();
+      const counts = parseCucumberMessages(messages);
+      // A browser that never started ran no scenario: nothing was tested, and nothing is wrong with the suite.
+      const neverStarted = drivesBrowser(suite) && counts.passed === 0 ? browserStartProblem(output) : null;
+      if (neverStarted) return empty(`the browser could not be started: ${neverStarted}`, tail(output));
       return {
         exitCode: result.timedOut ? null : result.exitCode,
-        ...parseCucumberMessages(messages),
+        ...counts,
         reports: [{ name: 'cucumber-messages.ndjson', kind: 'cucumber-messages', content: messages }],
-        output: `${result.stdout}\n${result.stderr}`.trim(),
+        output,
         durationMs: result.durationMs,
       };
     } finally {
       if (isLink(link)) fs.unlinkSync(link);
       removeWorktree(suite.repo, workDir);
     }
+  }
+
+  /**
+   * Makes sure the browser of a suite that drives one is on this worker, with the engine's own
+   * Playwright: the build each version of it expects is a different one. It is asked every run, and
+   * answers at once when the browser is there. Returns why the suite cannot run, or null.
+   */
+  private async browser(modules: string, suite: Extract<SuiteProfile, { kind: 'k0lmena' }>, evidence: EvidenceSettings | undefined): Promise<{ error: string; output: string } | null> {
+    const targets = browserInstallTargets(suite, evidence);
+    if (targets.length === 0) return null;
+    const cli = path.join(modules, ...PLAYWRIGHT_CLI);
+    if (!fs.existsSync(cli)) return { error: 'the suite drives a browser, but its engine does not depend on Playwright', output: '' };
+    // Playwright's installer also removes the browsers no installation it knows of uses any more. Those
+    // belong to the machine and to whoever else uses Playwright on it: the harness only adds.
+    const env = { ...checkEnvironment(), PLAYWRIGHT_SKIP_BROWSER_GC: '1' };
+    const result = await runProcess(process.execPath, [cli, 'install', '--no-progress', ...targets], { cwd: path.dirname(modules), timeoutMs: BROWSER_TIMEOUT_MS, env });
+    if (result.exitCode === 0 && !result.timedOut) return null;
+    const hint = suite.channel ? '' : ' (a suite can use the Chrome or the Edge of the worker instead: "channel" in its profile)';
+    return { error: `${targets.join(' and ')} could not be installed for the suite: the installer ${result.timedOut ? 'timed out' : `exited with ${result.exitCode}`}${hint}`, output: tail(`${result.stdout}\n${result.stderr}`) };
   }
 
   private async dependencies(engine: string): Promise<{ modules: string } | { error: string; output: string }> {

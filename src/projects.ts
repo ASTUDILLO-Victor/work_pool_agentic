@@ -5,7 +5,7 @@ import type { Queryable } from './db/pool.ts';
 import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import type { KnowledgeProfile } from './knowledge/types.ts';
 import type { Effort } from './provider/types.ts';
-import type { Environment, SuiteProfile, VerificationLevel } from './qa/adapters.ts';
+import type { Environment, EvidenceSettings, SuiteProfile, VerificationLevel } from './qa/adapters.ts';
 import type { TestDataSettings } from './qa/test-data.ts';
 import type { Check, Risk } from './queue.ts';
 import type { QueueSettings } from './queue-classes.ts';
@@ -27,6 +27,8 @@ export interface QaProfile {
   lead?: AgentSettings;
   /** How a run prepares, removes and verifies its test data (WP-ADR-055). Without it, a run only gets the name of its data space. */
   testData?: TestDataSettings;
+  /** What a run keeps of what it saw: screenshots, videos, traces, and how much of it (WP-ADR-057). */
+  evidence?: EvidenceSettings;
   /**
    * What marks a smoke test: a text in its name, or one of its tags (WP-ADR-056). A failure an open
    * ticket explains is excused only when the smoke passed. Default: the rest of the run is the smoke.
