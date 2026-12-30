@@ -81,16 +81,13 @@ export class GitLabHost implements CodeHost {
     return `refs/merge-requests/${iid}/head`;
   }
 
-  async mergeRequest(iid: number): Promise<MergeRequest | null> {
-    const { status, json } = await this.request('GET', `${this.api}/merge_requests/${iid}`);
-    if (status === 404) return null;
-    if (status !== 200 || !isRecord(json)) this.fail(`read the merge request !${iid}`, status, json);
+  /** A merge request as the API gives it; null when it has no head yet, because its diff is still being prepared. */
+  private toMergeRequest(json: Record<string, unknown>): MergeRequest | null {
     const refs = isRecord(json.diff_refs) ? json.diff_refs : {};
     const head = typeof refs.head_sha === 'string' && refs.head_sha ? refs.head_sha : json.sha;
-    // A merge request just created has no head yet: its diff is still being prepared.
-    if (typeof head !== 'string' || !head) throw new CodeHostError(`GitLab has not prepared the merge request !${iid} yet: it reports no head commit. Try again in a moment.`);
+    if (typeof head !== 'string' || !head || typeof json.iid !== 'number') return null;
     return {
-      iid,
+      iid: json.iid,
       title: String(json.title ?? ''),
       state: String(json.state ?? ''),
       draft: json.draft === true || json.work_in_progress === true,
@@ -99,7 +96,32 @@ export class GitLabHost implements CodeHost {
       headSha: head,
       url: String(json.web_url ?? ''),
       sameProject: json.source_project_id === json.target_project_id,
+      labels: Array.isArray(json.labels) ? json.labels.map((label) => (isRecord(label) ? String(label.title ?? label.name ?? '') : String(label))).filter(Boolean) : [],
     };
+  }
+
+  async mergeRequest(iid: number): Promise<MergeRequest | null> {
+    const { status, json } = await this.request('GET', `${this.api}/merge_requests/${iid}`);
+    if (status === 404) return null;
+    if (status !== 200 || !isRecord(json)) this.fail(`read the merge request !${iid}`, status, json);
+    const found = this.toMergeRequest({ ...json, iid });
+    if (!found) throw new CodeHostError(`GitLab has not prepared the merge request !${iid} yet: it reports no head commit. Try again in a moment.`);
+    return found;
+  }
+
+  async openMergeRequests(targetBranch: string): Promise<MergeRequest[]> {
+    const open: MergeRequest[] = [];
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const { status, json } = await this.request('GET', `${this.api}/merge_requests?state=opened&target_branch=${encodeURIComponent(targetBranch)}&order_by=updated_at&sort=desc&per_page=${PAGE}&page=${page}`);
+      if (status !== 200 || !Array.isArray(json)) this.fail('list the open merge requests', status, json);
+      for (const entry of json) {
+        const found = isRecord(entry) ? this.toMergeRequest(entry) : null;
+        // The filter of the address is the server's; what it returns is checked again here.
+        if (found && found.state === 'opened' && found.targetBranch === targetBranch) open.push(found);
+      }
+      if (json.length < PAGE) break;
+    }
+    return open;
   }
 
   async changedFiles(iid: number): Promise<string[]> {

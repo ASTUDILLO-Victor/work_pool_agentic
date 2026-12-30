@@ -23,6 +23,25 @@ export interface CodeHostProfile {
   feedbackTemplate?: string;
   /** CI jobs, by name, whose artifacts join the evidence of the QA of a merge request. */
   artifacts?: { jobs: string[]; maxMegabytes?: number };
+  /** Which merge requests get their QA queued without a person asking (WP-ADR-053). Without it, none does. */
+  intake?: IntakeSettings;
+}
+
+export interface IntakeSettings {
+  /**
+   * Name of the secret the host signs its events with. A signing token (whsec_...) is checked as a
+   * signature over the body and its date; any other value is compared with the token the host sends.
+   * Without it, events of this project are refused.
+   */
+  webhookSecret?: string;
+  /** The harness asks the host for its open merge requests: for a machine the host cannot reach. Default false. */
+  poll?: boolean;
+  /** Draft merge requests too. Default false: a draft says it is not ready. */
+  drafts?: boolean;
+  /** Only merge requests that carry this label. */
+  label?: string;
+  /** The queue class of what is queued this way (WP-ADR-049). Default: the project's. */
+  queueClass?: string;
 }
 
 export const DEFAULT_CODE_HOST_SECRET: Record<CodeHostKind, string> = { gitlab: 'GITLAB_API_TOKEN' };
@@ -41,6 +60,7 @@ export interface MergeRequest {
   url: string;
   /** False when the source branch lives in another project: a fork. */
   sameProject: boolean;
+  labels: string[];
 }
 
 export interface CiJob {
@@ -64,6 +84,8 @@ export interface CodeHost {
   readonly kind: string;
   /** null when the project has no such merge request. */
   mergeRequest(iid: number): Promise<MergeRequest | null>;
+  /** The open merge requests into a branch, the most recently changed first. */
+  openMergeRequests(targetBranch: string): Promise<MergeRequest[]>;
   changedFiles(iid: number): Promise<string[]>;
   /** The jobs of the newest pipeline of a commit; none when it has no pipeline. */
   jobs(sha: string): Promise<CiJob[]>;
@@ -98,6 +120,16 @@ export function codeHostProfileProblems(value: unknown): string[] {
     const jobsOk = isRecord(artifacts) && Array.isArray(artifacts.jobs) && artifacts.jobs.length > 0 && artifacts.jobs.every(isText);
     const sizeOk = isRecord(artifacts) && (artifacts.maxMegabytes === undefined || (typeof artifacts.maxMegabytes === 'number' && artifacts.maxMegabytes > 0 && artifacts.maxMegabytes <= 500));
     if (!jobsOk || !sizeOk) problems.push('codeHost.artifacts is { jobs, maxMegabytes? }: the names of the CI jobs whose artifacts to keep, and the size limit of each (up to 500)');
+  }
+  if (value.intake !== undefined) {
+    const intake = value.intake;
+    if (!isRecord(intake)) problems.push('codeHost.intake is { webhookSecret?, poll?, drafts?, label?, queueClass? }');
+    else {
+      if (intake.webhookSecret !== undefined && !(typeof intake.webhookSecret === 'string' && /^[A-Z][A-Z0-9_]*$/.test(intake.webhookSecret))) problems.push('codeHost.intake.webhookSecret is the name of a secret: capital letters, digits and underscores');
+      if ((intake.poll !== undefined && typeof intake.poll !== 'boolean') || (intake.drafts !== undefined && typeof intake.drafts !== 'boolean')) problems.push('codeHost.intake.poll and codeHost.intake.drafts are true or false');
+      if ((intake.label !== undefined && !isText(intake.label)) || (intake.queueClass !== undefined && !isText(intake.queueClass))) problems.push('codeHost.intake.label and codeHost.intake.queueClass are texts');
+      if (intake.webhookSecret === undefined && intake.poll !== true) problems.push('codeHost.intake needs webhookSecret (the host tells the harness) or poll: true (the harness asks the host)');
+    }
   }
   return problems;
 }

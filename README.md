@@ -585,7 +585,45 @@ Límites conocidos:
 - El adaptador está probado contra un servidor de prueba en esta máquina, y la lectura con git contra un servidor git de prueba que exige el token. Todavía no contra el servidor real de un equipo: `codehost check` es la primera prueba, y solo lee.
 - El Harness no dispara pipelines ni lee sus registros: solo guarda los artefactos de los jobs nombrados.
 - No hay bloqueo del merge request según el veredicto (los "status checks" del servidor): el comentario informa, no impide.
-- El QA de un merge request se pide a mano, por línea de comandos o desde la pantalla. Que lo pida el servidor por su cuenta es lo que agregan los webhooks.
+
+### Que el QA de un merge request arranque solo (WP-ADR-053)
+
+Por omisión, el QA de un merge request se pide a mano. Un proyecto puede pedir que arranque solo con `codeHost.intake`, por dos caminos que terminan en el mismo lugar:
+
+```json
+"codeHost": { "kind": "gitlab", "url": "https://gitlab.example.com", "project": "team/app",
+  "intake": { "webhookSecret": "APP_HOOK_SECRET", "poll": true, "label": "qa", "drafts": false, "queueClass": "merge-request" } }
+```
+
+```
+npm run harness -- intake serve [--port 45810] [--host 127.0.0.1] [--poll-minutes 5]
+npm run harness -- intake poll [--project <proyecto>]     # preguntar una vez, ahora
+npm run harness -- intake status [--project <proyecto>]   # los últimos eventos y qué se hizo con cada uno
+npm run harness -- intake process [<evento>]              # atender lo pendiente, o reintentar uno que falló
+```
+
+- **El servidor avisa (webhook).** `intake serve` recibe los eventos en `/hooks/gitlab/<id del proyecto>`. En el servidor se configura esa dirección con los eventos de merge request y un secreto, que acá va en el archivo de `HARNESS_SECRET_<NOMBRE>_FILE`.
+- **El Harness pregunta (sondeo).** Con `"poll": true`, `intake poll` o `intake serve --poll-minutes <n>` le piden al servidor sus merge requests abiertos hacia la rama base. Sirve cuando el servidor no puede llegar a esta máquina, que es lo normal en una instalación local.
+- **Qué se toma:** los merge requests abiertos hacia la rama base del proyecto. Los borradores quedan afuera salvo `"drafts": true`. Con `label`, solo los que llevan esa etiqueta.
+- **Qué pasa después** es lo mismo que al pedirlo a mano: se prueba la cabeza que nombra el servidor, la misma cabeza no se encola dos veces, y una nueva reemplaza lo pendiente de la anterior.
+- **Un merge request cerrado o integrado** cancela lo que quedaba pendiente de él. Lo que ya está en curso termina.
+
+Un evento se acepta solo si prueba de dónde viene:
+
+- **Con un token de firma** (`whsec_...`, GitLab 19 en adelante): el Harness verifica la firma HMAC-SHA256 sobre el identificador, la fecha y el cuerpo, y rechaza una fecha a más de cinco minutos de la hora actual, para que una copia de un evento viejo no pueda reenviarse.
+- **Con un secreto simple** (servidores anteriores): compara el token que envía el servidor. Prueba quién envía, no qué se envió ni cuándo; por eso conviene el token de firma cuando el servidor lo ofrece.
+- **Un evento repetido es el mismo evento:** se reconoce por el identificador que le dio el servidor y no vuelve a actuar.
+- **A quien no prueba nada se le responde siempre lo mismo,** exista o no el proyecto: la respuesta no revela nada.
+- **Del evento solo se usa de qué merge request habla.** El estado y el commit se le preguntan al servidor. Del contenido del evento no se guarda nada más: ni nombres ni correos de personas.
+
+`intake serve` es otra puerta que la API del Harness: no usa la clave de la instalación, no sirve la pantalla y no da ningún dato. Escucha solo en esta máquina; `--host` la abre a otras, y eso es una decisión de quien la corre. Lo que entra queda anotado antes de responder y se atiende después, de a un evento por vez; si el receptor se detiene, el siguiente retoma lo pendiente.
+
+Límites conocidos:
+
+- Solo actúan los eventos de merge request. Los de push, pipeline, job y despliegue se anotan y se dejan pasar.
+- Con un secreto simple no hay control de fecha: un evento viejo capturado podría reenviarse, y lo único que haría es volver a preguntar por un merge request.
+- El sondeo trae hasta 2000 merge requests abiertos por proyecto.
+- Probado contra un servidor de prueba en esta máquina; falta el servidor real del equipo.
 
 ## Clases de cola y tiempos por etapa (WP-ADR-049)
 
@@ -844,6 +882,7 @@ src/handlers/                    spec, dev, review, qa (con el Lead), delivery; 
 src/upstream.ts, src/delivery.ts espejo de la rama del equipo, lectura con token de solo lectura y entrega con push manual (WP-ADR-032 y 052)
 src/codehost/, src/codehost.ts   proveedor de código (GitLab): QA de un merge request, artefactos de CI en la evidencia y comentario del veredicto (WP-ADR-052)
 templates/codehost/              la plantilla del comentario que se usa cuando un proyecto no declara la suya
+src/intake.ts, src/intake-server.ts  merge requests que arrancan su QA solos: webhooks verificados y sondeo (WP-ADR-053)
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/approvals.ts                 aprobación atada al hash

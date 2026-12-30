@@ -242,6 +242,34 @@ export async function supersedeOlder(db: Queryable, key: string, now: Date, acto
   });
 }
 
+/**
+ * The change itself went away (its merge request was closed or merged): everything of it that has
+ * not started is cancelled, by the same rule as a newer version would supersede it. Nothing in
+ * progress is touched: it finishes, and what it leaves behind is about a change that is no more.
+ */
+export async function cancelPending(db: Queryable, key: string, reason: string, now: Date, actor: Actor = SYSTEM): Promise<string[]> {
+  return tx(db, async (client) => {
+    const { rows } = await client.query<WorkItemRow & { was: string }>(
+      `WITH pending AS (
+         SELECT w.id, w.status AS was FROM work_items w
+         WHERE w.envelope->'change'->>'key' = $1
+           AND (w.status IN ('queued', 'retry_scheduled')
+                OR (w.status = 'waiting_dependency' AND NOT EXISTS (
+                      SELECT 1 FROM work_items c WHERE c.parent_id = w.id AND c.status IN ('leased', 'running'))))
+       )
+       UPDATE work_items w SET status = 'cancelled', retry_at = NULL, updated_at = $2
+       FROM pending
+       WHERE w.id = pending.id AND w.status IN ('queued', 'retry_scheduled', 'waiting_dependency')
+       RETURNING w.*, pending.was`,
+      [key, now],
+    );
+    for (const row of rows) {
+      emit(client, { type: 'work_item.cancelled', actor, occurredAt: now, projectId: row.project_id, workItemId: row.id, payload: { key, reason, was: row.was } });
+    }
+    return rows.map((row) => row.id);
+  });
+}
+
 export async function getWorkItem(db: Queryable, id: string): Promise<WorkItem | null> {
   const { rows } = await db.query<WorkItemRow>('SELECT * FROM work_items WHERE id = $1', [id]);
   return rows[0] ? toWorkItem(rows[0]) : null;

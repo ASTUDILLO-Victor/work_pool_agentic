@@ -8,6 +8,8 @@ import { decideApproval, decider, inbox, staleReason } from './approvals.ts';
 import { composeBase, createBackup, restoreBackup, verifyBackup } from './backup.ts';
 import { codeHostFor, queueQaForMergeRequest } from './codehost.ts';
 import type { CodeHostProfile } from './codehost/types.ts';
+import { pendingEvents, polledProjects, pollProject, processEvent, recentEvents, type PollResult } from './intake.ts';
+import { createIntakeServer, DEFAULT_INTAKE_PORT } from './intake-server.ts';
 import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
 import { notifiersFor } from './notify.ts';
 import { listWorkers, requestStop, uncoveredRequirements, workerIds, workerState } from './workers.ts';
@@ -169,6 +171,18 @@ Code host of a project (WP-ADR-052; optional, declared in its profile as "codeHo
   codehost mr <project> <number>
                              What the host says of a merge request now: its head, its files, and the jobs
                              of that commit. Nothing is queued.
+
+Merge requests that get their QA on their own (WP-ADR-053; a project takes part with "codeHost.intake")
+  intake serve [--port 45810] [--host 127.0.0.1] [--poll-minutes <n>]
+                             Take the events a code host sends (its webhooks) at /hooks/<kind>/<project id>.
+                             An event must prove it knows the secret of its project; the harness then asks
+                             the host for the merge request and queues QA of its head. --poll-minutes also
+                             asks the hosts on a schedule, for a machine they cannot reach.
+  intake poll [--project <id>]
+                             Ask the hosts once, now, for their open merge requests.
+  intake status [--project <id>]
+                             The latest events, and what was done about each.
+  intake process [<event>]   Act on events taken in and not looked at yet, or try one again.
 
 Knowledge base of a project (WP-ADR-050; optional, declared in its profile as "knowledge")
   knowledge check <project>  Ask the base, reading only: that it answers and offers what the profile names.
@@ -1080,6 +1094,110 @@ async function serve(config: HarnessConfig, args: string[]): Promise<number> {
   }
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+function describePoll(result: PollResult): void {
+  if (result.problem) {
+    console.log(`${result.projectId}: the host could not be asked: ${result.problem}`);
+    return;
+  }
+  console.log(`${result.projectId}: ${result.seen} open merge request(s); ${result.queued.length} queued for QA${result.queued.length > 0 ? ` (${result.queued.map((entry) => `!${entry.iid} as ${entry.id}`).join(', ')})` : ''}.`);
+  for (const left of result.left) console.log(`  !${left.iid} left alone: ${left.reason}`);
+}
+
+async function pollOnce(pool: Pool, projectId?: string): Promise<PollResult[]> {
+  const projects = projectId ? [await requireProject(pool, projectId)] : await polledProjects(pool);
+  const results: PollResult[] = [];
+  for (const project of projects) results.push(await pollProject(pool, project, new Date()));
+  return results;
+}
+
+/** intake serve: the door a code host knocks on (WP-ADR-053), and the polling for hosts that cannot reach it. */
+async function intakeServe(config: HarnessConfig, args: string[]): Promise<number> {
+  const port = Number(option(args, '--port') ?? DEFAULT_INTAKE_PORT);
+  if (!Number.isInteger(port) || port < 1024 || port >= WINDOWS_DYNAMIC_PORTS.first) throw new Error(`--port is a port between 1024 and ${WINDOWS_DYNAMIC_PORTS.first - 1}.`);
+  const host = option(args, '--host') ?? '127.0.0.1';
+  const pollMinutes = option(args, '--poll-minutes') === undefined ? 0 : Number(option(args, '--poll-minutes'));
+  if (!Number.isFinite(pollMinutes) || pollMinutes < 0 || (pollMinutes > 0 && pollMinutes < 1)) throw new Error('--poll-minutes is a number of minutes, 1 or more.');
+  const pool = createPool(config.databaseUrl, 4);
+  try {
+    await requireCurrentSchema(pool);
+    const log = (message: string): void => console.log(`${new Date().toISOString().slice(11, 19)} ${message}`);
+    const intake = createIntakeServer({ db: pool, now: () => new Date(), log });
+    await new Promise<void>((resolve, reject) => {
+      intake.server.once('error', reject);
+      intake.server.listen(port, host, resolve);
+    });
+    console.log(`Events of code hosts are taken at http://${host.includes(':') ? `[${host}]` : host}:${port}/hooks/<kind>/<project id>, for projects whose profile names codeHost.intake.webhookSecret. Ctrl+C stops it.`);
+    console.log(LOOPBACK_HOSTS.has(host)
+      ? 'It listens on this machine only: a host elsewhere reaches it through whatever forwards to this port, or not at all (then use --poll-minutes).'
+      : `It listens on ${host}: other machines can call it. An event is believed only when it proves it knows the secret of its project.`);
+    const left = await intake.drain();
+    if (left > 0) log(`intake: ${left} event(s) taken in earlier were acted on now`);
+    let polling = false;
+    const poll = async (): Promise<void> => {
+      if (polling) return;
+      polling = true;
+      try {
+        for (const result of await pollOnce(pool)) if (result.problem || result.queued.length > 0) describePoll(result);
+      } catch (error) {
+        log(`intake: polling failed: ${(error as Error).message}`);
+      } finally {
+        polling = false;
+      }
+    };
+    const timer = pollMinutes > 0 ? setInterval(() => void poll(), pollMinutes * 60_000) : null;
+    if (pollMinutes > 0) {
+      console.log(`Every ${pollMinutes} minute(s) it asks the hosts of the projects whose profile says codeHost.intake.poll.`);
+      await poll();
+    }
+    await new Promise<void>((resolve) => {
+      const stop = (): void => {
+        if (timer) clearInterval(timer);
+        intake.server.closeAllConnections();
+        intake.server.close(() => resolve());
+      };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    });
+    await intake.idle();
+    return 0;
+  } finally {
+    await pool.end();
+  }
+}
+
+/** intake poll: ask the hosts once, now. */
+async function intakePoll(pool: Pool, args: string[]): Promise<number> {
+  const results = await pollOnce(pool, option(args, '--project'));
+  if (results.length === 0) console.log('No project asks for polling: set codeHost.intake.poll in a profile.');
+  for (const result of results) describePoll(result);
+  return results.some((result) => result.problem) ? 1 : 0;
+}
+
+/** intake status: what code hosts said lately, and what was done about it. */
+async function intakeStatus(pool: Pool, args: string[]): Promise<number> {
+  const events = await recentEvents(pool, { ...(option(args, '--project') ? { projectId: option(args, '--project')! } : {}) });
+  if (events.length === 0) console.log('No event of a code host was taken in.');
+  for (const event of events) {
+    console.log(`${String(event.id).padStart(5)}  ${event.receivedAt.toISOString().slice(0, 19)}  ${event.projectId}  ${event.kind}${event.action ? ` ${event.action}` : ''}${event.mergeRequest ? ` !${event.mergeRequest}` : ''}  ${event.status}${event.outcome ? `: ${event.outcome}` : ''}`);
+  }
+  return 0;
+}
+
+/** intake process: act on what was taken in and not looked at, and try again one that failed. */
+async function intakeProcess(pool: Pool, args: string[]): Promise<number> {
+  const given = args[0] && !args[0].startsWith('--') ? Number(args[0]) : null;
+  if (given !== null && !Number.isInteger(given)) throw new Error('intake process takes the number of an event, as intake status shows it.');
+  const ids = given !== null ? [given] : await pendingEvents(pool);
+  if (ids.length === 0) console.log('Nothing is waiting to be looked at.');
+  for (const id of ids) {
+    const event = await processEvent(pool, id, new Date());
+    console.log(`${event.id}: ${event.status}${event.outcome ? `, ${event.outcome}` : ''}`);
+  }
+  return 0;
+}
+
 async function notifyTest(config: HarnessConfig): Promise<number> {
   const notifiers = notifiersFor(config.notify, config.dataDir);
   let failed = false;
@@ -1236,6 +1354,12 @@ async function main(argv: string[]): Promise<number> {
     case 'ticket':
       if (sub === 'propose') return withPool(config, (pool) => ticketPropose(config, pool, rest));
       if (sub === 'status') return withPool(config, (pool) => ticketStatus(pool, rest));
+      break;
+    case 'intake':
+      if (sub === 'serve') return intakeServe(config, rest);
+      if (sub === 'poll') return withPool(config, (pool) => intakePoll(pool, rest));
+      if (sub === 'status') return withPool(config, (pool) => intakeStatus(pool, rest));
+      if (sub === 'process') return withPool(config, (pool) => intakeProcess(pool, rest));
       break;
     case 'codehost':
       if (sub === 'check') return withPool(config, (pool) => codeHostCheck(pool, rest));
