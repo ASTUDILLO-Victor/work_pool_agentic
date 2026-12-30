@@ -15,6 +15,7 @@ import { BROWSER_CHANNELS, evidenceProblems, smokeProblems, SUITE_BROWSERS, type
 import { testDataProblems } from './qa/test-data.ts';
 import { RISKS, type Check } from './queue.ts';
 import { queueSettingsProblems, type QueueSettings } from './queue-classes.ts';
+import { retentionProblems, type RetentionSettings } from './retention.ts';
 import { trackerProfileProblems, type TrackerProfile } from './tracker/types.ts';
 import type { ReadAccess } from './upstream.ts';
 
@@ -71,6 +72,8 @@ export interface ProfileFile {
   knowledge?: KnowledgeProfile;
   /** Where the team keeps its merge requests and pipelines (WP-ADR-052). */
   codeHost?: CodeHostProfile;
+  /** How long evidence and logs are kept on disk: { evidenceDays?, logsDays? }, in days or "forever" (WP-ADR-058). */
+  retention?: RetentionSettings;
 }
 
 /** Placeholders a later step fills in for each request or run: registration leaves them as they are. */
@@ -231,6 +234,7 @@ export function profileProblems(raw: unknown): string[] {
   problems.push(...queueSettingsProblems(raw.queue));
   if (raw.knowledge !== undefined) problems.push(...knowledgeProfileProblems(raw.knowledge));
   if (raw.codeHost !== undefined) problems.push(...codeHostProfileProblems(raw.codeHost));
+  if (raw.retention !== undefined) problems.push(...retentionProblems(raw.retention));
   return problems;
 }
 

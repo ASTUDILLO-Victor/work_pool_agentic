@@ -790,7 +790,7 @@ async function openItem(id, opener) {
       h('h3', {}, t('detail.runs')),
       item.runs.length === 0 ? h('p', {}, t('detail.none')) : h('ul', {}, item.runs.map((run) => h('li', {}, t('detail.run', { role: run.role ?? item.type, status: run.status, seconds: Math.round((run.durationMs ?? 0) / 1000), cost: Number(run.costUsd ?? 0).toFixed(2) })))),
       h('h3', {}, t('detail.evidence')),
-      item.evidence.length === 0 ? h('p', {}, t('detail.none')) : h('ul', {}, item.evidence.map((entry) => h('li', {}, code(entry.path), ` ${entry.kind}`))),
+      item.evidence.length === 0 ? h('p', {}, t('detail.none')) : h('ul', {}, item.evidence.map((entry) => h('li', {}, code(entry.path), ` ${entry.kind}`, entry.removedAt ? `, ${t('detail.removed', { when: ago(entry.removedAt) })}` : ''))),
       (item.testData ?? []).length > 0 ? [h('h3', {}, t('detail.data')), h('ul', {}, item.testData.map((space) => h('li', {}, code(space.namespace), ` ${t(`data.status.${space.status}`)}`, space.reason && space.status === 'dirty' ? `: ${space.reason}` : '')))] : null,
       h('h3', {}, t('detail.times')),
       (item.timings ?? []).length === 0 ? h('p', {}, t('detail.none')) : h('dl', { class: 'facts' }, item.timings.map((timing) => [

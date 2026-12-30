@@ -247,7 +247,8 @@ async function workItemDetail(ctx: ApiContext, id: string) {
      FROM runs WHERE work_item_id = $1 ORDER BY started_at`,
     [id],
   );
-  const evidence = await ctx.db.query('SELECT kind, path, sha256, size_bytes AS "sizeBytes" FROM artifacts WHERE work_item_id = $1 ORDER BY id', [id]);
+  // removedAt: retention took the file off the disk; its hash stays (WP-ADR-058).
+  const evidence = await ctx.db.query('SELECT kind, path, sha256, size_bytes AS "sizeBytes", removed_at AS "removedAt" FROM artifacts WHERE work_item_id = $1 ORDER BY id', [id]);
   const done = completion.rows[0];
   return {
     ...itemDetail(item),

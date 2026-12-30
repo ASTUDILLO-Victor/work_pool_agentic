@@ -27,6 +27,7 @@ import { draftFileOf } from './knowledge/draft.ts';
 import { DEFAULT_MAX_ENTRIES, describeTarget, targetOf as knowledgeTargetOf } from './knowledge/types.ts';
 import { attachmentsPath, draftPath, draftStaleReason, issueOfApproval, knownTests, linkTestToIssue, proposeAgain, proposeFromFile, proposeFromQaItem, trackerFor, unlinkTest, type Proposed } from './tickets.ts';
 import { percent, qaStats } from './qa/stats.ts';
+import { applyRetention, evidenceRemoval, megabytes, planTotals, retentionPlan, type RetainedKind, type RetentionPlan } from './retention.ts';
 import { trackerProfileProblems, type TrackerProfile } from './tracker/types.ts';
 import { queueDelivery, verifyDelivery } from './delivery.ts';
 import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/plan.ts';
@@ -259,6 +260,15 @@ Control (WP-ADR-047)
                              queue work and ask workers to stop, by the same rules as these commands.
                              Every call needs the token kept next to the env file. --read-only shows
                              everything and takes no action.
+
+Retention (WP-ADR-058; a project sets its days in its profile as "retention")
+  retention plan [--project <id>]
+                             What is past the days its project keeps it: evidence packages (90 days by
+                             default), agent run logs and worker log files (180). It only reads. The
+                             clock of an item starts when its whole chain is closed.
+  retention apply [--project <id>] --yes
+                             Remove exactly that, in your name. Nothing is ever removed on its own. The
+                             event ledger, the database and the hash of every evidence file stay.
 
 Integrity
   events verify              Recompute the hash chain of the event ledger.
@@ -952,6 +962,59 @@ async function resourceStatus(pool: Pool, args: string[]): Promise<number> {
   return 0;
 }
 
+const RETAINED_WORDS: Record<RetainedKind, string> = {
+  evidence: 'evidence packages',
+  deployment: 'deployment packages',
+  workdir: 'QA working folders',
+  'run-logs': 'agent run logs',
+  'worker-log': 'worker log files',
+};
+
+/**
+ * retention plan | apply: what is past the days its project keeps it (WP-ADR-058). `plan` only reads.
+ * `apply` removes exactly that, computed again, and only with --yes: nothing is ever removed on its own.
+ */
+async function retention(config: HarnessConfig, pool: Pool, sub: 'plan' | 'apply', args: string[]): Promise<number> {
+  const projectId = option(args, '--project');
+  const now = new Date();
+  const scope = { now, ...(projectId ? { projectId } : {}) };
+  const describe = (plan: RetentionPlan, verb: string): void => {
+    for (const total of planTotals(plan.entries)) console.log(`  ${String(total.items).padStart(5)} ${RETAINED_WORDS[total.kind].padEnd(20)} ${String(total.files).padStart(6)} file(s)  ${megabytes(total.bytes).padStart(10)}  ${verb}`);
+    const stays = [
+      ...(plan.kept.open > 0 ? [`${plan.kept.open} of chains still open`] : []),
+      ...(plan.kept.young > 0 ? [`${plan.kept.young} not old enough yet`] : []),
+      ...(plan.kept.forever > 0 ? [`${plan.kept.forever} kept forever by their project`] : []),
+    ];
+    if (stays.length > 0) console.log(`  Staying: ${stays.join(', ')}.`);
+  };
+
+  if (sub === 'plan' || !args.includes('--yes')) {
+    const plan = await retentionPlan(pool, config.dataDir, scope);
+    if (plan.entries.length === 0) console.log(`Nothing is past its retention${projectId ? ` in ${projectId}` : ''}.`);
+    else {
+      console.log(`Past its retention${projectId ? ` in ${projectId}` : ''}, as of ${at(now)} UTC:`);
+      describe(plan, 'would be removed');
+      for (const entry of plan.entries.slice(0, 40)) console.log(`    ${entry.kind.padEnd(11)} ${(entry.itemId ?? path.basename(entry.path)).padEnd(24)} ${(entry.projectId ?? '').padEnd(16)} closed ${at(entry.since)}  kept ${entry.days} days  ${megabytes(entry.bytes)}`);
+      if (plan.entries.length > 40) console.log(`    ... and ${plan.entries.length - 40} more`);
+      console.log('  The event ledger, the database and the hash of every evidence file stay.');
+      console.log(sub === 'apply' ? '  Nothing was removed: run it again with --yes to remove exactly this.' : `  Remove it with: npm run harness -- retention apply${projectId ? ` --project ${projectId}` : ''} --yes`);
+    }
+    if (plan.entries.length === 0) describe(plan, '');
+    return sub === 'apply' && plan.entries.length > 0 ? 1 : 0;
+  }
+
+  const outcome = await applyRetention(pool, config.dataDir, { ...scope, actor: person() });
+  if (outcome.plan.entries.length === 0) {
+    console.log(`Nothing is past its retention${projectId ? ` in ${projectId}` : ''}.`);
+    return 0;
+  }
+  console.log(`Removed, in your name (${person().id}):`);
+  for (const total of planTotals(outcome.removed)) console.log(`  ${String(total.items).padStart(5)} ${RETAINED_WORDS[total.kind].padEnd(20)} ${String(total.files).padStart(6)} file(s)  ${megabytes(total.bytes).padStart(10)}`);
+  for (const failure of outcome.failed) console.log(`  NOT removed: ${failure.entry.path}: ${failure.error}`);
+  console.log('  The event ledger, the database and the hash of every evidence file stay.');
+  return outcome.failed.length === 0 ? 0 : 1;
+}
+
 /** data list: the data space of each QA run, and what became of its data. */
 async function dataList(pool: Pool, args: string[]): Promise<number> {
   const status = option(args, '--status');
@@ -1566,9 +1629,25 @@ async function main(argv: string[]): Promise<number> {
       if (sub === 'verify' && rest[0]) {
         const dir = path.join(config.dataDir, 'evidence', rest[0]);
         const bad = verifyEvidence(dir);
-        console.log(bad.length === 0 ? `Evidence of ${rest[0]} matches its manifest.` : `Evidence of ${rest[0]} does NOT match its manifest: ${bad.join(', ')}`);
-        return bad.length === 0 ? 0 : 1;
+        if (bad.length === 0) {
+          console.log(`Evidence of ${rest[0]} matches its manifest.`);
+          return 0;
+        }
+        // Files removed by retention are not a tampered package: the database says when they went, and keeps their hashes.
+        return withPool(config, async (pool) => {
+          const removal = await evidenceRemoval(pool, rest[0]!);
+          const kept = bad.filter((file) => fs.existsSync(path.join(dir, file)));
+          if (removal && removal.remaining === 0 && kept.length === 0) {
+            console.log(`Evidence of ${rest[0]}: its ${removal.files} file(s) were removed by retention on ${at(removal.removedAt)} UTC. The manifest and the database keep the hash of each one.`);
+            return 0;
+          }
+          console.log(`Evidence of ${rest[0]} does NOT match its manifest: ${bad.join(', ')}`);
+          return 1;
+        });
       }
+      break;
+    case 'retention':
+      if (sub === 'plan' || sub === 'apply') return withPool(config, (pool) => retention(config, pool, sub, rest));
       break;
     case 'sweep':
       return withPool(config, async (pool) => {

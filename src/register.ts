@@ -212,6 +212,7 @@ export async function registerProject(db: Queryable, dataDir: string, file: stri
     ...(described.queue ? { queue: described.queue } : {}),
     ...(knowledge ? { knowledge } : {}),
     ...(codeHost ? { codeHost } : {}),
+    ...(described.retention ? { retention: described.retention } : {}),
   };
   await upsertProject(db, described.id, profile, now, actor);
   if (resource) await upsertResource(db, { id: resource.id, projectId: described.id, url: resource.url, baselineSha: baseSha }, now, actor);

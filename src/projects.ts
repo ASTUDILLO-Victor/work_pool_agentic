@@ -9,6 +9,7 @@ import type { Environment, EvidenceSettings, SuiteProfile, VerificationLevel } f
 import type { TestDataSettings } from './qa/test-data.ts';
 import type { Check, Risk } from './queue.ts';
 import type { QueueSettings } from './queue-classes.ts';
+import type { RetentionSettings } from './retention.ts';
 import type { TrackerProfile } from './tracker/types.ts';
 import type { Upstream } from './upstream.ts';
 
@@ -75,6 +76,8 @@ export interface ProjectProfile {
   knowledge?: KnowledgeProfile;
   /** Where the team keeps its merge requests and pipelines (WP-ADR-052). Without one, QA is asked for by branch. */
   codeHost?: CodeHostProfile;
+  /** How long the evidence and the logs of its items are kept on disk (WP-ADR-058). Default: 90 and 180 days. */
+  retention?: RetentionSettings;
 }
 
 export interface TicketSettings {

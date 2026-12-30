@@ -211,6 +211,7 @@ Qué puede declarar:
 - **`queue`:** `{ "classes": { "<nombre>": "P0".."P3" }, "defaultClass": "<nombre>", "maxConcurrent": <n> }`, las clases de cola del proyecto y cuántos de sus items pueden estar en manos de workers a la vez (WP-ADR-049). Todo es opcional.
 - **`knowledge`:** la base de conocimiento del equipo, una carpeta de archivos o un servidor MCP (WP-ADR-050). Es opcional.
 - **`codeHost`:** el servidor donde el equipo tiene sus merge requests y sus pipelines (WP-ADR-052). Es opcional.
+- **`retention`:** `{ "evidenceDays": <n>, "logsDays": <n> }`, cuántos días se conservan en disco la evidencia y los registros de sus items (WP-ADR-058). Es opcional: 90 y 180 días.
 
 Reglas del archivo:
 
@@ -965,6 +966,37 @@ Nunca confía en el origen de un pedido:
 - los archivos de la pantalla se sirven sin clave (no contienen ningún dato), bajo una política de contenido que no permite nada de otro sitio ni código en línea, y no se pueden mostrar dentro de otra página;
 - todo texto que escribió un agente o una suite se muestra como texto, nunca como marcado.
 
+## Retención de evidencia y registros (WP-ADR-058)
+
+La evidencia crece, sobre todo con videos y trazas. El Harness dice qué pasó de su plazo y lo borra solo cuando una persona se lo pide. **Nada se borra solo.**
+
+```
+npm run harness -- retention plan [--project <id>]          # qué pasó de su plazo; solo lee
+npm run harness -- retention apply [--project <id>] --yes   # borra exactamente eso, a nombre de quien lo corre
+```
+
+Cada proyecto fija sus plazos en el perfil, en días o `"forever"`:
+
+```json
+"retention": { "evidenceDays": 90, "logsDays": 180 }
+```
+
+| Plazo | Por defecto | Qué cubre |
+|---|---|---|
+| `evidenceDays` | 90 días | El paquete de evidencia de cada item (`evidence/<item>`), el paquete de un despliegue manual (`deployments/<pedido>`) y lo que un QA dejó en su carpeta de trabajo (`qa/<item>`) |
+| `logsDays` | 180 días | Lo que escribió cada corrida de un agente (`runs/<item>`: el pedido, la salida y el registro de la guardia) y los archivos de registro de los workers (`logs/*.log`) |
+
+**Reglas:**
+- **El plazo de un item empieza cuando se cierra toda su cadena.** Mientras quede trabajo abierto o una aprobación sin decidir, nada de lo que produjo esa cadena es viejo.
+- **Los hashes se conservan.** De un paquete de evidencia queda su `manifest.json`, y cada archivo conserva su fila en la base, con su hash, su tamaño y el momento en que se borró. `evidence verify` lo dice en lugar de dar el paquete por alterado.
+- **Nunca se tocan** el registro de eventos ni ninguna fila de la base: items, corridas, aprobaciones y despliegues siguen ahí.
+- **Queda registrado.** Cada borrado deja un evento `retention.removed` con el item, qué se fue, cuánto pesaba y quién lo pidió.
+- **`apply` vuelve a calcular el plan** en el momento: borra lo que está vencido entonces, no una lista vieja. Sin `--yes` solo lo muestra.
+- **Solo lo que es de un item.** Una carpeta que no corresponde a ningún item de la base no se lista ni se borra. Un enlace dentro de una carpeta se quita como enlace: lo que apunta afuera no se toca.
+- **Los registros de los workers** son de la máquina, no de un proyecto: se rigen por el plazo más largo que pida algún proyecto y solo entran en un plan sin `--project`.
+
+Conviene correr `backup` antes de aplicar un plan grande: lo borrado no se recupera desde el Harness.
+
 ## Respaldo y mudanza (WP-ADR-025)
 
 ```
@@ -1118,6 +1150,7 @@ profiles/                        los perfiles que vienen con el Harness: demo-ap
 src/murano.ts, src/pilot.ts      lo único propio de esos dos: crear sus repositorios de suite la primera vez
 src/scope.ts                     reapertura de archivos de la línea base por item
 src/backup.ts                    respaldo, restauración y reubicación de rutas
+src/retention.ts                 retención: qué pasó de su plazo y su borrado a pedido, con los hashes conservados (WP-ADR-058)
 src/workers.ts, src/notify.ts    registro de workers y avisos desde el registro de eventos
 profiles/mv3-inventario/         Dockerfile y Compose de QA del Harness para inventario
 pilot/                           plantillas de demo-app, demo-qa, las features k0lmena de demo-app y la suite de humo de inventario
