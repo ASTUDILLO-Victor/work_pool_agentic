@@ -35,6 +35,7 @@ import { initPilot } from './pilot.ts';
 import { DEFAULT_SPEC_SETTINGS, requireProject, upsertProject } from './projects.ts';
 import { registerProject, type Registration } from './register.ts';
 import { changeEnvironmentPort, refreshBaseline, WINDOWS_DYNAMIC_PORTS } from './qa/resources.ts';
+import { listNamespaces, NAMESPACE_STATUSES, pendingNamespaces, type NamespaceStatus } from './qa/test-data.ts';
 import { ClaudeHeadlessProvider } from './provider/claude-headless.ts';
 import { ComposeDeployAdapter } from './qa/deploy-compose.ts';
 import { cancelDeployment, claimDeployment, expireDeploymentRequests, openDeployments, reportDeployment, type OpenDeployment } from './qa/deploy-manual.ts';
@@ -215,8 +216,13 @@ Recovery (WP-ADR-036)
   resource recover <id> [--commit <sha>] [--note "<text>"] [--force]
                              Bring a quarantined environment back: the harness deploys its baseline again
                              (Compose) and verifies it; for one a person deploys, restore it by its
-                             runbook and give --commit. AVAILABLE only if verified; --force releases it on
-                             your word, and needs --note with what you checked.
+                             runbook and give --commit. Test data a run left unverified is cleaned and
+                             verified again with the project's own commands. AVAILABLE only if all of it
+                             is verified; --force releases it on your word, and needs --note with what
+                             you checked.
+  data list [--resource <id>] [--item <id>] [--status open|clean|dirty|unverified|written_off]
+                             The data space of each QA run (WP-ADR-055): the name its test data carries
+                             (QA_NAMESPACE) and what the project's verification said when the run ended.
   resource port <id> <port>  Move an environment the harness deploys to another host port, below the
                              Windows dynamic range (49152–65535), when it is not in use (WP-ADR-039).
   lease recover <lease id> | --worker <id>  --note "<what you checked>"
@@ -852,7 +858,23 @@ async function resourceStatus(pool: Pool, args: string[]): Promise<number> {
     console.log(`  baseline ${resource.baselineSha?.slice(0, 12) ?? 'none'}, deployed ${resource.deployedSha?.slice(0, 12) ?? 'nothing known'}`);
     if (lease) console.log(`  lease ${lease.leaseId} ${lease.status}${lease.overdue ? ' (overdue)' : ''}: ${lease.holder.kind} ${lease.holder.id}, for ${lease.ownerItemId ?? 'no item'}${lease.status === 'expired' ? `  -> lease recover ${lease.leaseId} --note "..."` : ''}`);
     if (note) console.log(`  note (${noteAt ? at(noteAt) : '?'} UTC): ${note}`);
+    for (const space of await pendingNamespaces(pool, resource.id)) console.log(`  test data ${space.id} of QA ${space.workItemId}: ${space.status === 'open' ? 'its run still holds it, or was interrupted' : 'not verified as removed'}`);
     if (resource.status === 'QUARANTINED') console.log(`  recover it: npm run harness -- resource recover ${resource.id}`);
+  }
+  return 0;
+}
+
+/** data list: the data space of each QA run, and what became of its data. */
+async function dataList(pool: Pool, args: string[]): Promise<number> {
+  const status = option(args, '--status');
+  if (status !== undefined && !(NAMESPACE_STATUSES as readonly string[]).includes(status)) throw new Error(`--status is one of ${NAMESPACE_STATUSES.join(', ')}.`);
+  const resourceId = option(args, '--resource');
+  const workItemId = option(args, '--item');
+  const spaces = await listNamespaces(pool, { ...(resourceId ? { resourceId } : {}), ...(workItemId ? { workItemId } : {}), ...(status ? { status: status as NamespaceStatus } : {}) });
+  if (spaces.length === 0) console.log('No QA run opened a data space yet.');
+  for (const space of spaces) {
+    const reason = typeof space.details.reason === 'string' ? `: ${space.details.reason}` : '';
+    console.log(`${space.id.padEnd(24)} ${space.status.padEnd(11)} ${space.resourceId}  QA ${space.workItemId} (attempt ${space.attempt})  ${at(space.createdAt)} UTC${reason}`);
   }
   return 0;
 }
@@ -1412,6 +1434,9 @@ async function main(argv: string[]): Promise<number> {
           return 0;
         });
       }
+      break;
+    case 'data':
+      if (sub === 'list') return withPool(config, (pool) => dataList(pool, rest));
       break;
     case 'lease':
       if (sub === 'recover') return withPool(config, (pool) => leaseRecover(pool, rest));

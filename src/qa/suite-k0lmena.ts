@@ -9,7 +9,7 @@ import path from 'node:path';
 import { addWorktree, removeWorktree } from '../git.ts';
 import { checkEnvironment, resolveCommand } from '../handlers/context.ts';
 import { runProcess } from '../process.ts';
-import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult } from './adapters.ts';
+import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult, SuiteRunOptions } from './adapters.ts';
 
 export const DEFAULT_K0LMENA_DIR = 'herramientas/k0lmena';
 const MESSAGES = '.harness/cucumber-messages.ndjson';
@@ -160,11 +160,13 @@ export function variablesRead(engine: string): Set<string> {
  * from the worker's environment (a TAGS left in a terminal once ran the wrong scenario for the team);
  * what the harness does not set comes from the suite's own .env, which k0lmena loads.
  */
-export function k0lmenaEnvironment(engine: string, repoRoot: string, suite: Extract<SuiteProfile, { kind: 'k0lmena' }>, appUrl: string): NodeJS.ProcessEnv {
+export function k0lmenaEnvironment(engine: string, repoRoot: string, suite: Extract<SuiteProfile, { kind: 'k0lmena' }>, appUrl: string, run: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env = checkEnvironment();
   for (const name of [...variablesRead(engine), 'CLAUDE_PLUGIN_ROOT', 'K0LMENIA_CODIGO']) delete env[name];
   return {
     ...env,
+    // What the harness says of this run, such as the name of its data space; never over what it sets below.
+    ...run,
     K0LMENIA_PROYECTO: repoRoot,
     // The web steps read BASEURL and the API steps API_BASEURL: both point at the environment under test.
     APP_URL: appUrl,
@@ -192,7 +194,7 @@ export class K0lmenaSuiteAdapter implements SuiteAdapter {
     this.timeoutMs = timeoutMs;
   }
 
-  async run(suite: SuiteProfile, appUrl: string, workDir: string): Promise<SuiteResult> {
+  async run(suite: SuiteProfile, appUrl: string, workDir: string, options: SuiteRunOptions = {}): Promise<SuiteResult> {
     if (suite.kind !== 'k0lmena') throw new Error(`The k0lmena adapter cannot run a ${suite.kind} suite.`);
     removeWorktree(suite.repo, workDir);
     addWorktree(suite.repo, workDir, { from: suite.ref });
@@ -210,7 +212,7 @@ export class K0lmenaSuiteAdapter implements SuiteAdapter {
       const result = await runProcess(process.execPath, [cli, '--profile', suite.profile, '--format', `message:${MESSAGES}`], {
         cwd: engine,
         timeoutMs: this.timeoutMs,
-        env: k0lmenaEnvironment(engine, workDir, suite, appUrl),
+        env: k0lmenaEnvironment(engine, workDir, suite, appUrl, options.env),
       });
       const messagesPath = path.join(engine, MESSAGES);
       const messages = fs.existsSync(messagesPath) ? fs.readFileSync(messagesPath, 'utf8') : '';

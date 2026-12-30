@@ -21,7 +21,9 @@ import { minimumLevelFor, type DeployAdapter, type SuiteAdapter, type SuiteResul
 import { cancelDeployment, claimDeployment, expireDeploymentRequests, manualLevel, openDeployments, reportDeployment, sameCommit, type OperatorReport } from '../src/qa/deploy-manual.ts';
 import { verifyEvidence } from '../src/qa/evidence.ts';
 import { getResource, upsertResource } from '../src/qa/resources.ts';
+import { pendingNamespaces } from '../src/qa/test-data.ts';
 import { claimNext, getWorkItem, listItems, submit, type Risk, type WorkItem, type WorkItemEnvelope } from '../src/queue.ts';
+import { recoverResource } from '../src/recovery.ts';
 import { openTestPool, resetTables } from './helpers/db.ts';
 import { context, makeProject, type TestProject } from './helpers/project.ts';
 
@@ -367,6 +369,32 @@ describe('manual deployment', () => {
     assert.equal((await children('QA-1')).some((child) => child.type === 'deploy_request' && deploymentAskOf(child)?.purpose === 'restore'), false);
     assert.equal((await getResource(pool, RESOURCE))?.status, 'AVAILABLE');
     assert.equal(await activeLease(pool, 'resource', RESOURCE), null);
+  });
+
+  test('test data nobody showed to be removed quarantines the environment instead of asking for its restore (WP-ADR-055)', async () => {
+    // The data commands run from the pinned suite: any repository will do for one that only exits.
+    await reprofile({ suite: { kind: 'node-test', repo: project.repo, ref: commit }, testData: { verify: { command: 'node', args: ['-e', 'process.exit(1)'] } } });
+    await submit(pool, qaEnvelope('QA-1'), new Date());
+    await workerTurn();
+    const request = await requestOf('QA-1', 'candidate');
+    await claim(request.id);
+    app.commit = commit;
+    await report(request.id, { commit });
+    await workerTurn();
+
+    assert.equal((await item('QA-1')).verdict, 'PASSED', 'the verdict on the change stands');
+    assert.equal((await children('QA-1')).some((child) => child.type === 'deploy_request' && deploymentAskOf(child)?.purpose === 'restore'), false, 'no operator is asked to restore an environment that waits for a recovery');
+    assert.equal((await getResource(pool, RESOURCE))?.status, 'QUARANTINED');
+    assert.equal(await activeLease(pool, 'resource', RESOURCE), null);
+    assert.deepEqual((await pendingNamespaces(pool, RESOURCE)).map((space) => space.status), ['dirty']);
+    assert.deepEqual(verifyEvidence(path.join(project.dataDir, 'evidence', 'QA-1')), []);
+
+    // The person restores the baseline by the runbook; the data is verified again, and is still there.
+    app.commit = BASELINE;
+    const refused = await recoverResource(pool, RESOURCE, { person: OPERATOR, commit: BASELINE, deploy: new NoDeploy(), dataDir: project.dataDir, now: () => new Date() });
+    assert.equal(refused.ok, false);
+    assert.match(refused.reasons[0]!, /the test data of qa_[0-9a-f]{10} \(QA QA-1\) is still there/);
+    assert.equal((await getResource(pool, RESOURCE))?.status, 'QUARANTINED');
   });
 });
 

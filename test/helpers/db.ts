@@ -30,7 +30,7 @@ export async function openTestPool(max = 30): Promise<Pool> {
 
 export async function resetTables(pool: Pool): Promise<void> {
   await pool.query(
-    'TRUNCATE approvals, artifacts, qa_test_runs, qa_deployments, stage_timings, intake_events, events, runs, leases, work_items, resources, projects, workers, notifier_cursor RESTART IDENTITY CASCADE',
+    'TRUNCATE approvals, artifacts, qa_test_runs, qa_deployments, qa_test_data_namespaces, stage_timings, intake_events, events, runs, leases, work_items, resources, projects, workers, notifier_cursor RESTART IDENTITY CASCADE',
   );
 }
 

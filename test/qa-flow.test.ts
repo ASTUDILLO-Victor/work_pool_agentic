@@ -132,7 +132,7 @@ describe('QA items', () => {
     const evidenceDir = `${project.dataDir}/evidence/QA-1`;
     assert.deepEqual(verifyEvidence(evidenceDir), []);
     const { rows: artifacts } = await pool.query('SELECT count(*)::int AS n FROM artifacts');
-    assert.equal(artifacts[0].n, 7, 'six files and the manifest');
+    assert.equal(artifacts[0].n, 8, 'seven files, the data space of the run among them, and the manifest');
     const { rows: deployments } = await pool.query('SELECT purpose, verification_level FROM qa_deployments ORDER BY id');
     assert.deepEqual(deployments, [{ purpose: 'candidate', verification_level: 'MACHINE_VERIFIED' }, { purpose: 'restore', verification_level: 'MACHINE_VERIFIED' }]);
     assert.equal((await verifyChain(pool)).ok, true);

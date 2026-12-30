@@ -6,6 +6,7 @@ import { emit, SYSTEM, tx, type Actor } from './events.ts';
 import type { KnowledgeProfile } from './knowledge/types.ts';
 import type { Effort } from './provider/types.ts';
 import type { Environment, SuiteProfile, VerificationLevel } from './qa/adapters.ts';
+import type { TestDataSettings } from './qa/test-data.ts';
 import type { Check, Risk } from './queue.ts';
 import type { QueueSettings } from './queue-classes.ts';
 import type { TrackerProfile } from './tracker/types.ts';
@@ -24,6 +25,8 @@ export interface QaProfile {
   minimumLevel?: Partial<Record<Risk, VerificationLevel>>;
   /** The agent that classifies the cause of each failed QA test (WP-ADR-034). Default DEFAULT_LEAD_SETTINGS. */
   lead?: AgentSettings;
+  /** How a run prepares, removes and verifies its test data (WP-ADR-055). Without it, a run only gets the name of its data space. */
+  testData?: TestDataSettings;
 }
 
 /** Classifying failures reads a diff, a few tests and logs; it writes and runs nothing. */

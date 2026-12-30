@@ -139,9 +139,14 @@ export type SuiteProfile =
 
 export type SuiteKind = SuiteProfile['kind'];
 
+export interface SuiteRunOptions {
+  /** Variables of this run for the tests, such as the name of its data space (WP-ADR-055). */
+  env?: Record<string, string>;
+}
+
 export interface SuiteAdapter {
   readonly name: string;
-  run(suite: SuiteProfile, appUrl: string, workDir: string): Promise<SuiteResult>;
+  run(suite: SuiteProfile, appUrl: string, workDir: string, options?: SuiteRunOptions): Promise<SuiteResult>;
 }
 
 export interface QaAdapters {

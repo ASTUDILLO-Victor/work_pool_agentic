@@ -18,6 +18,7 @@ import { candidateDeploymentOf, candidateRequestOf, DEFAULT_REQUEST_HOURS, holdF
 import { recordEvidence, writeEvidence } from '../qa/evidence.ts';
 import { isReady } from '../qa/probe.ts';
 import { getResource, setResourceStatus, type Resource, type ResourceStatus } from '../qa/resources.ts';
+import { openTestData, type TestDataSession } from '../qa/test-data.ts';
 import { completeItem, markRunning, returnToQueue, submit, suspendItem, type WorkItem, type WorkItemEnvelope } from '../queue.ts';
 import { actorOf, withHeartbeat, type HandlerContext } from './context.ts';
 import { approvalItem, deliveryOf, MAX_REWORK_CYCLES, newItemId, reworkCount, reworkItem, suiteApprovalItem, suiteFixCount, suiteFixItem, suiteOverrideOf, type Subject, type SuiteFailure, type SuiteFix } from './followups.ts';
@@ -71,11 +72,57 @@ interface QaRun {
   status: (next: ResourceStatus, changes?: { deployedSha?: string | null; note?: string }) => Promise<Resource>;
 }
 
+/** Opens the data space of the run, once its environment is ready to be tested (WP-ADR-055). */
+function openData(run: QaRun): Promise<TestDataSession> {
+  return openTestData(
+    run.ctx.db,
+    {
+      settings: run.qa.testData,
+      suite: { repo: run.qa.suite.repo, ref: run.qa.suite.ref },
+      appUrl: run.environment.url,
+      workDir: path.join(run.workDir, 'data'),
+      item: run.item,
+      resourceId: run.resource.id,
+      fencingToken: run.lease.fencingToken,
+    },
+    run.actor,
+    run.ctx.now,
+  );
+}
+
+interface Tested {
+  suite: SuiteResult | null;
+  healthyAfter: boolean | null;
+  /** Why the project's command could not prepare the data of the run; no test ran then. */
+  dataError: string | null;
+}
+
+/** Prepares the data of the run and, with it in place, runs the suite. */
+async function prepareAndTest(run: QaRun, data: TestDataSession, healthy: () => Promise<boolean>): Promise<Tested> {
+  const dataError = data.settings.prepare ? await timed(run.ctx, run.item, 'test_data_preparation', () => data.prepare()) : null;
+  // A command that failed does not say why: an environment that stopped answering explains it.
+  if (dataError) return { suite: null, healthyAfter: await healthy(), dataError };
+  return { ...(await runSuite(run, data, healthy)), dataError: null };
+}
+
+/**
+ * Removes the data of the run while the candidate still runs, and records what the project's
+ * verification said. It never changes the verdict: data left behind is the environment's problem.
+ */
+async function settleData(run: QaRun, data: TestDataSession | null): Promise<void> {
+  if (!data) return;
+  if (data.settings.cleanup || data.settings.verify) await timed(run.ctx, run.item, 'test_data_cleanup', () => data.settle());
+  else await data.settle();
+  if (data.dirty) run.ctx.log(`${run.item.id}: ${dirtyNote(run.item, data)}`);
+}
+
+const dirtyNote = (item: WorkItem, data: TestDataSession): string => `the test data of QA ${item.id} (${data.namespace.id}) was not verified as removed: ${data.reason}`;
+
 /** Runs the pinned suite against the environment, records it, and checks the environment is still healthy. */
-async function runSuite(run: QaRun, healthy: () => Promise<boolean>): Promise<{ suite: SuiteResult; healthyAfter: boolean }> {
+async function runSuite(run: QaRun, data: TestDataSession, healthy: () => Promise<boolean>): Promise<{ suite: SuiteResult; healthyAfter: boolean }> {
   await run.status('TESTING');
   const started = run.ctx.now();
-  const suite = await run.suiteAdapter.run(run.qa.suite, run.environment.url, path.join(run.workDir, 'suite'));
+  const suite = await run.suiteAdapter.run(run.qa.suite, run.environment.url, path.join(run.workDir, 'suite'), { env: data.env });
   const finished = run.ctx.now();
   await recordTestRun(run.ctx.db, run.actor, run.item.id, run.suiteAdapter.name, run.qa.suite.ref, suite, started, finished);
   // The adapter reports how long the tests ran; the rest of its turn was getting the suite ready.
@@ -86,12 +133,14 @@ async function runSuite(run: QaRun, healthy: () => Promise<boolean>): Promise<{ 
   return { suite, healthyAfter: await healthy() };
 }
 
-function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown, lead: LeadResult | null, ci: EvidenceFile[]) {
+function writeQaEvidence(run: QaRun, deployment: unknown, verification: Verification, suite: SuiteResult | null, logs: { name: string; kind: string; content: string }, verdict: unknown, lead: LeadResult | null, ci: EvidenceFile[], data: TestDataSession | null) {
   return writeEvidence(path.join(run.ctx.dataDir, 'evidence', run.item.id), run.item.id, [
     { name: 'deployment.json', kind: 'deployment', content: JSON.stringify(deployment, null, 2) },
     { name: 'version.json', kind: 'version', content: JSON.stringify(verification, null, 2) },
     ...(suite?.reports ?? []),
     { name: 'suite-output.txt', kind: 'suite-output', content: suite?.output ?? '' },
+    // The data space of the run, what the project's commands did in it and how it was left (QA.txt section 12).
+    ...(data ? [{ name: 'test-data.json', kind: 'test-data', content: JSON.stringify(data.report(), null, 2) }] : []),
     logs,
     ...classificationFile(lead),
     // What the CI of the code host kept for this commit, when the run tests a merge request (WP-ADR-052).
@@ -186,6 +235,8 @@ const classificationDetails = (lead: LeadResult | null) =>
   lead ? { lead_run: lead.runId, classification: lead.classification.failures.map((f) => ({ test: f.test, cause: f.cause, classified: f.classified })) } : {};
 
 const countsOf = (suite: SuiteResult | null): string => (suite ? `${suite.passed}/${suite.total} tests passed` : 'the suite did not run');
+
+const testDataDetails = (data: TestDataSession | null) => (data ? { test_data: { namespace: data.namespace.id, status: data.status } } : {});
 
 interface TicketDrafts {
   envelopes: WorkItemEnvelope[];
@@ -294,6 +345,8 @@ async function composeQa(run: QaRun): Promise<void> {
   let healthyAfter: boolean | null = null;
   let logs = '';
   let restored = false;
+  let data: TestDataSession | null = null;
+  let dataError: string | null = null;
   // Evidence is collected in two moments (the logs, then the files): one timing for both.
   let collectingMs = 0;
   const leases = [lease, resourceLease];
@@ -310,22 +363,29 @@ async function composeQa(run: QaRun): Promise<void> {
 
       if (deploy.ok && verification.ready && levelAtLeast(verification.level, minimum)) {
         await run.status('READY');
-        ({ suite, healthyAfter } = await runSuite(run, () => deployAdapter.healthy(environment)));
+        data = await openData(run);
+        ({ suite, healthyAfter, dataError } = await prepareAndTest(run, data, () => deployAdapter.healthy(environment)));
       }
       await run.status('COLLECTING');
       const collecting = ctx.now();
       logs = await deployAdapter.logs(environment);
       collectingMs += ctx.now().getTime() - collecting.getTime();
+      // Before the baseline comes back: the cleanup may need the application that created the data.
+      await settleData(run, data);
     });
   } catch (error) {
     // We cannot prove the environment is clean: quarantine it and let a person look (section 13.1).
+    await (data as TestDataSession | null)?.abandon((error as Error).message).catch(() => undefined);
     await run.status('QUARANTINED', { note: `QA ${item.id} aborted: ${(error as Error).message}` });
     await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'quarantined after an aborted QA run', actor);
     throw error;
   }
 
-  const computed = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
+  const computed = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter, dataError });
   const finalSuite = suite as SuiteResult | null;
+  const session = data as TestDataSession | null;
+  // Data nobody showed to be removed keeps the environment out of use, whatever the verdict (QA.txt section 6).
+  const dirty = session?.dirty === true;
 
   // Restore the baseline before releasing the environment, whatever the verdict (section 11).
   try {
@@ -349,13 +409,15 @@ async function composeQa(run: QaRun): Promise<void> {
     ctx.log(`${item.id}: restore failed: ${(error as Error).message}`);
   }
 
-  if (restored) {
+  const quarantined = !restored || dirty;
+  if (!quarantined) {
     await run.status('RELEASING');
     await run.status('AVAILABLE', { deployedSha: resource.baselineSha });
     await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'released after a verified restore', actor);
   } else {
-    await run.status('QUARANTINED', { note: `the baseline could not be restored after QA ${item.id}` });
-    await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'quarantined: restore not verified', actor);
+    const why = [...(restored ? [] : [`the baseline could not be restored after QA ${item.id}`]), ...(dirty ? [dirtyNote(item, session!)] : [])];
+    await run.status('QUARANTINED', { note: why.join('; '), ...(restored ? { deployedSha: resource.baselineSha } : {}) });
+    await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), restored ? 'quarantined: test data not verified as removed' : 'quarantined: restore not verified', actor);
   }
 
   // The environment is already free when the Lead reads the failures: classifying takes minutes, not the environment.
@@ -363,7 +425,7 @@ async function composeQa(run: QaRun): Promise<void> {
   const classified = lead?.judgement ?? computed;
   const writing = ctx.now();
   const ci = await ciEvidence(ctx, run.project, item, subject.commit);
-  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter), lead, ci);
+  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter), lead, ci, session);
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
   await recordSeconds(ctx.db, item, 'evidence_collection', (collectingMs + ctx.now().getTime() - writing.getTime()) / 1000, ctx.now()).catch(() => undefined);
 
@@ -374,18 +436,19 @@ async function composeQa(run: QaRun): Promise<void> {
   const judgement = decision.judgement;
 
   const counts = countsOf(finalSuite);
-  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restored ? '' : ' The environment is QUARANTINED.', lead, finalSuite);
+  const environmentNote = !restored ? ' The environment is QUARANTINED.' : dirty ? ' The environment is QUARANTINED: the test data of the run was not verified as removed.' : '';
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, environmentNote, lead, finalSuite);
   const tickets = await ticketDrafts(run, judgement, lead, verification.level, evidence.manifestSha256, finalSuite);
   await tx(ctx.db, async (client) => {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
       verdict: judgement.verdict,
-      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored, next: `${followUp.type}:${followUp.id}`, ...classificationDetails(lead), ...tickets.details },
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored, next: `${followUp.type}:${followUp.id}`, ...testDataDetails(session), ...classificationDetails(lead), ...tickets.details },
     }, ctx.now(), actor);
     await submit(client, followUp, ctx.now(), actor);
     for (const draft of tickets.envelopes) await submit(client, draft, ctx.now(), actor);
   });
-  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; environment ${restored ? 'restored' : 'QUARANTINED'}) -> ${followUp.type} ${followUp.id}${tickets.log}`);
+  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; environment ${quarantined ? 'QUARANTINED' : 'restored'}) -> ${followUp.type} ${followUp.id}${tickets.log}`);
   await reportToCodeHost(run, judgement, counts, verification.level, evidence.manifestSha256, finalSuite);
 }
 
@@ -417,23 +480,30 @@ async function testManualDeployment(run: QaRun): Promise<void> {
   let verification = NOT_DEPLOYED;
   let suite: SuiteResult | null = null;
   let healthyAfter: boolean | null = null;
+  let data: TestDataSession | null = null;
+  let dataError: string | null = null;
   try {
     await withHeartbeat(ctx, [lease, resourceLease], async () => {
       // Again, now: the version the operator reported is not necessarily the one running when the suite starts.
       if (deployOk) verification = await timed(ctx, item, 'environment_readiness', () => probeDeployment(environment, subject.commit, declared));
       if (deployOk && verification.ready && levelAtLeast(verification.level, minimum)) {
-        ({ suite, healthyAfter } = await runSuite(run, () => isReady(environment)));
+        data = await openData(run);
+        ({ suite, healthyAfter, dataError } = await prepareAndTest(run, data, () => isReady(environment)));
       }
       await run.status('COLLECTING');
+      await settleData(run, data);
     });
   } catch (error) {
+    await (data as TestDataSession | null)?.abandon((error as Error).message).catch(() => undefined);
     await run.status('QUARANTINED', { note: `QA ${item.id} aborted: ${(error as Error).message}` });
     await releaseLease(ctx.db, resourceLease.leaseId, resourceLease.fencingToken, ctx.now(), 'quarantined after an aborted QA run', actor);
     throw error;
   }
 
-  const computed = deriveQaVerdict({ deployOk, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter });
+  const computed = deriveQaVerdict({ deployOk, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter, dataError });
   const finalSuite = suite as SuiteResult | null;
+  const session = data as TestDataSession | null;
+  const dirty = session?.dirty === true;
   const operatorLog = typeof recorded.details.log_file === 'string' ? readText(recorded.details.log_file) : 'The operator attached no deployment log.';
   // The environment stays held while the Lead reads: it waits for a person's restore anyway.
   const lead = await analysed(run, () => classify(run, computed, finalSuite, verification.level, operatorLog, [lease, resourceLease]));
@@ -449,20 +519,27 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     verdictRecord(run, judgement, computed, healthyAfter),
     lead,
     ci,
+    session,
   );
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
   await note(ctx, item, 'evidence_collection', writing, ctx.now());
 
   const now = ctx.now();
-  const restore = resource.baselineSha
+  // With data nobody showed to be removed, no restore is asked for: the environment waits for a person's recovery.
+  const restore = resource.baselineSha && !dirty
     ? prepareDeployment({ qa: item, project: run.project, resource, id: newItemId(now), purpose: 'restore', commit: resource.baselineSha, branch: run.project.profile.defaultBranch, base: null, minimum, dataDir: ctx.dataDir, now })
     : null;
   const counts = countsOf(finalSuite);
+  const environmentNote = dirty ? ' The environment is QUARANTINED: the test data of the run was not verified as removed.' : restore ? ` The environment waits for its restore (${restore.id}).` : '';
   // The verdict does not wait for the restore: a rework needs no environment, only the person's restore does.
-  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, restore ? ` The environment waits for its restore (${restore.id}).` : '', lead, finalSuite);
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, environmentNote, lead, finalSuite);
   const tickets = await ticketDrafts(run, judgement, lead, verification.level, evidence.manifestSha256, finalSuite);
   await tx(ctx.db, async (client) => {
-    if (restore) {
+    if (dirty) {
+      const baseline = resource.baselineSha ? `; the baseline ${resource.baselineSha.slice(0, 12)} was not restored either` : '';
+      await setResourceStatus(client, resource.id, 'QUARANTINED', now, actor, { note: `${dirtyNote(item, session!)}${baseline}`, workItemId: item.id });
+      await releaseLease(client, resourceLease.leaseId, resourceLease.fencingToken, now, 'quarantined: test data not verified as removed', actor);
+    } else if (restore) {
       await setResourceStatus(client, resource.id, 'RESTORING', now, actor, { workItemId: item.id });
       const until = addSeconds(now, (run.qa.environment.manual?.requestHours ?? DEFAULT_REQUEST_HOURS) * 3600);
       await holdForRestore(client, resourceLease, restore.id, until, now, actor);
@@ -475,12 +552,12 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
       verdict: judgement.verdict,
-      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}`, ...classificationDetails(lead), ...tickets.details },
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: dirty ? false : restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}`, ...testDataDetails(session), ...classificationDetails(lead), ...tickets.details },
     }, now, actor);
     await submit(client, followUp, now, actor);
     for (const draft of tickets.envelopes) await submit(client, draft, now, actor);
   });
-  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; ${restore ? `restore requested: ${restore.id}` : 'environment released'}) -> ${followUp.type} ${followUp.id}${tickets.log}`);
+  ctx.log(`${item.id}: QA ${judgement.verdict} (${counts}; ${verification.level}; ${dirty ? 'environment QUARANTINED' : restore ? `restore requested: ${restore.id}` : 'environment released'}) -> ${followUp.type} ${followUp.id}${tickets.log}`);
   await reportToCodeHost(run, judgement, counts, verification.level, evidence.manifestSha256, finalSuite);
 }
 

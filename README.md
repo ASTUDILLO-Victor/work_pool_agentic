@@ -154,6 +154,7 @@ Qué puede declarar:
   - Con `manual.steps` y `url` lo despliega una persona (WP-ADR-033).
   - `overlay` copia archivos de construcción al checkout que se despliega.
   - `buildSecrets` nombra los secretos de la construcción.
+  - `testData` declara cómo se preparan, se borran y se verifican los datos de prueba de cada corrida (WP-ADR-055). Es opcional.
 - **`tracker`:** el gestor de incidencias (WP-ADR-031). Si el archivo no lo declara, se conserva el que haya puesto una persona con `project tracker`.
 - **`tickets`:** `{ "template": "<archivo>" }`, la plantilla con la que el proyecto escribe sus tickets (WP-ADR-046).
 - **`queue`:** `{ "classes": { "<nombre>": "P0".."P3" }, "defaultClass": "<nombre>", "maxConcurrent": <n> }`, las clases de cola del proyecto y cuántos de sus items pueden estar en manos de workers a la vez (WP-ADR-049). Todo es opcional.
@@ -230,6 +231,79 @@ npm run harness -- deploy cancel <pedido> --note "<por qué>"   # solo antes del
 - **Solo quien reclamó un pedido** puede informarlo. La identidad y la hora las pone el Harness, no la persona.
 
 **Ensayo con el piloto:** `pilot init --deploy manual` registra demo-app con un runbook que hace a mano lo mismo que el adaptador de Compose. `pilot init` vuelve al despliegue automático.
+
+## Datos de prueba de cada corrida (WP-ADR-055)
+
+Una prueba crea usuarios, órdenes o saldos, y lo que queda hace fallar a la corrida siguiente (`QA.txt` §7). Por eso cada corrida de QA recibe un **espacio de datos**: un nombre propio, como `qa_3f9a1c22b0`, que ninguna otra corrida tiene. Lo que la corrida crea lleva ese nombre, y así se puede encontrar y borrar.
+
+El Harness entrega el nombre a la suite y a los comandos del proyecto en estas variables:
+
+| Variable | Valor |
+|---|---|
+| `QA_NAMESPACE` | El nombre del espacio de datos de la corrida |
+| `QA_WORK_ITEM` | El item de QA |
+| `QA_ENVIRONMENT` | El ambiente |
+| `APP_URL` | La dirección del ambiente |
+
+Esto vale para todos los proyectos, sin configurar nada. Un proyecto que además quiere que el Harness prepare, borre y verifique los datos lo declara en su perfil:
+
+```json
+"qa": {
+  "testData": {
+    "prefix": "qa",
+    "prepare": { "command": "node", "args": ["datos/preparar.mjs"] },
+    "cleanup": { "command": "node", "args": ["datos/limpiar.mjs", "--espacio=${NAMESPACE}"] },
+    "verify": { "command": "node", "args": ["datos/verificar.mjs"] },
+    "secrets": ["QA_DB_PASSWORD"]
+  }
+}
+```
+
+| Clave | Qué hace |
+|---|---|
+| `prefix` | Cómo empieza el nombre de cada espacio. Por defecto `qa`. Letras minúsculas y dígitos, hasta 12 |
+| `prepare` | Corre antes de la suite y crea lo que las pruebas necesitan |
+| `cleanup` | Corre después de la suite, con el cambio todavía desplegado, y borra lo que la corrida creó |
+| `verify` | Corre después de la limpieza. Termina en 0 solo si no queda nada del espacio. Es obligatorio cuando hay `cleanup` |
+| `secrets` | Nombres de secretos que reciben solo estos comandos (WP-ADR-021). No llegan a la suite y se tachan de lo que se guarda |
+
+Los tres comandos viven en el repositorio de la suite y corren desde una copia de su commit fijado, igual que las pruebas. Corren sin shell, cada uno con 10 minutos o lo que diga su `timeoutMinutes`. En sus argumentos, `${NAMESPACE}`, `${ITEM}` y `${URL}` se reemplazan en cada corrida, y `${PROFILE_DIR}` nombra un archivo que está junto al perfil.
+
+**La secuencia** (`QA.txt` §7.2):
+1. El ambiente está listo y su versión, verificada.
+2. El Harness comprueba que el ambiente no tenga datos de otra corrida sin verificar. Si los tiene, la corrida no empieza.
+3. Abre el espacio de datos y corre `prepare`.
+4. Corre la suite.
+5. Reúne los registros.
+6. Corre `cleanup` y después `verify`.
+7. Restaura el baseline y libera el ambiente.
+
+**Reglas:**
+- **El veredicto del cambio no depende de la limpieza.** Un cambio se juzga por sus pruebas.
+- **Si `verify` falla, vence su plazo o no puede correr,** el ambiente queda en cuarentena, con el nombre del espacio en la nota. El baseline se restaura igual. Ninguna otra corrida usa ese ambiente hasta que una persona lo recupere.
+- **Si `prepare` falla,** no corre ninguna prueba y el QA termina `BLOCKED`, para que decida la persona: es una causa de datos, que ningún retrabajo del código arregla. Si además el ambiente dejó de responder, es `INFRA_FAILURE` y se reintenta. La limpieza y la verificación corren igual.
+- **Sin `verify`,** el Harness no puede saber qué dejó la corrida. Lo registra como `unverified` y el ambiente sigue disponible.
+- **Con despliegue manual,** un ambiente con datos sin verificar no recibe pedido de restauración: queda en cuarentena y lo recupera una persona.
+- **Una corrida cortada** deja su espacio como `dirty`, o como `unverified` si el proyecto no declara verificación.
+
+**Recuperar el ambiente.** `resource recover` restaura y verifica el baseline, y después vuelve a correr `cleanup` y `verify` para cada espacio pendiente. El ambiente vuelve a `AVAILABLE` solo si todos quedan verificados. Con `--force` y una nota, los espacios pendientes quedan como `written_off`, a nombre de quien lo hizo.
+
+```
+npm run harness -- data list [--resource <ambiente>] [--item <item>] [--status dirty]
+npm run harness -- resource status          # muestra también los espacios pendientes de cada ambiente
+```
+
+| Estado | Qué significa |
+|---|---|
+| `open` | La corrida lo está usando, o se interrumpió |
+| `clean` | La verificación del proyecto no encontró nada |
+| `dirty` | La limpieza o su verificación falló. El ambiente está en cuarentena |
+| `unverified` | El proyecto no declara verificación |
+| `written_off` | Una persona liberó el ambiente bajo su palabra |
+
+La evidencia de la corrida guarda `test-data.json`: el espacio, cada comando con su código de salida, su duración y el final de su salida, y el estado en que quedó. El detalle del item y la ficha del ambiente lo muestran en la pantalla.
+
+El Harness no crea esquemas ni usuarios en la base de la aplicación, porque no conoce su modelo. Da el nombre, corre los comandos del proyecto y no libera un ambiente cuya limpieza no se verificó.
 
 ## Del pedido a la spec (WP-ADR-028)
 
@@ -348,12 +422,12 @@ npm run harness -- lease recover <lease> | --worker <id>  --note "<qué revisast
 npm run harness -- resource port <ambiente> <puerto>           # mueve un ambiente a otro puerto (WP-ADR-039)
 ```
 
-- **Un ambiente en cuarentena** no toma más QA hasta que alguien lo revise. Pasa a cuarentena cuando la restauración no se verifica, cuando una corrida se cortó o cuando murió el worker que lo tenía.
+- **Un ambiente en cuarentena** no toma más QA hasta que alguien lo revise. Pasa a cuarentena cuando la restauración no se verifica, cuando no se verifica que los datos de prueba de una corrida se borraron, cuando una corrida se cortó o cuando murió el worker que lo tenía.
 - **`resource recover`** lo reserva a tu nombre mientras trabaja y después restaura el baseline:
   - con Compose, el Harness lo vuelve a desplegar;
   - con despliegue manual, lo restaurás vos y pasás el commit.
 
-  Después lo verifica al nivel que exige el riesgo del proyecto. Solo si la verificación pasa queda `AVAILABLE`. Si no, sigue en cuarentena con el motivo, que muestra `resource status`.
+  Después lo verifica al nivel que exige el riesgo del proyecto, y vuelve a limpiar y verificar los datos de prueba que alguna corrida dejó sin verificar (WP-ADR-055). Solo si todo pasa queda `AVAILABLE`. Si no, sigue en cuarentena con el motivo, que muestra `resource status`.
 - **`--force`** lo libera sin prueba, con tu nota. Queda registrado como tu decisión.
 - **`lease recover`** es para un worker que murió y no vuelve a arrancar con el mismo id; un worker que reinicia con su id recupera lo suyo solo. Sus items vuelven a la cola y su ambiente pasa a cuarentena, porque nadie puede decir cómo lo dejó la corrida cortada. Mientras ese worker siga reportándose vivo, el comando se rechaza.
 - **`resource port`** mueve un ambiente que despliega el Harness a otro puerto, cuando no está en uso. Cambia juntos el puerto del perfil y la URL del ambiente, y el próximo despliegue publica el puerto nuevo.
@@ -705,8 +779,10 @@ El Harness mide cada etapa y la guarda por item e intento. `times` muestra, por 
 | `lease_acquisition` | Desde que lo tomó hasta tener reservado el ambiente |
 | `deployment` | El despliegue del commit a probar. Si lo hace una persona, desde que se le pidió hasta que lo informó |
 | `environment_readiness` | Comprobar que el ambiente responde y corre la versión pedida |
+| `test_data_preparation` | El comando del proyecto que prepara los datos de la corrida. Solo si el proyecto lo declara |
 | `test_checkout` | Preparar la suite: bajarla en su versión fijada e instalar lo que necesita |
 | `test_execution` | La corrida de las pruebas |
+| `test_data_cleanup` | Los comandos del proyecto que borran los datos de la corrida y verifican que no quedó nada. Solo si el proyecto los declara |
 | `evidence_collection` | Reunir los registros y escribir la evidencia con su manifiesto |
 | `failure_analysis` | La lectura de los fallos por el QA Lead. Solo cuando hubo algo que leer |
 | `restore` | Volver el ambiente a su baseline y comprobarlo |
@@ -758,9 +834,9 @@ Lo mismo que hace la línea de comandos, en JSON, para la pantalla y para lo que
 |---|---|
 | `GET /api/v1/summary` | Items por estado, la bandeja, los workers, los ambientes y el trabajo que ningún worker vivo puede tomar |
 | `GET /api/v1/projects` y `/projects/<id>` | Los proyectos registrados: repositorio, rama base, checks, QA, gestor, proveedor de código y base de conocimiento |
-| `GET /api/v1/environments` y `/environments/<id>` | Estado, baseline, quién lo tiene reservado y por qué está en cuarentena; con el id, sus despliegues y reservas |
+| `GET /api/v1/environments` y `/environments/<id>` | Estado, baseline, quién lo tiene reservado, por qué está en cuarentena y los datos de prueba sin verificar; con el id, sus despliegues y reservas |
 | `GET /api/v1/work-items` | Items, del más nuevo al más viejo. Filtros: `project`, `status`, `type`, `pool` (varios con coma) y `limit` |
-| `GET /api/v1/work-items/<id>` | El item, su cadena completa, su resultado, sus corridas, su evidencia y cuánto tardó cada etapa |
+| `GET /api/v1/work-items/<id>` | El item, su cadena completa, su resultado, sus corridas, su evidencia, el espacio de datos de cada corrida de QA y cuánto tardó cada etapa |
 | `GET /api/v1/inbox` | Aprobaciones pendientes, con su tipo (cambio, spec, suite, entrega, ticket o entrada de la base de conocimiento), y despliegues que esperan a un operador |
 | `GET /api/v1/workers` | Los workers con su estado y sus capacidades |
 | `GET /api/v1/events` | Los últimos eventos, o los posteriores a `after=<seq>` |
@@ -925,6 +1001,7 @@ templates/codehost/              la plantilla del comentario que se usa cuando u
 src/intake.ts, src/intake-server.ts  merge requests que arrancan su QA solos: webhooks verificados y sondeo (WP-ADR-053)
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
+src/qa/test-data.ts              espacio de datos de cada corrida: comandos del proyecto para prepararlo, borrarlo y verificarlo (WP-ADR-055)
 src/approvals.ts                 aprobación atada al hash
 src/api/server.ts                API HTTP local y archivos de la pantalla (WP-ADR-047 y 048)
 web/                             la pantalla: una página, sus estilos, su comportamiento y sus textos

@@ -25,6 +25,7 @@ import { LeaseStateError, toLease, type Lease } from '../leases.ts';
 import { getProject } from '../projects.ts';
 import { cancelDeployment, claimDeployment, openDeployments, reportDeployment } from '../qa/deploy-manual.ts';
 import { AdmissionError, getWorkItem, listItems, type WorkItem } from '../queue.ts';
+import { listNamespaces, pendingNamespaces, type DataNamespace } from '../qa/test-data.ts';
 import { resourceOverview } from '../recovery.ts';
 import { queueClassesOf, DEFAULT_QUEUE_CLASS } from '../queue-classes.ts';
 import { changeQueueClass, queueDev, queueQa, RequestError } from '../submit.ts';
@@ -199,7 +200,10 @@ async function projects(ctx: ApiContext, id?: string) {
 
 async function environments(ctx: ApiContext, id?: string) {
   const overview = await resourceOverview(ctx.db, id);
-  return overview.map((entry) => ({ ...entry.resource, lease: leaseView(entry.lease), note: entry.note, noteAt: entry.noteAt }));
+  const list = [];
+  // testData: the data spaces nobody showed to be empty, which keep the environment out of use.
+  for (const entry of overview) list.push({ ...entry.resource, lease: leaseView(entry.lease), note: entry.note, noteAt: entry.noteAt, testData: (await pendingNamespaces(ctx.db, entry.resource.id)).map(namespaceView) });
+  return list;
 }
 
 async function environmentDetail(ctx: ApiContext, id: string) {
@@ -250,9 +254,13 @@ async function workItemDetail(ctx: ApiContext, id: string) {
     chain,
     runs: runs.rows,
     evidence: evidence.rows,
+    // The data space of each of its runs, and what became of the data (WP-ADR-055).
+    testData: (await listNamespaces(ctx.db, { workItemId: id })).map(namespaceView),
     timings: await itemTimings(ctx.db, id),
   };
 }
+
+const namespaceView = (space: DataNamespace) => ({ namespace: space.id, workItemId: space.workItemId, resourceId: space.resourceId, attempt: space.attempt, status: space.status, reason: typeof space.details.reason === 'string' ? space.details.reason : null, createdAt: space.createdAt, closedAt: space.closedAt });
 
 /** What each stage costs, per project and kind of item, over the last days (QA.txt 14.3). */
 async function timings(ctx: ApiContext, url: URL) {

@@ -120,6 +120,8 @@ export interface QaEvidence {
   minimumLevel?: VerificationLevel;
   suite: Pick<SuiteResult, 'exitCode' | 'total' | 'failed' | 'failures' | 'blocked' | 'flaky' | 'setupError'> | null;
   healthyAfter: boolean | null;
+  /** Why the project's own command could not prepare the test data of the run, so no test ran (WP-ADR-055). */
+  dataError?: string | null;
 }
 
 /** A failed QA test as the verdict, the contract and the Lead quote it. */
@@ -131,7 +133,8 @@ export const blockedTestLine = (test: { name: string; message: string }): string
  * the right version was deployed and the environment stayed healthy through the tests. A test the
  * suite cannot run as written blocks QA instead of failing it: no rework of the code can fix the
  * suite. A test that passed only on a retry caps the verdict at PASSED_WITH_WARNINGS (section 7.4), and
- * so does a version only the operator attests (QA.txt v1.1 section 2.3).
+ * so does a version only the operator attests (QA.txt v1.1 section 2.3). Test data that could not be
+ * prepared is a data cause, which blocks; unless the environment stopped answering, which explains it.
  */
 export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
   if (!evidence.deployOk) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the deployment of the candidate failed'] };
@@ -139,6 +142,10 @@ export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
   const minimum = evidence.minimumLevel ?? 'MACHINE_VERIFIED';
   if (!levelAtLeast(evidence.level, minimum)) {
     return { verdict: 'BLOCKED', status: 'blocked', reasons: [`the deployed version could only be verified as ${evidence.level}, and this change needs ${minimum}`] };
+  }
+  if (evidence.dataError) {
+    if (evidence.healthyAfter === false) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: [`the environment was not healthy when the test data was prepared, so no test ran: ${evidence.dataError}`] };
+    return { verdict: 'BLOCKED', status: 'blocked', reasons: [`the test data of the run could not be prepared, so no test ran: ${evidence.dataError}`] };
   }
   if (!evidence.suite) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the suite did not run'] };
   if (evidence.suite.setupError) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: [`the suite could not be prepared: ${evidence.suite.setupError}`] };

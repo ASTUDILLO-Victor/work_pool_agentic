@@ -12,6 +12,7 @@ import { knowledgeProfileProblems } from './knowledge/draft.ts';
 import type { KnowledgeProfile } from './knowledge/types.ts';
 import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand, TicketSettings } from './projects.ts';
 import type { Environment, SuiteProfile } from './qa/adapters.ts';
+import { testDataProblems } from './qa/test-data.ts';
 import { RISKS, type Check } from './queue.ts';
 import { queueSettingsProblems, type QueueSettings } from './queue-classes.ts';
 import { trackerProfileProblems, type TrackerProfile } from './tracker/types.ts';
@@ -73,7 +74,7 @@ export interface ProfileFile {
 }
 
 /** Placeholders a later step fills in for each request or run: registration leaves them as they are. */
-const RUNTIME_PLACEHOLDERS = new Set(['COMMIT', 'BRANCH', 'REPO', 'URL']);
+const RUNTIME_PLACEHOLDERS = new Set(['COMMIT', 'BRANCH', 'REPO', 'URL', 'NAMESPACE', 'ITEM']);
 const PLACEHOLDER = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const PROJECT_ID = /^[a-z0-9][a-z0-9._-]{1,62}$/;
 
@@ -211,6 +212,7 @@ export function profileProblems(raw: unknown): string[] {
         if (environment.buildSecrets !== undefined && !isTextList(environment.buildSecrets)) problems.push('qa.environment.buildSecrets is a list of secret names');
       }
       if (raw.qa.lead !== undefined) problems.push(...settingsProblems('qa.lead', raw.qa.lead));
+      if (raw.qa.testData !== undefined) problems.push(...testDataProblems(raw.qa.testData));
     }
   }
 

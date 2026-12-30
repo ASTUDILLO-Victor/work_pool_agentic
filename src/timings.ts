@@ -6,7 +6,8 @@ import type { Queryable } from './db/pool.ts';
  *
  * Every item: queue_wait (queued until a worker took it) and total (the worker's whole turn).
  * A QA item also: lease_acquisition, deployment, environment_readiness, test_checkout,
- * test_execution, evidence_collection, failure_analysis and restore.
+ * test_execution, evidence_collection, failure_analysis and restore; and, when its project declares
+ * data commands (WP-ADR-055), test_data_preparation and test_data_cleanup.
  * An approval: decision_wait (in the inbox until a person decided).
  */
 export const STAGES = [
@@ -14,8 +15,10 @@ export const STAGES = [
   'lease_acquisition',
   'deployment',
   'environment_readiness',
+  'test_data_preparation',
   'test_checkout',
   'test_execution',
+  'test_data_cleanup',
   'evidence_collection',
   'failure_analysis',
   'restore',

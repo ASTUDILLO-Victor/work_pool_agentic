@@ -13,6 +13,7 @@ import { levelAtLeast, minimumLevelFor, type DeployAdapter, type DeployResult, t
 import { probeDeployment } from './qa/deploy-manual.ts';
 import { isReady } from './qa/probe.ts';
 import { getResource, setResourceStatus, type Resource } from './qa/resources.ts';
+import { settlePending, writeOffPending } from './qa/test-data.ts';
 import { recoverWorkItem } from './queue.ts';
 import { listWorkers, workerState } from './workers.ts';
 
@@ -95,6 +96,8 @@ export async function recoverResource(db: Pool, resourceId: string, options: Rec
       if (!deploy.ok) reasons.push(`the baseline could not be deployed: ${deploy.outputTail.split('\n').filter(Boolean).slice(-3).join(' | ') || 'no output'}`);
       else if (!verification.ready) reasons.push(`${resource.url}${environment.readyPath} did not answer 200`);
       else if (!levelAtLeast(verification.level, required)) reasons.push(`the baseline could only be verified as ${verification.level} (reported ${verification.reportedCommit ?? 'no commit'}), and it needs ${required}`);
+      // With the baseline proven: the test data of the runs that left the environment like this (WP-ADR-055).
+      else reasons.push(...(await settlePending(db, { settings: qa.testData, suite: qa.suite, appUrl: resource.url, workDir: path.join(options.dataDir, 'recovery', `${resourceId}-data-${options.now().getTime()}`), resourceId }, actor, options.now)));
     }
   } catch (error) {
     reasons.push(`the recovery stopped: ${(error as Error).message}`);
@@ -112,6 +115,8 @@ export async function recoverResource(db: Pool, resourceId: string, options: Rec
       leaseId: lease.leaseId,
       payload: { ok, forced: options.force === true, note: note || null, baseline: resource.baselineSha, level: verification.level, required, reported: verification.reportedCommit, ready: verification.ready, reasons },
     });
+    // Released on the person's word: so is the test data nobody showed to be removed.
+    if (options.force) await writeOffPending(client, resourceId, options.person, note, now, actor);
     const next = ok
       ? await setResourceStatus(client, resourceId, 'AVAILABLE', now, actor, { deployedSha: resource.baselineSha, note: options.force ? `released by ${options.person} without verification: ${note}` : `recovered by ${options.person}` })
       : await setResourceStatus(client, resourceId, 'QUARANTINED', now, actor, { note: `recovery failed: ${reasons.join('; ')}` });

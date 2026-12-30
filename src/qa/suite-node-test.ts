@@ -5,7 +5,7 @@ import path from 'node:path';
 import { addWorktree, removeWorktree } from '../git.ts';
 import { checkEnvironment } from '../handlers/context.ts';
 import { runProcess } from '../process.ts';
-import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult } from './adapters.ts';
+import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult, SuiteRunOptions } from './adapters.ts';
 
 function decodeOnce(text: string): string {
   return text
@@ -48,7 +48,7 @@ export function parseJunit(xml: string): Pick<SuiteResult, 'total' | 'passed' | 
 export class NodeTestSuiteAdapter implements SuiteAdapter {
   readonly name = 'node-test';
 
-  async run(suite: SuiteProfile, appUrl: string, workDir: string): Promise<SuiteResult> {
+  async run(suite: SuiteProfile, appUrl: string, workDir: string, options: SuiteRunOptions = {}): Promise<SuiteResult> {
     removeWorktree(suite.repo, workDir);
     addWorktree(suite.repo, workDir, { from: suite.ref });
     const junitPath = path.join(workDir, '.junit.xml');
@@ -56,7 +56,7 @@ export class NodeTestSuiteAdapter implements SuiteAdapter {
       const result = await runProcess(
         process.execPath,
         ['--test', '--test-reporter=junit', `--test-reporter-destination=${junitPath}`, '--test-reporter=spec', '--test-reporter-destination=stdout'],
-        { cwd: workDir, timeoutMs: 15 * 60_000, env: { ...checkEnvironment(), APP_URL: appUrl } },
+        { cwd: workDir, timeoutMs: 15 * 60_000, env: { ...checkEnvironment(), ...options.env, APP_URL: appUrl } },
       );
       const junitXml = fs.existsSync(junitPath) ? fs.readFileSync(junitPath, 'utf8') : '';
       return {
