@@ -25,6 +25,8 @@ export interface HarnessConfig {
   composeProject: string;
   /** Notification channels besides the file, comma separated, such as "windows" (WP-ADR-027). */
   notify: string | undefined;
+  /** The file that declares this machine's other channels: a chat, a phone, a program (WP-ADR-054). */
+  notifyFile: string | undefined;
 }
 
 export class ConfigError extends Error {
@@ -66,6 +68,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HarnessConfig 
     dataDir: path.resolve(get('HARNESS_DATA_DIR') as string),
     composeProject: get('HARNESS_COMPOSE_PROJECT') ?? 'harness',
     notify: get('HARNESS_NOTIFY'),
+    notifyFile: get('HARNESS_NOTIFY_FILE') ? path.resolve(get('HARNESS_NOTIFY_FILE') as string) : undefined,
   };
 }
 

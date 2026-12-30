@@ -11,7 +11,7 @@ import type { CodeHostProfile } from './codehost/types.ts';
 import { pendingEvents, polledProjects, pollProject, processEvent, recentEvents, type PollResult } from './intake.ts';
 import { createIntakeServer, DEFAULT_INTAKE_PORT } from './intake-server.ts';
 import { defaultEnvFileContent, envFilePath, loadConfig, REPO_ROOT, type HarnessConfig } from './config.ts';
-import { notifiersFor } from './notify.ts';
+import { describeChannel, notifiersFor, readChannels } from './notify.ts';
 import { listWorkers, requestStop, uncoveredRequirements, workerIds, workerState } from './workers.ts';
 import { detectCapabilities, effectiveCapabilities } from './capabilities.ts';
 import { migrate, requireCurrentSchema } from './db/migrate.ts';
@@ -122,7 +122,10 @@ Work
                              each logging to <data>/logs/<its id>-<date>.log (WP-ADR-026 and 035).
   worker stop [--id <id>]    Ask running workers, or only that one, to stop after their current item.
   worker status              Workers alive or stopped, what they are doing, and the notifications.
-  notify test                Send a test notification through HARNESS_NOTIFY (WP-ADR-027).
+  notify test                Send a test notification through every channel of this machine (WP-ADR-027).
+  notify channels            The channels of this machine and what each takes: the file, the ones of
+                             HARNESS_NOTIFY and the ones of the file HARNESS_NOTIFY_FILE names
+                             (webhook, command, windows; WP-ADR-054). Sends nothing, shows no address.
   status [<item id>]         Latest items, or the whole chain an item belongs to.
 
 Person
@@ -963,7 +966,7 @@ async function worker(config: HarnessConfig, args: string[]): Promise<number> {
       qa: { deploy: new ComposeDeployAdapter(), suites: { 'node-test': new NodeTestSuiteAdapter(), k0lmena: new K0lmenaSuiteAdapter(path.join(config.dataDir, 'suites', 'k0lmena')) } },
     };
     // Notifications are part of running unattended; the bounded modes stay quiet as before.
-    const notifiers = mode === 'forever' ? notifiersFor(config.notify, config.dataDir) : undefined;
+    const notifiers = mode === 'forever' ? notifiersFor(config.notify, config.dataDir, config.notifyFile) : undefined;
     log(`worker ${ctx.workerId} started (pid ${process.pid}, ${mode}${notifiers ? `, notifications: ${notifiers.map((n) => n.name).join(', ')}` : ''})`);
     // Only what this machine can really do; --capabilities may narrow it, never widen it (WP-ADR-040).
     const declared = list(option(args, '--capabilities'));
@@ -1058,8 +1061,19 @@ async function workerStatus(config: HarnessConfig, pool: Pool): Promise<number> 
   }
   const cursor = await pool.query<{ last_seq: string; updated_at: Date }>("SELECT last_seq, updated_at FROM notifier_cursor WHERE id = 'default'");
   const head = await pool.query<{ seq: string | null }>('SELECT max(seq) AS seq FROM events');
-  if (cursor.rows[0]) console.log(`Notifications: read up to event ${cursor.rows[0].last_seq} of ${head.rows[0]?.seq ?? 0} (channels: file${config.notify ? `, ${config.notify}` : ''}).`);
+  if (cursor.rows[0]) console.log(`Notifications: read up to event ${cursor.rows[0].last_seq} of ${head.rows[0]?.seq ?? 0} (channels: ${channelNames(config).join(', ')}).`);
   return 0;
+}
+
+/** The channels of this machine by name. A channels file that cannot be read is said, not hidden. */
+function channelNames(config: HarnessConfig): string[] {
+  const named = ['file', ...(config.notify ?? '').split(',').map((name) => name.trim().toLowerCase()).filter(Boolean)];
+  if (!config.notifyFile) return named;
+  try {
+    return [...named, ...readChannels(config.notifyFile).map((channel) => channel.name)];
+  } catch {
+    return [...named, 'the channels file cannot be read: run "notify channels"'];
+  }
 }
 
 /** serve: the HTTP API of the harness on the loopback interface, until Ctrl+C (WP-ADR-047). */
@@ -1198,8 +1212,23 @@ async function intakeProcess(pool: Pool, args: string[]): Promise<number> {
   return 0;
 }
 
+/** notify channels: what this machine would tell, and to whom. Sends nothing and shows no address. */
+function notifyChannels(config: HarnessConfig): number {
+  console.log(`file: ${path.join(config.dataDir, 'notifications.log').replace(/\\/g, '/')}; always on, and the record of what was sent`);
+  for (const name of (config.notify ?? '').split(',').map((entry) => entry.trim().toLowerCase()).filter(Boolean)) console.log(`${name}: from HARNESS_NOTIFY; takes every kind`);
+  if (!config.notifyFile) {
+    console.log('No channels file: set HARNESS_NOTIFY_FILE in the env file to reach a chat, a phone or a program of yours.');
+    return 0;
+  }
+  for (const channel of readChannels(config.notifyFile)) console.log(describeChannel(channel));
+  // Building them reads their secrets: a channel that cannot be built is known now, not at the first notification.
+  notifiersFor(config.notify, config.dataDir, config.notifyFile);
+  console.log('Every channel can be built. Send a test through all of them with: npm run harness -- notify test');
+  return 0;
+}
+
 async function notifyTest(config: HarnessConfig): Promise<number> {
-  const notifiers = notifiersFor(config.notify, config.dataDir);
+  const notifiers = notifiersFor(config.notify, config.dataDir, config.notifyFile);
   let failed = false;
   for (const notifier of notifiers) {
     try {
@@ -1335,6 +1364,7 @@ async function main(argv: string[]): Promise<number> {
       return worker(config, argv.slice(1));
     case 'notify':
       if (sub === 'test') return notifyTest(config);
+      if (sub === 'channels') return notifyChannels(config);
       break;
     case 'serve':
       return serve(config, argv.slice(1));

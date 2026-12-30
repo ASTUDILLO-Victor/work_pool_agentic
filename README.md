@@ -269,6 +269,7 @@ npm run harness -- worker start --count 3      # tres workers: <id>-1, <id>-2 y 
 npm run harness -- worker status               # vivo o detenido, item actual, procesados, avisos leídos
 npm run harness -- worker stop [--id <id>]     # todos, o solo ese, terminan el item en curso y se detienen
 npm run harness -- notify test                 # aviso de prueba por los canales configurados
+npm run harness -- notify channels             # qué canales hay y qué recibe cada uno; no envía nada
 ```
 
 **Varios workers (WP-ADR-035).** Toman items en paralelo de las mismas colas, y nunca el mismo item dos veces.
@@ -294,8 +295,47 @@ npm run harness -- notify test                 # aviso de prueba por los canales
   - un item termina en `INFRA_FAILURE` o `BLOCKED`;
   - un ambiente queda en cuarentena;
   - una persona retiene un ambiente más allá de su plazo.
-- **Canales:** `<datos>/notifications.log` siempre. `HARNESS_NOTIFY=windows` en `harness.env` suma el aviso del escritorio de Windows.
+- **Canales:** `<datos>/notifications.log` siempre. `HARNESS_NOTIFY=windows` en `harness.env` suma el aviso del escritorio de Windows. Los demás canales se declaran en un archivo (ver abajo).
 - **Arrancar con la sesión de Windows** (opcional, fuera del código): un acceso directo en `shell:startup` que ejecute `npm run harness -- worker start` desde esta carpeta.
+
+### Canales de aviso (WP-ADR-054)
+
+Una máquina sin escritorio a la vista, como un NAS, avisa por los canales que declare en un archivo propio. Sin ese archivo, ningún aviso sale de la máquina.
+
+```
+# en el env file
+HARNESS_NOTIFY_FILE=C:/ruta/a/canales.json
+HARNESS_SECRET_CHAT_WEBHOOK_URL_FILE=C:/ruta/a/direccion-del-chat.txt
+```
+
+```json
+{ "channels": [
+  { "name": "chat-del-equipo", "kind": "webhook", "urlSecret": "CHAT_WEBHOOK_URL", "format": "text", "kinds": ["inbox", "failure"], "projects": ["shop"] },
+  { "name": "guardia", "kind": "command", "command": "C:/tools/avisar.exe", "args": ["--urgente"], "kinds": ["quarantine"] },
+  { "name": "escritorio", "kind": "windows" }
+] }
+```
+
+| `kind` | Qué hace | Qué declara |
+|---|---|---|
+| `webhook` | Envía el aviso a una dirección: el webhook entrante de un chat, un servicio de avisos al teléfono, un programa propio | `urlSecret` y `format` |
+| `command` | Ejecuta un programa por cada aviso | `command` y `args` |
+| `windows` | El aviso del escritorio de Windows, con filtros | Nada más |
+
+- **`kinds`** elige qué avisos recibe el canal: `inbox` (algo espera una decisión), `failure` (un item que el Harness no puede resolver, o un plazo vencido) y `quarantine` (un ambiente en cuarentena). Sin esa clave, todos.
+- **`projects`** lo limita a los avisos de esos proyectos. Un aviso que no es de ningún proyecto, como una cuarentena, llega igual.
+- **La dirección de un webhook es una credencial:** quien la tiene puede escribir en ese canal. Por eso no va en el archivo, sino en el archivo de un secreto, y el archivo de canales solo lo nombra. No aparece en ningún log, error ni evento.
+- **Formatos de un webhook:**
+  - `json` (por omisión): el aviso completo, con título, texto, tipo, proyecto e item.
+  - `text`: `{ "text": ... }`, que es lo que aceptan los webhooks entrantes de los chats.
+  - `discord`: `{ "content": ... }`.
+  - `plain`: el texto solo, con el título en un encabezado; para servicios de avisos que reciben texto.
+- **Un programa recibe el aviso por variables de ambiente** (`HARNESS_NOTIFY_TITLE`, `_BODY`, `_KIND`, `_PROJECT`, `_ITEM`). Corre sin shell, así que nada del texto puede cambiar lo que se ejecuta, y no hereda las variables con nombre de secreto. En Windows, un `.cmd` se ejecuta con `"command": "cmd.exe", "args": ["/c", "C:/ruta/aviso.cmd"]`.
+- **Lo que sale va con los secretos de la máquina tachados,** solo por https, y sin seguir redirecciones.
+- **Si un canal falla,** el aviso queda en el archivo y sigue por los demás. El archivo es el registro: es el único que frena el avance cuando no se puede escribir.
+- **Un error en el archivo de canales se ve al arrancar el worker,** no en el primer aviso. `notify channels` lo revisa sin enviar nada, y `doctor` lo incluye.
+
+Lo que no hay: correo. Enviar correo pide un cliente SMTP, y el Harness no suma dependencias para eso; se resuelve con un canal `command` que llame al programa de correo de la máquina.
 
 ## Recuperación (WP-ADR-036)
 

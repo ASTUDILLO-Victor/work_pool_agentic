@@ -7,6 +7,7 @@ import path from 'node:path';
 import { envFilePath, loadConfig, readEnvFile, REQUIRED_KEYS } from './config.ts';
 import { pendingMigrations } from './db/migrate.ts';
 import { createPool, type Queryable } from './db/pool.ts';
+import { readChannels } from './notify.ts';
 import { npmrcSecretNames, npmrcTemplate, resolveSecrets } from './secrets.ts';
 import { locateOpenSpec, openSpecVersion } from './spec/openspec.ts';
 import { listWorkers, workerState } from './workers.ts';
@@ -148,6 +149,24 @@ export function checkRedmineKeyFile(file = envFilePath()): CheckResult {
   return { id: 'redmine-key', label: 'Redmine API key', state: 'OK', detail: `file present (${keyFile})` };
 }
 
+/**
+ * The channels this machine declares besides the file and the desktop (WP-ADR-054). Nothing is
+ * reported while no channels file is configured; nothing is sent, and no address is read into a message.
+ */
+export function checkNotifyChannels(file = envFilePath()): CheckResult[] {
+  const configured = process.env.HARNESS_NOTIFY_FILE ?? readEnvFile(file)?.HARNESS_NOTIFY_FILE;
+  if (!configured) return [];
+  const label = 'Notification channels';
+  try {
+    const channels = readChannels(configured);
+    const names = channels.filter((channel) => channel.kind === 'webhook').map((channel) => channel.urlSecret!);
+    resolveSecrets(names, { ...process.env, HARNESS_ENV_FILE: file });
+    return [{ id: 'notify-channels', label, state: 'OK', detail: channels.length > 0 ? channels.map((channel) => `${channel.name} (${channel.kind})`).join(', ') : 'the file declares none' }];
+  } catch (error) {
+    return [{ id: 'notify-channels', label, state: 'FALTA', detail: (error as Error).message.split('\n').join(' '), fix: `Fix it, or the path in ${file}. Then: npm run harness -- notify channels` }];
+  }
+}
+
 /** A worker is optional (items can be processed with --until-idle); running unattended needs one alive. */
 async function checkWorker(pool: Queryable): Promise<CheckResult> {
   const now = new Date();
@@ -248,6 +267,7 @@ export async function runDoctor(): Promise<{ results: CheckResult[]; resources: 
     checkNpmTokenFile(),
     ...checkNpmrc(),
     checkRedmineKeyFile(),
+    ...checkNotifyChannels(),
     ...(await checkDatabase()),
     checkDataDir(),
   ];
