@@ -5,7 +5,7 @@ import path from 'node:path';
 import { addWorktree, removeWorktree } from '../git.ts';
 import { checkEnvironment } from '../handlers/context.ts';
 import { runProcess } from '../process.ts';
-import { evidenceEnvironment, type FailedTest, type SuiteAdapter, type SuiteProfile, type SuiteResult, type SuiteRunOptions, type TestOutcome } from './adapters.ts';
+import { DEFAULT_SUITE_MINUTES, evidenceEnvironment, type FailedTest, type SuiteAdapter, type SuiteProfile, type SuiteResult, type SuiteRunOptions, type TestOutcome } from './adapters.ts';
 
 function decodeOnce(text: string): string {
   return text
@@ -60,7 +60,7 @@ export class NodeTestSuiteAdapter implements SuiteAdapter {
         process.execPath,
         ['--test', '--test-reporter=junit', `--test-reporter-destination=${junitPath}`, '--test-reporter=spec', '--test-reporter-destination=stdout'],
         // QA_ARTIFACTS_DIR and what to capture: a test that drives a browser leaves its screenshots and traces there (WP-ADR-057).
-        { cwd: workDir, timeoutMs: 15 * 60_000, env: { ...checkEnvironment(), ...options.env, ...evidenceEnvironment(options.evidence, options.artifactsDir), APP_URL: appUrl } },
+        { cwd: workDir, timeoutMs: (suite.timeoutMinutes ?? DEFAULT_SUITE_MINUTES['node-test']) * 60_000, env: { ...checkEnvironment(), ...options.env, ...evidenceEnvironment(options.evidence, options.artifactsDir), APP_URL: appUrl } },
       );
       const junitXml = fs.existsSync(junitPath) ? fs.readFileSync(junitPath, 'utf8') : '';
       return {

@@ -27,6 +27,33 @@ export interface HarnessConfig {
   notify: string | undefined;
   /** The file that declares this machine's other channels: a chat, a phone, a program (WP-ADR-054). */
   notifyFile: string | undefined;
+  /** How often a worker renews its leases, and how long one lasts without being renewed (section 6.3; WP-ADR-059). */
+  heartbeatSeconds: number;
+  leaseTtlSeconds: number;
+}
+
+/** The initial values of section 6.3: a heartbeat every 30 s, and a lease that expires 180 s after the last one. */
+export const DEFAULT_HEARTBEAT_SECONDS = 30;
+export const DEFAULT_LEASE_TTL_SECONDS = 180;
+/** A worker is taken for alive while it was seen within 90 s (workers.ts): its heartbeat cannot be slower than a third of that. */
+export const MAX_HEARTBEAT_SECONDS = 30;
+export const MIN_HEARTBEAT_SECONDS = 5;
+export const MAX_LEASE_TTL_SECONDS = 3600;
+
+/**
+ * The lease timing of a worker, from what the env file says. A lease must survive two missed
+ * heartbeats: a machine busy for a moment is not a dead worker.
+ */
+export function leaseTiming(heartbeat: string | undefined, ttl: string | undefined): { heartbeatSeconds: number; leaseTtlSeconds: number } {
+  const heartbeatSeconds = heartbeat === undefined ? DEFAULT_HEARTBEAT_SECONDS : Number(heartbeat);
+  if (!Number.isInteger(heartbeatSeconds) || heartbeatSeconds < MIN_HEARTBEAT_SECONDS || heartbeatSeconds > MAX_HEARTBEAT_SECONDS) {
+    throw new ConfigError(`HARNESS_HEARTBEAT_SECONDS is a whole number from ${MIN_HEARTBEAT_SECONDS} to ${MAX_HEARTBEAT_SECONDS}: ${heartbeat}`);
+  }
+  const leaseTtlSeconds = ttl === undefined ? Math.max(DEFAULT_LEASE_TTL_SECONDS, heartbeatSeconds * 3) : Number(ttl);
+  if (!Number.isInteger(leaseTtlSeconds) || leaseTtlSeconds < heartbeatSeconds * 3 || leaseTtlSeconds > MAX_LEASE_TTL_SECONDS) {
+    throw new ConfigError(`HARNESS_LEASE_TTL_SECONDS is a whole number from ${heartbeatSeconds * 3} (three heartbeats of ${heartbeatSeconds} s) to ${MAX_LEASE_TTL_SECONDS}: ${ttl}`);
+  }
+  return { heartbeatSeconds, leaseTtlSeconds };
 }
 
 export class ConfigError extends Error {
@@ -69,6 +96,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HarnessConfig 
     composeProject: get('HARNESS_COMPOSE_PROJECT') ?? 'harness',
     notify: get('HARNESS_NOTIFY'),
     notifyFile: get('HARNESS_NOTIFY_FILE') ? path.resolve(get('HARNESS_NOTIFY_FILE') as string) : undefined,
+    ...leaseTiming(get('HARNESS_HEARTBEAT_SECONDS'), get('HARNESS_LEASE_TTL_SECONDS')),
   };
 }
 

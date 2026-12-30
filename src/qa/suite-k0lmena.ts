@@ -9,7 +9,7 @@ import path from 'node:path';
 import { addWorktree, removeWorktree } from '../git.ts';
 import { checkEnvironment, resolveCommand } from '../handlers/context.ts';
 import { runProcess } from '../process.ts';
-import { DEFAULT_EVIDENCE, evidenceEnvironment, type EvidenceSettings, type FailedTest, type SuiteAdapter, type SuiteProfile, type SuiteResult, type SuiteRunOptions, type TestOutcome } from './adapters.ts';
+import { DEFAULT_EVIDENCE, DEFAULT_SUITE_MINUTES, evidenceEnvironment, type EvidenceSettings, type FailedTest, type SuiteAdapter, type SuiteProfile, type SuiteResult, type SuiteRunOptions, type TestOutcome } from './adapters.ts';
 
 export const DEFAULT_K0LMENA_DIR = 'herramientas/k0lmena';
 const MESSAGES = '.harness/cucumber-messages.ndjson';
@@ -246,7 +246,7 @@ export class K0lmenaSuiteAdapter implements SuiteAdapter {
   private readonly timeoutMs: number;
 
   /** `cacheDir` keeps one installation of the engine's dependencies per lockfile, platform and Node major version. */
-  constructor(cacheDir: string, timeoutMs = 20 * 60_000) {
+  constructor(cacheDir: string, timeoutMs = DEFAULT_SUITE_MINUTES.k0lmena * 60_000) {
     this.cacheDir = cacheDir;
     this.timeoutMs = timeoutMs;
   }
@@ -270,7 +270,8 @@ export class K0lmenaSuiteAdapter implements SuiteAdapter {
       const cli = path.join(link, ...CUCUMBER_BIN);
       const result = await runProcess(process.execPath, cucumberArguments(cli, suite), {
         cwd: engine,
-        timeoutMs: this.timeoutMs,
+        // What the project gives its scenarios; the adapter's own limit when it says nothing (WP-ADR-059).
+        timeoutMs: suite.timeoutMinutes !== undefined ? suite.timeoutMinutes * 60_000 : this.timeoutMs,
         env: k0lmenaEnvironment(engine, workDir, suite, appUrl, options.env, options),
       });
       const messagesPath = path.join(engine, MESSAGES);

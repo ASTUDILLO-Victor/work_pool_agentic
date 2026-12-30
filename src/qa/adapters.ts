@@ -142,13 +142,25 @@ export interface SuiteResult {
   setupError?: string;
 }
 
+/** How long the tests of a run may take before they are stopped, when its project does not say (WP-ADR-059). */
+export const DEFAULT_SUITE_MINUTES: Record<'node-test' | 'k0lmena', number> = { 'node-test': 15, k0lmena: 20 };
+export const MAX_SUITE_MINUTES = 600;
+
 /** A suite repository pinned at a commit: never its latest version. */
 export type SuiteProfile =
-  | { kind: 'node-test'; repo: string; ref: string }
+  | {
+      kind: 'node-test';
+      repo: string;
+      ref: string;
+      /** How long the tests may run before they are stopped. Default 15 minutes. */
+      timeoutMinutes?: number;
+    }
   | {
       kind: 'k0lmena';
       repo: string;
       ref: string;
+      /** How long the scenarios may run before they are stopped. Default 20 minutes. */
+      timeoutMinutes?: number;
       /** Where k0lmena lives in the suite repository. Default "herramientas/k0lmena", as `k0lmenia init` leaves it. */
       dir?: string;
       /** Cucumber profile of the suite's cucumber.js, such as "api" or "web". */

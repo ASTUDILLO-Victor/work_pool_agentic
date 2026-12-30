@@ -11,7 +11,7 @@ import { codeHostProfileProblems, type CodeHostProfile } from './codehost/types.
 import { knowledgeProfileProblems } from './knowledge/draft.ts';
 import type { KnowledgeProfile } from './knowledge/types.ts';
 import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand, TicketSettings } from './projects.ts';
-import { BROWSER_CHANNELS, evidenceProblems, smokeProblems, SUITE_BROWSERS, type Environment, type SuiteProfile } from './qa/adapters.ts';
+import { BROWSER_CHANNELS, evidenceProblems, MAX_SUITE_MINUTES, smokeProblems, SUITE_BROWSERS, type Environment, type SuiteProfile } from './qa/adapters.ts';
 import { testDataProblems } from './qa/test-data.ts';
 import { RISKS, type Check } from './queue.ts';
 import { queueSettingsProblems, type QueueSettings } from './queue-classes.ts';
@@ -198,6 +198,7 @@ export function profileProblems(raw: unknown): string[] {
       else if (suite.kind === 'k0lmena' && !isText(suite.profile)) problems.push('qa.suite.profile is required for a k0lmena suite');
       else if (suite.retries !== undefined && (suite.kind !== 'k0lmena' || !Number.isInteger(suite.retries) || (suite.retries as number) < 0 || (suite.retries as number) > 5)) problems.push('qa.suite.retries is a whole number from 0 to 5, for a k0lmena suite: how many times a failed scenario runs again');
       else {
+        if (suite.timeoutMinutes !== undefined && !(typeof suite.timeoutMinutes === 'number' && Number.isFinite(suite.timeoutMinutes) && suite.timeoutMinutes > 0 && suite.timeoutMinutes <= MAX_SUITE_MINUTES)) problems.push(`qa.suite.timeoutMinutes is a number of minutes, up to ${MAX_SUITE_MINUTES}: how long the tests may run before they are stopped`);
         if (suite.browser !== undefined && !(SUITE_BROWSERS as readonly unknown[]).includes(suite.browser)) problems.push(`qa.suite.browser is one of ${SUITE_BROWSERS.join(', ')}`);
         if (suite.channel !== undefined && !(BROWSER_CHANNELS as readonly unknown[]).includes(suite.channel)) problems.push(`qa.suite.channel is ${BROWSER_CHANNELS.join(' or ')}: the browser installed on the worker to use instead of the one the engine downloads`);
         if (suite.channel !== undefined && suite.browser !== undefined && suite.browser !== 'chromium') problems.push('qa.suite.channel only applies to chromium: Chrome and Edge are Chromium browsers');
@@ -213,6 +214,9 @@ export function profileProblems(raw: unknown): string[] {
         const manual = environment.manual;
         if (manual !== undefined) {
           if (!isObject(manual) || !isTextList(manual.steps) || manual.steps.length === 0) problems.push('qa.environment.manual.steps is the runbook the operator follows, one step per entry');
+          // How long a person's lease lasts is the project's to say (section 6.3): 24 hours to claim, 120 minutes to deploy.
+          if (isObject(manual) && manual.requestHours !== undefined && !isPositive(manual.requestHours)) problems.push('qa.environment.manual.requestHours is a positive number: the hours a deployment request waits to be claimed');
+          if (isObject(manual) && manual.deployMinutes !== undefined && !isPositive(manual.deployMinutes)) problems.push('qa.environment.manual.deployMinutes is a positive number: the minutes a claim holds the environment before it is flagged overdue');
           if (!isText(environment.url)) problems.push('qa.environment.url is required when a person deploys the environment');
         } else {
           if (!isText(environment.composeFile)) problems.push('qa.environment.composeFile is required when the harness deploys the environment (or declare manual.steps)');

@@ -1132,15 +1132,16 @@ async function worker(config: HarnessConfig, args: string[]): Promise<number> {
       workerId: workerIdOf(args),
       dataDir: config.dataDir,
       model: 'opus',
-      ttlSeconds: 180,
-      heartbeatMs: 30_000,
+      // The values of section 6.3 unless the env file of this machine says otherwise (WP-ADR-059).
+      ttlSeconds: config.leaseTtlSeconds,
+      heartbeatMs: config.heartbeatSeconds * 1000,
       now: () => new Date(),
       log,
       qa: { deploy: new ComposeDeployAdapter(), suites: { 'node-test': new NodeTestSuiteAdapter(), k0lmena: new K0lmenaSuiteAdapter(path.join(config.dataDir, 'suites', 'k0lmena')) } },
     };
     // Notifications are part of running unattended; the bounded modes stay quiet as before.
     const notifiers = mode === 'forever' ? notifiersFor(config.notify, config.dataDir, config.notifyFile) : undefined;
-    log(`worker ${ctx.workerId} started (pid ${process.pid}, ${mode}${notifiers ? `, notifications: ${notifiers.map((n) => n.name).join(', ')}` : ''})`);
+    log(`worker ${ctx.workerId} started (pid ${process.pid}, ${mode}${notifiers ? `, notifications: ${notifiers.map((n) => n.name).join(', ')}` : ''}; heartbeat every ${config.heartbeatSeconds} s, leases expire after ${config.leaseTtlSeconds} s without one)`);
     // Only what this machine can really do; --capabilities may narrow it, never widen it (WP-ADR-040).
     const declared = list(option(args, '--capabilities'));
     const detect = () => {

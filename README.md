@@ -530,6 +530,25 @@ npm run harness -- resource port <ambiente> <puerto>           # mueve un ambien
   - El piloto usa el 45080 e `inventario` el 45103. Antes usaban el 58080 y el 58103.
   - Un ambiente registrado antes del cambio conserva su puerto viejo hasta que se lo mueve con este comando.
 
+## Tiempos que se pueden ajustar (WP-ADR-059)
+
+| Qué | Dónde | Por defecto |
+|---|---|---|
+| Cada cuánto un worker renueva sus leases | `HARNESS_HEARTBEAT_SECONDS` en `harness.env`, de 5 a 30 | 30 s |
+| Cuánto dura un lease de worker sin renovarse | `HARNESS_LEASE_TTL_SECONDS` en `harness.env`, desde tres latidos hasta 3600 | 180 s |
+| Cuánto espera un pedido de despliegue a que alguien lo reclame | `qa.environment.manual.requestHours` en el perfil | 24 horas |
+| Cuánto reserva el ambiente un reclamo antes de quedar atrasado | `qa.environment.manual.deployMinutes` en el perfil | 120 minutos |
+| Cuánto pueden tardar las pruebas de una corrida | `qa.suite.timeoutMinutes` en el perfil, hasta 600 | 15 minutos con `node:test`, 20 con k0lmena |
+| Cuánto puede tardar un despliegue del Harness | `qa.environment.deployTimeoutMinutes` en el perfil | 10 minutos |
+| Cuánto puede tardar cada agente | `timeoutMinutes` de `dev`, `review`, `spec` y `qa.lead` en el perfil | Lo que diga el perfil |
+
+Los dos primeros son de la máquina, no de un proyecto: los leen todos los workers que arrancan en ella, y cada uno los escribe en su registro al arrancar.
+
+- **Un lease de worker vence por falta de latido.** Tiene que sobrevivir a dos latidos perdidos: una máquina ocupada un momento no es un worker muerto. Por eso el vencimiento no puede ser menor que tres latidos.
+- **El latido no puede pasar de 30 s:** un worker se da por vivo mientras se lo vio en los últimos 90 s.
+- **El lease de una persona no vence solo.** Pasado su plazo queda marcado como atrasado y llega un aviso.
+- **Las pruebas que pasan de su tiempo se cortan,** y esa corrida no puede dar `PASSED`.
+
 ## Bugs de producto en el gestor de incidencias (WP-ADR-031, 042 y 051)
 
 ```
