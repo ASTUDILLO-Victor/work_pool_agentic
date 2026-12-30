@@ -16,6 +16,7 @@ import { requireProject, type Project, type QaProfile } from '../projects.ts';
 import { levelAtLeast, minimumLevelFor, type DeployResult, type Environment, type SuiteAdapter, type SuiteResult, type Verification, type VerificationLevel } from '../qa/adapters.ts';
 import { candidateDeploymentOf, candidateRequestOf, DEFAULT_REQUEST_HOURS, holdForRestore, prepareDeployment, probeDeployment } from '../qa/deploy-manual.ts';
 import { recordEvidence, writeEvidence } from '../qa/evidence.ts';
+import { expectedFailures, NO_KNOWN_FAILURES, withoutExcused, type KnownFailures } from '../qa/known-failures.ts';
 import { isReady } from '../qa/probe.ts';
 import { getResource, setResourceStatus, type Resource, type ResourceStatus } from '../qa/resources.ts';
 import { openTestData, type TestDataSession } from '../qa/test-data.ts';
@@ -44,14 +45,35 @@ async function recordDeployment(db: Queryable, actor: Actor, row: { workItemId: 
 async function recordTestRun(db: Queryable, actor: Actor, workItemId: string, suiteName: string, suiteRef: string, result: SuiteResult, startedAt: Date, finishedAt: Date): Promise<void> {
   const blocked = result.blocked ?? [];
   const flaky = result.flaky ?? [];
+  // By name, so the same unstable test can be counted across runs (QA.txt 13.1, flaky_test_rate).
+  const flakyTests = (result.tests ?? []).filter((test) => test.flaky).map((test) => test.name);
   await tx(db, async (client) => {
     await client.query(
       `INSERT INTO qa_test_runs (work_item_id, suite, suite_ref, exit_code, total, passed, failed, skipped, started_at, finished_at, details)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-      [workItemId, suiteName, suiteRef, result.exitCode, result.total, result.passed, result.failed, result.skipped, startedAt, finishedAt, { failures: result.failures, blocked, flaky, setupError: result.setupError ?? null }],
+      [workItemId, suiteName, suiteRef, result.exitCode, result.total, result.passed, result.failed, result.skipped, startedAt, finishedAt, { failures: result.failures, blocked, flaky, flaky_tests: flakyTests, setupError: result.setupError ?? null }],
     );
     emit(client, { type: 'qa.suite_ran', actor, occurredAt: finishedAt, workItemId, payload: { suite: suiteName, ref: suiteRef, total: result.total, passed: result.passed, failed: result.failed, skipped: result.skipped, blocked: blocked.length, flaky: flaky.length } });
   });
+}
+
+/**
+ * The failures of the run an open ticket explains (section 7.4, WP-ADR-056), asked of the tracker once
+ * the tests ran. What is excused is written down, with its ticket: a failure never just disappears.
+ */
+async function knownOf(run: QaRun, suite: SuiteResult | null, leases: Lease[]): Promise<KnownFailures> {
+  if (!suite || suite.failures.length === 0) return NO_KNOWN_FAILURES;
+  const known = await withHeartbeat(run.ctx, leases, () => expectedFailures(run.ctx.db, run.project, suite, run.ctx.trackers));
+  if (known.excused.length === 0 && known.notes.length === 0) return known;
+  await tx(run.ctx.db, async (client) => {
+    await client.query(
+      'UPDATE qa_test_runs SET details = details || $2::jsonb WHERE id = (SELECT max(id) FROM qa_test_runs WHERE work_item_id = $1)',
+      [run.item.id, JSON.stringify({ excused: known.excused })],
+    );
+    emit(client, { type: 'qa.failures_excused', actor: run.actor, occurredAt: run.ctx.now(), projectId: run.item.projectId, workItemId: run.item.id, payload: { excused: known.excused, notes: known.notes } });
+  });
+  run.ctx.log(`${run.item.id}: ${known.excused.length} expected failure(s)${known.notes.length > 0 ? `; ${known.notes.join('; ')}` : ''}`);
+  return known;
 }
 
 const NOT_DEPLOYED: Verification = { ready: false, level: 'UNVERIFIED', reportedCommit: null, version: null };
@@ -168,10 +190,15 @@ function reportToCodeHost(run: QaRun, judgement: DevJudgement, counts: string, l
  * Who acts on the verdict: the person for a pass or anything a rework cannot fix, a rework for a
  * product failure. With the Lead's classification, the contract holds only the product failures.
  */
-async function followUpOf(run: QaRun, judgement: DevJudgement, counts: string, manifestSha256: string, environmentNote: string, lead: LeadResult | null, suite: SuiteResult | null): Promise<WorkItemEnvelope> {
+async function followUpOf(run: QaRun, judgement: DevJudgement, counts: string, manifestSha256: string, environmentNote: string, lead: LeadResult | null, suite: SuiteResult | null, known: KnownFailures = NO_KNOWN_FAILURES): Promise<WorkItemEnvelope> {
   const { item, subject } = run;
   const now = run.ctx.now();
-  const notes = lead?.notes ?? [];
+  const notes = [
+    ...(lead?.notes ?? []),
+    // In a failed run the reasons name only what counts: the developer is told what was left out, and why.
+    ...(judgement.verdict === 'FAILED' ? known.excused.map((entry) => `Not part of this rework: QA test "${entry.test}" is an expected failure (open ticket ${entry.issue})`) : []),
+    ...known.notes,
+  ];
   const override = suiteOverrideOf(item);
   if (override) {
     // QA on a proposed suite never sets anything else in motion: the person decides on the suite first.
@@ -223,13 +250,17 @@ async function classify(run: QaRun, judgement: DevJudgement, suite: SuiteResult 
 const classificationFile = (lead: LeadResult | null) =>
   lead ? [{ name: 'classification.json', kind: 'classification', content: JSON.stringify({ leadRun: lead.runId, verdict: lead.judgement.verdict, ...lead.classification }, null, 2) }] : [];
 
-/** verdict.json: the verdict, and the one the code computed before the Lead's classification when they differ. */
-const verdictRecord = (run: QaRun, judgement: DevJudgement, computed: DevJudgement, healthyAfter: boolean | null) => ({
+/** verdict.json: the verdict, the one the code computed before the Lead's classification when they differ, and the failures an open ticket explains. */
+const verdictRecord = (run: QaRun, judgement: DevJudgement, computed: DevJudgement, healthyAfter: boolean | null, known: KnownFailures) => ({
   ...judgement,
   ...(judgement.verdict !== computed.verdict ? { beforeClassification: computed.verdict } : {}),
+  ...(known.excused.length > 0 ? { expectedFailures: known.excused } : {}),
+  ...(known.notes.length > 0 ? { knownFailureNotes: known.notes } : {}),
   suiteRef: run.qa.suite.ref,
   healthyAfter,
 });
+
+const knownDetails = (known: KnownFailures) => (known.excused.length > 0 ? { expected_failures: known.excused } : {});
 
 const classificationDetails = (lead: LeadResult | null) =>
   lead ? { lead_run: lead.runId, classification: lead.classification.failures.map((f) => ({ test: f.test, cause: f.cause, classified: f.classified })) } : {};
@@ -381,8 +412,11 @@ async function composeQa(run: QaRun): Promise<void> {
     throw error;
   }
 
-  const computed = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter, dataError });
-  const finalSuite = suite as SuiteResult | null;
+  const ranSuite = suite as SuiteResult | null;
+  const known = await knownOf(run, ranSuite, leases);
+  const computed = deriveQaVerdict({ deployOk: deploy.ok, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter, dataError, excused: known.excused });
+  // From here on the run is read without its expected failures: the Lead, the rework and the ticket see what counts.
+  const finalSuite = ranSuite ? withoutExcused(ranSuite, known.excused) : null;
   const session = data as TestDataSession | null;
   // Data nobody showed to be removed keeps the environment out of use, whatever the verdict (QA.txt section 6).
   const dirty = session?.dirty === true;
@@ -425,7 +459,7 @@ async function composeQa(run: QaRun): Promise<void> {
   const classified = lead?.judgement ?? computed;
   const writing = ctx.now();
   const ci = await ciEvidence(ctx, run.project, item, subject.commit);
-  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, finalSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter), lead, ci, session);
+  const evidence = writeQaEvidence(run, { commit: subject.commit, adapter: deployAdapter.name, ...deploy }, verification, ranSuite, { name: 'container-logs.txt', kind: 'logs', content: logs }, verdictRecord(run, classified, computed, healthyAfter, known), lead, ci, session);
   await recordEvidence(ctx.db, item.id, evidence, ctx.now(), actor);
   await recordSeconds(ctx.db, item, 'evidence_collection', (collectingMs + ctx.now().getTime() - writing.getTime()) / 1000, ctx.now()).catch(() => undefined);
 
@@ -437,13 +471,13 @@ async function composeQa(run: QaRun): Promise<void> {
 
   const counts = countsOf(finalSuite);
   const environmentNote = !restored ? ' The environment is QUARANTINED.' : dirty ? ' The environment is QUARANTINED: the test data of the run was not verified as removed.' : '';
-  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, environmentNote, lead, finalSuite);
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, environmentNote, lead, finalSuite, known);
   const tickets = await ticketDrafts(run, judgement, lead, verification.level, evidence.manifestSha256, finalSuite);
   await tx(ctx.db, async (client) => {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
       verdict: judgement.verdict,
-      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored, next: `${followUp.type}:${followUp.id}`, ...testDataDetails(session), ...classificationDetails(lead), ...tickets.details },
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored, next: `${followUp.type}:${followUp.id}`, ...testDataDetails(session), ...knownDetails(known), ...classificationDetails(lead), ...tickets.details },
     }, ctx.now(), actor);
     await submit(client, followUp, ctx.now(), actor);
     for (const draft of tickets.envelopes) await submit(client, draft, ctx.now(), actor);
@@ -500,8 +534,10 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     throw error;
   }
 
-  const computed = deriveQaVerdict({ deployOk, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter, dataError });
-  const finalSuite = suite as SuiteResult | null;
+  const ranSuite = suite as SuiteResult | null;
+  const known = await knownOf(run, ranSuite, [lease, resourceLease]);
+  const computed = deriveQaVerdict({ deployOk, ready: verification.ready, level: verification.level, minimumLevel: minimum, suite, healthyAfter, dataError, excused: known.excused });
+  const finalSuite = ranSuite ? withoutExcused(ranSuite, known.excused) : null;
   const session = data as TestDataSession | null;
   const dirty = session?.dirty === true;
   const operatorLog = typeof recorded.details.log_file === 'string' ? readText(recorded.details.log_file) : 'The operator attached no deployment log.';
@@ -514,9 +550,9 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     run,
     { commit: subject.commit, adapter: 'manual', ...recorded.details },
     verification,
-    finalSuite,
+    ranSuite,
     { name: 'operator-log.txt', kind: 'logs', content: operatorLog },
-    verdictRecord(run, judgement, computed, healthyAfter),
+    verdictRecord(run, judgement, computed, healthyAfter, known),
     lead,
     ci,
     session,
@@ -532,7 +568,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
   const counts = countsOf(finalSuite);
   const environmentNote = dirty ? ' The environment is QUARANTINED: the test data of the run was not verified as removed.' : restore ? ` The environment waits for its restore (${restore.id}).` : '';
   // The verdict does not wait for the restore: a rework needs no environment, only the person's restore does.
-  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, environmentNote, lead, finalSuite);
+  const followUp = await followUpOf(run, judgement, counts, evidence.manifestSha256, environmentNote, lead, finalSuite, known);
   const tickets = await ticketDrafts(run, judgement, lead, verification.level, evidence.manifestSha256, finalSuite);
   await tx(ctx.db, async (client) => {
     if (dirty) {
@@ -552,7 +588,7 @@ async function testManualDeployment(run: QaRun): Promise<void> {
     await completeItem(client, item.id, lease.fencingToken, {
       status: judgement.status,
       verdict: judgement.verdict,
-      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: dirty ? false : restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}`, ...testDataDetails(session), ...classificationDetails(lead), ...tickets.details },
+      details: { reasons: judgement.reasons, commit: subject.commit, level: verification.level, tests: counts, evidence: evidence.manifestPath, restored: dirty ? false : restore ? `requested ${restore.id}` : true, next: `${followUp.type}:${followUp.id}`, ...testDataDetails(session), ...knownDetails(known), ...classificationDetails(lead), ...tickets.details },
     }, now, actor);
     await submit(client, followUp, now, actor);
     for (const draft of tickets.envelopes) await submit(client, draft, now, actor);

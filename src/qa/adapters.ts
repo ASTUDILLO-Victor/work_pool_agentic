@@ -102,6 +102,23 @@ export interface SuiteReport {
   content: string;
 }
 
+/** Everything wrong with the smoke marks of a QA profile (WP-ADR-056). */
+export function smokeProblems(value: unknown): string[] {
+  return Array.isArray(value) && value.length > 0 && value.every((mark) => typeof mark === 'string' && mark.trim() !== '')
+    ? []
+    : ['qa.smoke is a list of texts: a test is a smoke test when its name contains one of them, or one of its tags is one of them'];
+}
+
+/** How one test of a run ended, by its last attempt. */
+export interface TestOutcome {
+  name: string;
+  outcome: 'passed' | 'failed' | 'blocked' | 'skipped';
+  /** It passed only on a retry. */
+  flaky?: boolean;
+  /** The tags of the scenario, where the runner has them (Cucumber). */
+  tags?: string[];
+}
+
 export interface SuiteResult {
   exitCode: number | null;
   total: number;
@@ -109,6 +126,8 @@ export interface SuiteResult {
   failed: number;
   skipped: number;
   failures: FailedTest[];
+  /** Every test of the run, where the runner reports them one by one: what tells the smoke tests apart (WP-ADR-056). */
+  tests?: TestOutcome[];
   /** Tests that could not run as written (undefined, ambiguous or pending steps): a defect of the suite, not of the product. */
   blocked?: FailedTest[];
   /** Tests that passed only on a retry (WORK-POOL-AGENT.md section 7.4). */
@@ -135,6 +154,11 @@ export type SuiteProfile =
       tags?: string;
       /** Browser of the web profile. Default "chromium": an empty value would run three. */
       browser?: string;
+      /**
+       * How many times a failed scenario runs again. One that then passes is flaky, and caps the verdict
+       * at PASSED_WITH_WARNINGS (section 7.4). Default: what the suite's own cucumber.js says.
+       */
+      retries?: number;
     };
 
 export type SuiteKind = SuiteProfile['kind'];

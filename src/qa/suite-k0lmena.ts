@@ -9,7 +9,7 @@ import path from 'node:path';
 import { addWorktree, removeWorktree } from '../git.ts';
 import { checkEnvironment, resolveCommand } from '../handlers/context.ts';
 import { runProcess } from '../process.ts';
-import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult, SuiteRunOptions } from './adapters.ts';
+import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult, SuiteRunOptions, TestOutcome } from './adapters.ts';
 
 export const DEFAULT_K0LMENA_DIR = 'herramientas/k0lmena';
 const MESSAGES = '.harness/cucumber-messages.ndjson';
@@ -53,7 +53,7 @@ function describe(step: string, result: StepResult | undefined, status: string):
   return `${step}: ${lines.join(' ').replace(/^Error: /, '').slice(0, 500)}`;
 }
 
-export type CucumberCounts = Pick<SuiteResult, 'total' | 'passed' | 'failed' | 'skipped' | 'failures' | 'blocked' | 'flaky'>;
+export type CucumberCounts = Pick<SuiteResult, 'total' | 'passed' | 'failed' | 'skipped' | 'failures' | 'blocked' | 'flaky' | 'tests'>;
 
 /**
  * Reads a Cucumber message stream (NDJSON). Each scenario counts once, by its last attempt; one that
@@ -61,7 +61,7 @@ export type CucumberCounts = Pick<SuiteResult, 'total' | 'passed' | 'failed' | '
  * the suite cannot check it as written, which says nothing about the product.
  */
 export function parseCucumberMessages(ndjson: string): CucumberCounts {
-  const pickles = new Map<string, { name: string; steps: Map<string, string> }>();
+  const pickles = new Map<string, { name: string; steps: Map<string, string>; tags: string[] }>();
   const testSteps = new Map<string, string>();
   const testCasePickle = new Map<string, string>();
   const attempts = new Map<string, Attempt>();
@@ -76,7 +76,8 @@ export function parseCucumberMessages(ndjson: string): CucumberCounts {
     }
     if (message.pickle) {
       const steps = new Map<string, string>((message.pickle.steps ?? []).map((step: { id: string; text: string }) => [step.id, step.text]));
-      pickles.set(message.pickle.id, { name: message.pickle.name, steps });
+      const tags = (message.pickle.tags ?? []).map((tag: { name: string }) => tag.name).filter((name: unknown): name is string => typeof name === 'string');
+      pickles.set(message.pickle.id, { name: message.pickle.name, steps, tags });
     } else if (message.testCase) {
       const { id, pickleId } = message.testCase;
       testCasePickle.set(id, pickleId);
@@ -120,22 +121,37 @@ export function parseCucumberMessages(ndjson: string): CucumberCounts {
   const failures: FailedTest[] = [];
   const blocked: FailedTest[] = [];
   const flaky: string[] = [];
+  const tests: TestOutcome[] = [];
   let skipped = 0;
   for (const [testCaseId, caseAttempts] of byCase) {
     const name = label(testCaseId);
+    const tags = pickles.get(testCasePickle.get(testCaseId) ?? '')?.tags ?? [];
+    const ended = (outcome: TestOutcome['outcome'], retried = false): void => {
+      tests.push({ name, outcome, ...(retried ? { flaky: true } : {}), ...(tags.length > 0 ? { tags } : {}) });
+    };
     caseAttempts.sort((a, b) => a.attempt - b.attempt);
     const last = caseAttempts[caseAttempts.length - 1]!;
-    if (!last.finished) failures.push({ name, message: 'the scenario did not finish' });
-    else if (last.status === 'PASSED') {
+    if (!last.finished) {
+      failures.push({ name, message: 'the scenario did not finish' });
+      ended('failed');
+    } else if (last.status === 'PASSED') {
       const failedBefore = caseAttempts.slice(0, -1).find((attempt) => attempt.status !== 'PASSED');
       if (failedBefore) flaky.push(`${name} (attempt ${failedBefore.attempt + 1} failed at ${describe(failedBefore.step ?? 'a step', failedBefore.result, failedBefore.status)})`);
-    } else if (last.status === 'SKIPPED') skipped++;
-    else if (BLOCKING.has(last.status)) blocked.push({ name, message: describe(last.step ?? 'a step', last.result, last.status) });
-    else failures.push({ name, message: describe(last.step ?? 'a step', last.result, last.status) });
+      ended('passed', Boolean(failedBefore));
+    } else if (last.status === 'SKIPPED') {
+      skipped++;
+      ended('skipped');
+    } else if (BLOCKING.has(last.status)) {
+      blocked.push({ name, message: describe(last.step ?? 'a step', last.result, last.status) });
+      ended('blocked');
+    } else {
+      failures.push({ name, message: describe(last.step ?? 'a step', last.result, last.status) });
+      ended('failed');
+    }
   }
 
   const total = byCase.size;
-  return { total, passed: total - failures.length - blocked.length - skipped, failed: failures.length, skipped, failures, blocked, flaky };
+  return { total, passed: total - failures.length - blocked.length - skipped, failed: failures.length, skipped, failures, blocked, flaky, tests };
 }
 
 /** Every variable the pinned engine reads, found in its own source (node_modules aside). */
@@ -181,6 +197,15 @@ export function k0lmenaEnvironment(engine: string, repoRoot: string, suite: Extr
   };
 }
 
+/**
+ * What the Cucumber CLI of the suite is run with. The message stream is added to whatever the profile
+ * formats; a number of retries given by the QA profile replaces the one of the suite's own cucumber.js,
+ * since a value on the command line wins over a profile.
+ */
+export function cucumberArguments(cli: string, suite: Extract<SuiteProfile, { kind: 'k0lmena' }>): string[] {
+  return [cli, '--profile', suite.profile, '--format', `message:${MESSAGES}`, ...(suite.retries !== undefined ? ['--retry', String(suite.retries)] : [])];
+}
+
 const tail = (text: string, lines = 15) => text.trim().split(/\r?\n/).slice(-lines).join('\n');
 
 export class K0lmenaSuiteAdapter implements SuiteAdapter {
@@ -209,7 +234,7 @@ export class K0lmenaSuiteAdapter implements SuiteAdapter {
       fs.symlinkSync(installed.modules, link, 'junction');
       fs.mkdirSync(path.join(engine, path.dirname(MESSAGES)), { recursive: true });
       const cli = path.join(link, ...CUCUMBER_BIN);
-      const result = await runProcess(process.execPath, [cli, '--profile', suite.profile, '--format', `message:${MESSAGES}`], {
+      const result = await runProcess(process.execPath, cucumberArguments(cli, suite), {
         cwd: engine,
         timeoutMs: this.timeoutMs,
         env: k0lmenaEnvironment(engine, workDir, suite, appUrl, options.env),

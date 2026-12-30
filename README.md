@@ -73,6 +73,57 @@ A veces un QA queda `BLOCKED` solo por la suite o por sus datos. Pasa cuando el 
 
 Corrida real con Opus en demo-app: el objetivo pedía guiones bajos en lugar de guiones y la suite seguía esperando guiones. El agente cambió solo esas tres expectativas, QA pasó 7 de 7 con la suite propuesta, y entre el Lead y el agente costó 0,38 USD.
 
+## Fallos esperados y pruebas inestables (WP-ADR-056)
+
+**Fallo esperado.** Una prueba que falla por un bug que el equipo ya registró no dice nada nuevo del cambio que se está probando. Mientras su ticket siga abierto, el Harness no la cuenta contra el cambio.
+
+Tienen que cumplirse tres cosas, y el Harness comprueba cada una:
+
+1. **La prueba tiene un ticket.** Lo tiene cuando el Harness creó o encontró el ticket al aprobarse un borrador (WP-ADR-031), o cuando una persona la enlazó con `ticket link`.
+2. **El gestor dice, en ese momento, que el ticket está abierto.** Un ticket cerrado significa que el bug se corrigió: la prueba tiene que volver a pasar, y si falla, falla el cambio. Si el gestor no responde o ya no tiene el ticket, la falla cuenta.
+3. **El smoke de la corrida pasó.** Así se distingue el bug conocido de una aplicación caída.
+   - Si el perfil marca sus pruebas de smoke con `qa.smoke`, tiene que haber corrido al menos una y tienen que haber pasado todas. Una prueba de smoke nunca se excusa.
+   - Si no las marca, el smoke es el resto de la corrida: tiene que haber pasado al menos otra prueba.
+
+```json
+"qa": { "smoke": ["@smoke", "Smoke:"] }
+```
+
+Una prueba es de smoke si su nombre contiene uno de esos textos o si una de sus etiquetas es uno de ellos. Las etiquetas las informa k0lmena.
+
+| Situación | Veredicto |
+|---|---|
+| Solo fallaron pruebas con ticket abierto, y el smoke pasó | `PASSED_WITH_WARNINGS`. Cada motivo nombra la prueba y su ticket, y decide la persona |
+| Además falló otra prueba | `FAILED` por la otra. La esperada queda fuera de los motivos, del contrato del retrabajo y de lo que clasifica el QA Lead |
+| El ticket está cerrado, el gestor no responde o el smoke no pasó | La falla cuenta como cualquier otra, y la nota dice por qué |
+| La suite no terminó | `FAILED`: una corrida cortada nunca se explica con un fallo esperado |
+
+Un fallo excusado no desaparece. Queda en la corrida como la suite lo informó, en `verdict.json`, en el evento `qa.failures_excused` y en el resultado del item.
+
+```
+npm run harness -- ticket link <proyecto> --test "<nombre de la prueba>" --issue <id> [--note "..."]
+npm run harness -- ticket unlink <proyecto> --test "<nombre de la prueba>" --note "<por qué>"
+npm run harness -- ticket known <proyecto>     # las pruebas con ticket y qué dice el gestor de cada uno ahora
+```
+
+`ticket link` pregunta primero al gestor: no enlaza un ticket que no existe ni uno cerrado. Enlazar y desenlazar son acciones de una persona y quedan registradas a su nombre.
+
+**Prueba inestable.** Una prueba que pasa recién en un reintento es inestable: el veredicto no pasa de `PASSED_WITH_WARNINGS` y la evidencia conserva todos los intentos. Con k0lmena, los reintentos se fijan en el perfil:
+
+```json
+"qa": { "suite": { "kind": "k0lmena", "repo": "...", "ref": "HEAD", "profile": "api", "retries": 1 } }
+```
+
+`retries` (de 0 a 5) reemplaza el valor del `cucumber.js` de la suite. Sin él, vale lo que diga la suite. `node:test` no reintenta, así que con esa suite no se detectan pruebas inestables.
+
+**Tasas de QA** (`QA.txt` §13.1):
+
+```
+npm run harness -- qa stats [--project <id>] [--days 30]
+```
+
+Muestra, por proyecto, las corridas, las pruebas ejecutadas, la tasa de fallos, la tasa de pruebas inestables, los fallos excusados y los retrabajos por item de QA, con la lista de las pruebas más inestables y de las excusadas. Los mismos números están en la vista Actividad de la pantalla y en `GET /api/v1/qa-stats`.
+
 ## Requisitos
 
 - Node 22.18 o superior (se usa 24). Ejecuta TypeScript directamente, sin compilar.
@@ -843,6 +894,7 @@ Lo mismo que hace la línea de comandos, en JSON, para la pantalla y para lo que
 | `GET /api/v1/approvals/<id>/diff` | El diff del cambio que se pide aprobar, y si la rama se movió desde entonces |
 | `GET /api/v1/approvals/<id>/draft` | El borrador del ticket, o de la entrada de la base de conocimiento, como se lee ahora, y si cambió desde que se propuso |
 | `GET /api/v1/timings` | Cuánto tarda cada etapa, por proyecto y tipo de item. Filtros: `project`, `class` y `days` (30 si no se indica) |
+| `GET /api/v1/qa-stats` | Las tasas de QA por proyecto: fallos, pruebas inestables, fallos excusados y retrabajos. Filtros: `project` y `days` (30 si no se indica) |
 
 Las acciones son `POST` con cuerpo JSON, y siguen las mismas reglas que sus comandos:
 
@@ -1002,6 +1054,8 @@ src/intake.ts, src/intake-server.ts  merge requests que arrancan su QA solos: we
 src/spec/                        OpenSpec CLI, lectura de tareas y escenarios, verificación del plan
 src/qa/                          adaptadores de despliegue (Compose y manual) y de suite (node:test y k0lmena), recursos, evidencia
 src/qa/test-data.ts              espacio de datos de cada corrida: comandos del proyecto para prepararlo, borrarlo y verificarlo (WP-ADR-055)
+src/qa/known-failures.ts         fallos esperados: ticket abierto en el gestor y smoke de la corrida (WP-ADR-056)
+src/qa/stats.ts                  tasas de QA: fallos, pruebas inestables, fallos excusados y retrabajos
 src/approvals.ts                 aprobación atada al hash
 src/api/server.ts                API HTTP local y archivos de la pantalla (WP-ADR-047 y 048)
 web/                             la pantalla: una página, sus estilos, su comportamiento y sus textos

@@ -27,6 +27,11 @@ export interface QaProfile {
   lead?: AgentSettings;
   /** How a run prepares, removes and verifies its test data (WP-ADR-055). Without it, a run only gets the name of its data space. */
   testData?: TestDataSettings;
+  /**
+   * What marks a smoke test: a text in its name, or one of its tags (WP-ADR-056). A failure an open
+   * ticket explains is excused only when the smoke passed. Default: the rest of the run is the smoke.
+   */
+  smoke?: string[];
 }
 
 /** Classifying failures reads a diff, a few tests and logs; it writes and runs nothing. */

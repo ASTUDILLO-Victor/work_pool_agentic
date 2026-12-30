@@ -5,7 +5,7 @@ import path from 'node:path';
 import { addWorktree, removeWorktree } from '../git.ts';
 import { checkEnvironment } from '../handlers/context.ts';
 import { runProcess } from '../process.ts';
-import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult, SuiteRunOptions } from './adapters.ts';
+import type { FailedTest, SuiteAdapter, SuiteProfile, SuiteResult, SuiteRunOptions, TestOutcome } from './adapters.ts';
 
 function decodeOnce(text: string): string {
   return text
@@ -28,9 +28,10 @@ const FAILURE = new RegExp(String.raw`<failure${ATTRIBUTES}\s*\/?>`);
 const SKIPPED = new RegExp(String.raw`<skipped${ATTRIBUTES}\s*\/?>`);
 const attribute = (attributes: string, name: string): string | undefined => new RegExp(String.raw`\s${name}="([^"]*)"`).exec(attributes)?.[1];
 
-/** Counts the test cases of a JUnit report and extracts the failing ones. */
-export function parseJunit(xml: string): Pick<SuiteResult, 'total' | 'passed' | 'failed' | 'skipped' | 'failures'> {
+/** Counts the test cases of a JUnit report, extracts the failing ones and lists how each one ended. */
+export function parseJunit(xml: string): Pick<SuiteResult, 'total' | 'passed' | 'failed' | 'skipped' | 'failures' | 'tests'> {
   const failures: FailedTest[] = [];
+  const tests: TestOutcome[] = [];
   let total = 0;
   let skipped = 0;
   for (const match of xml.matchAll(TESTCASE)) {
@@ -38,11 +39,13 @@ export function parseJunit(xml: string): Pick<SuiteResult, 'total' | 'passed' | 
     const attributes = match[1] ?? '';
     const body = match[3] ?? '';
     const name = decode(attribute(attributes, 'name') ?? '(unnamed)');
-    if (SKIPPED.test(body)) skipped++;
+    const wasSkipped = SKIPPED.test(body);
+    if (wasSkipped) skipped++;
     const failure = FAILURE.exec(body);
     if (failure) failures.push({ name, message: decode(attribute(failure[1] ?? '', 'message') ?? 'failed').trim() });
+    tests.push({ name, outcome: failure ? 'failed' : wasSkipped ? 'skipped' : 'passed' });
   }
-  return { total, failed: failures.length, skipped, passed: total - failures.length - skipped, failures };
+  return { total, failed: failures.length, skipped, passed: total - failures.length - skipped, failures, tests };
 }
 
 export class NodeTestSuiteAdapter implements SuiteAdapter {

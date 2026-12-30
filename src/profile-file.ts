@@ -11,7 +11,7 @@ import { codeHostProfileProblems, type CodeHostProfile } from './codehost/types.
 import { knowledgeProfileProblems } from './knowledge/draft.ts';
 import type { KnowledgeProfile } from './knowledge/types.ts';
 import type { AgentSettings, ProjectProfile, QaProfile, SetupCommand, TicketSettings } from './projects.ts';
-import type { Environment, SuiteProfile } from './qa/adapters.ts';
+import { smokeProblems, type Environment, type SuiteProfile } from './qa/adapters.ts';
 import { testDataProblems } from './qa/test-data.ts';
 import { RISKS, type Check } from './queue.ts';
 import { queueSettingsProblems, type QueueSettings } from './queue-classes.ts';
@@ -193,6 +193,7 @@ export function profileProblems(raw: unknown): string[] {
       if (!isObject(suite) || !isText(suite.repo) || !isText(suite.ref)) problems.push('qa.suite is required: { kind, repo, ref }');
       else if (suite.kind !== 'node-test' && suite.kind !== 'k0lmena') problems.push('qa.suite.kind is node-test or k0lmena');
       else if (suite.kind === 'k0lmena' && !isText(suite.profile)) problems.push('qa.suite.profile is required for a k0lmena suite');
+      else if (suite.retries !== undefined && (suite.kind !== 'k0lmena' || !Number.isInteger(suite.retries) || (suite.retries as number) < 0 || (suite.retries as number) > 5)) problems.push('qa.suite.retries is a whole number from 0 to 5, for a k0lmena suite: how many times a failed scenario runs again');
       const environment = raw.qa.environment;
       if (!isObject(environment)) problems.push('qa.environment is required');
       else {
@@ -213,6 +214,7 @@ export function profileProblems(raw: unknown): string[] {
       }
       if (raw.qa.lead !== undefined) problems.push(...settingsProblems('qa.lead', raw.qa.lead));
       if (raw.qa.testData !== undefined) problems.push(...testDataProblems(raw.qa.testData));
+      if (raw.qa.smoke !== undefined) problems.push(...smokeProblems(raw.qa.smoke));
     }
   }
 

@@ -122,7 +122,12 @@ export interface QaEvidence {
   healthyAfter: boolean | null;
   /** Why the project's own command could not prepare the test data of the run, so no test ran (WP-ADR-055). */
   dataError?: string | null;
+  /** Failed tests an open ticket explains, with the smoke of the run passed (section 7.4, WP-ADR-056): they do not fail the change. */
+  excused?: Array<{ test: string; issue: string; url: string }>;
 }
+
+export const excusedTestLine = (excused: { test: string; issue: string; url: string }): string =>
+  `QA test "${excused.test}" failed as its open ticket ${excused.issue} says${excused.url ? ` (${excused.url})` : ''}: an expected failure, not counted against the change`;
 
 /** A failed QA test as the verdict, the contract and the Lead quote it. */
 export const failedTestLine = (failure: { name: string; message: string }): string => `QA test "${failure.name}" failed: ${failure.message}`;
@@ -133,7 +138,8 @@ export const blockedTestLine = (test: { name: string; message: string }): string
  * the right version was deployed and the environment stayed healthy through the tests. A test the
  * suite cannot run as written blocks QA instead of failing it: no rework of the code can fix the
  * suite. A test that passed only on a retry caps the verdict at PASSED_WITH_WARNINGS (section 7.4), and
- * so does a version only the operator attests (QA.txt v1.1 section 2.3). Test data that could not be
+ * so do a failure an open ticket explains (same section) and a version only the operator attests
+ * (QA.txt v1.1 section 2.3). Test data that could not be
  * prepared is a data cause, which blocks; unless the environment stopped answering, which explains it.
  */
 export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
@@ -152,12 +158,21 @@ export function deriveQaVerdict(evidence: QaEvidence): DevJudgement {
   if (evidence.healthyAfter === false) return { verdict: 'INFRA_FAILURE', status: 'failed', reasons: ['the environment was not healthy after the tests, so failures cannot be blamed on the product'] };
   if (evidence.suite.total === 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: ['the suite ran no test'] };
   const blocked = (evidence.suite.blocked ?? []).map(blockedTestLine);
-  if (evidence.suite.failed > 0) {
-    return { verdict: 'FAILED', status: 'completed', reasons: [...evidence.suite.failures.map(failedTestLine), ...blocked] };
+  // An expected failure is left out of what fails the change; it comes back below as a warning.
+  const excused = (evidence.excused ?? []).filter((entry) => evidence.suite!.failures.some((failure) => failure.name === entry.test));
+  const excusedNames = new Set(excused.map((entry) => entry.test));
+  const failures = evidence.suite.failures.filter((failure) => !excusedNames.has(failure.name));
+  const failed = evidence.suite.failed - (evidence.suite.failures.length - failures.length);
+  if (failed > 0) {
+    return { verdict: 'FAILED', status: 'completed', reasons: [...failures.map(failedTestLine), ...blocked] };
   }
   if (blocked.length > 0) return { verdict: 'BLOCKED', status: 'blocked', reasons: blocked };
-  if (evidence.suite.exitCode !== 0) return { verdict: 'FAILED', status: 'completed', reasons: [`the suite exited with ${evidence.suite.exitCode}`] };
-  const warnings = (evidence.suite.flaky ?? []).map((name) => `QA test passed only on a retry, so it is flaky: ${name}`);
+  // A runner that reports a failed test exits with an error: that is explained when every failure is an expected one.
+  // One that did not finish (no exit code) is never explained.
+  if (evidence.suite.exitCode !== 0 && (excused.length === 0 || evidence.suite.exitCode === null)) {
+    return { verdict: 'FAILED', status: 'completed', reasons: [`the suite exited with ${evidence.suite.exitCode}`] };
+  }
+  const warnings = [...excused.map(excusedTestLine), ...(evidence.suite.flaky ?? []).map((name) => `QA test passed only on a retry, so it is flaky: ${name}`)];
   // Exploratory QA with a warning (QA.txt v1.1 section 2.3): the tests passed, but on a version only the operator vouches for.
   if (evidence.level === 'OPERATOR_ATTESTED') warnings.push('the deployed version rests on the operator\'s word: the environment does not report its commit');
   if (warnings.length > 0) return { verdict: 'PASSED_WITH_WARNINGS', status: 'completed', reasons: warnings };

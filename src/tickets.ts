@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Queryable } from './db/pool.ts';
-import type { Actor } from './events.ts';
+import { emit, tx, type Actor } from './events.ts';
 import { deliveryOf, suiteOverrideOf, ticketApprovalItem, ticketOf, type Subject, type TicketRef } from './handlers/followups.ts';
 import type { Classification, FailureCause } from './handlers/lead.ts';
 import { requireProject, type Project } from './projects.ts';
@@ -33,8 +33,8 @@ export const trackerFor: TrackerFactory = (profile) => {
 const sameText = (a: string, b: string): boolean => a.replace(/\s+/g, ' ').trim().toLowerCase() === b.replace(/\s+/g, ' ').trim().toLowerCase();
 const keyOf = (projectId: string, text: string): string => crypto.createHash('sha256').update(`${projectId}\n${text.replace(/\s+/g, ' ').trim().toLowerCase()}`).digest('hex').slice(0, 16);
 
-/** Names a failed test of a project across QA runs. */
-export const testKey = (projectId: string, test: string): string => keyOf(projectId, `test:${test}`);
+/** Names a failed test of a project across QA runs, whatever its capitals and the spaces around and inside it. */
+export const testKey = (projectId: string, test: string): string => keyOf(projectId, `test:${test.trim()}`);
 
 export function newTicketId(now: Date): string {
   return `TK-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex')}`;
@@ -43,18 +43,76 @@ export function newTicketId(now: Date): string {
 export interface KnownIssue {
   issue: string;
   url: string;
-  /** The approval that created or linked it. */
-  approval: string;
+  /** The approval that created or linked it; null when a person linked the test by hand. */
+  approval: string | null;
 }
 
 const TRACKER_EVENTS = "type IN ('tracker.issue_created', 'tracker.issue_linked')";
-type IssueRow = { work_item_id: string; payload: { issue?: string; issue_url?: string } };
+const UNLINKED = 'tracker.issue_unlinked';
+type IssueRow = { type?: string; work_item_id: string | null; payload: { issue?: string; issue_url?: string; tests?: string[]; test_keys?: string[] } };
 const toKnown = (row: IssueRow | undefined): KnownIssue | null => (row?.payload.issue ? { issue: row.payload.issue, url: row.payload.issue_url ?? '', approval: row.work_item_id } : null);
+const origin = (known: KnownIssue): string => (known.approval ? `from ${known.approval}` : 'linked by a person');
 
-/** The ticket that already reports a failed test of this project. */
+/** The ticket that reports a failed test of this project now: its latest link, unless a person took it back. */
 export async function knownIssueOfTest(db: Queryable, projectId: string, key: string): Promise<KnownIssue | null> {
-  const { rows } = await db.query<IssueRow>(`SELECT work_item_id, payload FROM events WHERE project_id = $1 AND ${TRACKER_EVENTS} AND payload->'test_keys' ? $2 ORDER BY seq DESC LIMIT 1`, [projectId, key]);
-  return toKnown(rows[0]);
+  const { rows } = await db.query<IssueRow>(
+    `SELECT type, work_item_id, payload FROM events WHERE project_id = $1 AND type IN ('tracker.issue_created', 'tracker.issue_linked', '${UNLINKED}') AND payload->'test_keys' ? $2 ORDER BY seq DESC LIMIT 1`,
+    [projectId, key],
+  );
+  return rows[0]?.type === UNLINKED ? null : toKnown(rows[0]);
+}
+
+export interface KnownTest extends KnownIssue {
+  test: string;
+}
+
+/** Every test of a project that has a ticket now, by name. */
+export async function knownTests(db: Queryable, projectId: string): Promise<KnownTest[]> {
+  const { rows } = await db.query<IssueRow>(`SELECT type, work_item_id, payload FROM events WHERE project_id = $1 AND type IN ('tracker.issue_created', 'tracker.issue_linked', '${UNLINKED}') ORDER BY seq`, [projectId]);
+  const byKey = new Map<string, KnownTest>();
+  for (const row of rows) {
+    const keys = row.payload.test_keys ?? [];
+    keys.forEach((key, index) => {
+      const known = toKnown(row);
+      if (row.type === UNLINKED || !known) byKey.delete(key);
+      else byKey.set(key, { ...known, test: row.payload.tests?.[index] ?? key });
+    });
+  }
+  return [...byKey.values()].sort((a, b) => a.test.localeCompare(b.test));
+}
+
+/**
+ * A person says an issue the tracker already has explains a failing test (section 7.4): while that
+ * issue stays open, the failure is an expected one. The tracker is asked first, because an issue that
+ * does not exist or is closed explains nothing.
+ */
+export async function linkTestToIssue(db: Queryable, link: { projectId: string; test: string; issue: string; note?: string }, now: Date, actor: Actor, trackers: TrackerFactory = trackerFor): Promise<{ issue: TrackerIssue; replaced: KnownIssue | null }> {
+  const test = link.test.trim();
+  if (!test) throw new Error('ticket link needs --test "<the name of the test, as the suite reports it>".');
+  const project = await requireProject(db, link.projectId);
+  const tracker = project.profile.tracker;
+  if (!tracker) throw new Error(`Project ${project.id} declares no tracker, so it has no issue to link a test to.`);
+  const issue = await trackers(tracker).status(link.issue);
+  if (!issue) throw new Error(`${tracker.kind} has no issue ${link.issue}, or this account cannot see it.`);
+  if (issue.closed) throw new Error(`${issue.id} is ${issue.status} (closed): a closed issue does not explain a failing test.`);
+  const key = testKey(project.id, test);
+  const replaced = await knownIssueOfTest(db, project.id, key);
+  await tx(db, async (client) => {
+    emit(client, { type: 'tracker.issue_linked', actor, occurredAt: now, projectId: project.id, payload: { issue: issue.id, issue_url: issue.url, tracker: targetOf(tracker), subject: issue.subject, status: issue.status, tests: [test], test_keys: [key], manual: true, note: link.note?.trim() || null } });
+  });
+  return { issue, replaced };
+}
+
+/** A person takes a link back: the test has no ticket any more, and its failure counts again. */
+export async function unlinkTest(db: Queryable, projectId: string, test: string, note: string, now: Date, actor: Actor): Promise<KnownIssue> {
+  if (!note.trim()) throw new Error('ticket unlink needs --note with the reason.');
+  const key = testKey(projectId, test.trim());
+  const known = await knownIssueOfTest(db, projectId, key);
+  if (!known) throw new Error(`"${test.trim()}" has no ticket in project ${projectId}.`);
+  await tx(db, async (client) => {
+    emit(client, { type: UNLINKED, actor, occurredAt: now, projectId, payload: { issue: known.issue, issue_url: known.url, tests: [test.trim()], test_keys: [key], note: note.trim() } });
+  });
+  return known;
 }
 
 /** The ticket a proposal with this key already became. */
@@ -216,7 +274,7 @@ export async function proposeFromQaItem(db: Queryable, dataDir: string, qaItemId
     const lead = leadOf(named.name);
     if (lead && lead.cause !== 'product') throw new Error(`The QA Lead blamed "${named.name}" on ${lead.cause} (${lead.reason}): that is not a product bug, so it gets no ticket.`);
     const known = await knownIssueOfTest(db, project.id, testKey(project.id, named.name));
-    if (known) throw new Error(`"${named.name}" already has a ticket: ${known.issue} (${known.url}), from ${known.approval}.`);
+    if (known) throw new Error(`"${named.name}" already has a ticket: ${known.issue} (${known.url}), ${origin(known)}.`);
     chosen = [toFailure(named)];
   } else {
     const candidates = failures.filter((failure) => (leadOf(failure.name)?.cause ?? 'product') === 'product').map(toFailure);
@@ -275,7 +333,7 @@ export async function proposeFromFile(db: Queryable, dataDir: string, projectId:
   });
   const key = keyOf(project.id, `subject:${draft.subject}`);
   const known = await knownIssueOfProposal(db, project.id, key);
-  if (known) throw new Error(`A ticket with that subject was already registered: ${known.issue} (${known.url}), from ${known.approval}.`);
+  if (known) throw new Error(`A ticket with that subject was already registered: ${known.issue} (${known.url}), ${origin(known)}.`);
   const id = newTicketId(now);
   const folder = writeTicketFolder(path.join(dataDir, 'tickets', id), draft, attachments);
   const ticket = ticketRef(id, folder, project.profile.tracker, key, project.id, [], null);

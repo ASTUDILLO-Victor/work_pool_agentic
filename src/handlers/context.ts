@@ -12,6 +12,7 @@ import type { Provider } from '../provider/types.ts';
 import type { QaAdapters } from '../qa/adapters.ts';
 import type { Check } from '../queue.ts';
 import { configuredSecretNames, redact, resolveSecrets, withoutSecretVariables } from '../secrets.ts';
+import type { TrackerFactory } from '../tickets.ts';
 import type { CheckResult } from './verdicts.ts';
 
 export interface HandlerContext {
@@ -30,6 +31,8 @@ export interface HandlerContext {
   knowledge?: KnowledgeFactory;
   /** How the code host of a project is reached (WP-ADR-052). Default: codeHostFor. */
   codeHosts?: CodeHostFactory;
+  /** How the tracker of a project is asked whether a ticket is still open (WP-ADR-056). Default: trackerFor. */
+  trackers?: TrackerFactory;
 }
 
 export const actorOf = (ctx: HandlerContext): Actor => ({ kind: 'system', id: ctx.workerId });

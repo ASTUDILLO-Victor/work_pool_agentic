@@ -689,11 +689,40 @@ function timesTables(stages) {
   )));
 }
 
+/** 0.024 as "2.4 %"; nothing to divide by as a dash. */
+const share = (value) => (value === null || value === undefined ? '–' : `${(value * 100).toFixed(value > 0 && value < 0.1 ? 1 : 0)} %`);
+
+/**
+ * Per project: how often tests fail, how often one is unstable, and how many reworks QA sends back.
+ * The tests behind those numbers go under the table, by name: as columns they would not fit.
+ */
+function qualityTable(projects) {
+  const table = h('div', { class: 'table-wrap' }, h('table', { class: 'quality' },
+    h('thead', {}, h('tr', {}, ['col.project', 'quality.runs', 'quality.tests', 'quality.failure', 'quality.flaky', 'quality.excused', 'quality.rework'].map((key, index) => h('th', { scope: 'col', class: index > 0 ? 'number' : null }, t(key))))),
+    h('tbody', {}, projects.map((row) => h('tr', {},
+      h('td', {}, row.projectId),
+      h('td', { class: 'number' }, row.runs),
+      h('td', { class: 'number' }, row.tests),
+      h('td', { class: 'number' }, share(row.testFailureRate)),
+      h('td', { class: 'number' }, share(row.flakyTestRate)),
+      h('td', { class: 'number' }, row.expectedFailures),
+      h('td', { class: 'number' }, row.reworkRate === null ? '–' : row.reworkRate.toFixed(2)),
+    ))),
+  ));
+  const named = projects.filter((row) => row.flaky.length + row.expected.length > 0).map((row) => h('dl', { class: 'facts' },
+    row.flaky.length > 0 ? [h('dt', {}, t('quality.unstable', { project: row.projectId })), h('dd', {}, row.flaky.map((entry) => h('div', {}, t('quality.times', { test: entry.test, n: entry.runs }))))] : null,
+    row.expected.length > 0 ? [h('dt', {}, t('quality.expected', { project: row.projectId })), h('dd', {}, row.expected.map((entry) => h('div', {}, t('quality.ticket', { test: entry.test, n: entry.runs, issue: entry.issue }))))] : null,
+  ));
+  return [table, ...named];
+}
+
 async function renderActivity(main) {
-  const [events, times] = await Promise.all([api('/events?limit=150'), api('/timings?days=30')]);
+  const [events, times, quality] = await Promise.all([api('/events?limit=150'), api('/timings?days=30'), api('/qa-stats?days=30')]);
   fill(main,
     h('h2', {}, t('activity.title')),
     events.length > 0 ? eventsTable(events) : h('p', { class: 'empty' }, t('activity.empty')),
+    h('h2', { class: 'second' }, t('quality.title', { days: quality.days })),
+    quality.projects.length > 0 ? qualityTable(quality.projects) : h('p', { class: 'empty' }, t('quality.empty')),
     h('h2', { class: 'second' }, t('times.title', { days: times.days })),
     times.stages.length > 0 ? timesTables(times.stages) : h('p', { class: 'empty' }, t('times.empty')),
   );

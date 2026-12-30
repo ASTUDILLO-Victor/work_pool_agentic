@@ -25,6 +25,7 @@ import { LeaseStateError, toLease, type Lease } from '../leases.ts';
 import { getProject } from '../projects.ts';
 import { cancelDeployment, claimDeployment, openDeployments, reportDeployment } from '../qa/deploy-manual.ts';
 import { AdmissionError, getWorkItem, listItems, type WorkItem } from '../queue.ts';
+import { qaStats } from '../qa/stats.ts';
 import { listNamespaces, pendingNamespaces, type DataNamespace } from '../qa/test-data.ts';
 import { resourceOverview } from '../recovery.ts';
 import { queueClassesOf, DEFAULT_QUEUE_CLASS } from '../queue-classes.ts';
@@ -272,6 +273,15 @@ async function timings(ctx: ApiContext, url: URL) {
   return { days, since, stages: await timingStats(ctx.db, { since, ...(projectId ? { projectId } : {}), ...(queueClass ? { queueClass } : {}) }) };
 }
 
+/** How often tests fail, how often one is unstable and how many reworks QA sends back (QA.txt 13.1). */
+async function quality(ctx: ApiContext, url: URL) {
+  const asked = Number(url.searchParams.get('days') ?? 30);
+  const days = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 3650) : 30;
+  const projectId = url.searchParams.get('project');
+  const since = new Date(ctx.now().getTime() - days * 86_400_000);
+  return { days, since, projects: await qaStats(ctx.db, { since, ...(projectId ? { projectId } : {}) }) };
+}
+
 async function inboxView(ctx: ApiContext) {
   const deployments = await openDeployments(ctx.db);
   return {
@@ -448,6 +458,8 @@ export async function route(ctx: ApiContext, method: string, url: URL, body: Rec
       return id === undefined ? events(ctx, url) : notFound('That address');
     case 'timings':
       return id === undefined ? timings(ctx, url) : notFound('That address');
+    case 'qa-stats':
+      return id === undefined ? quality(ctx, url) : notFound('That address');
     default:
       return notFound('That address');
   }

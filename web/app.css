@@ -153,6 +153,9 @@ th.number, td.number { text-align: right; white-space: nowrap; padding-right: 1.
 /* The tables of times line up with each other, whatever each one holds. */
 table.times { table-layout: fixed; min-width: 40rem; }
 table.times th:first-child { width: 36%; }
+/* The rates of QA: numbers only; the names of the tests behind them go under the table. */
+table.quality { min-width: 34rem; }
+table.quality + .facts, .table-wrap + .facts { margin-top: 1rem; }
 main > h2.second { margin-top: 2.5rem; }
 .panel > p { margin-bottom: 0.75rem; }
 .table-wrap { overflow-x: auto; }

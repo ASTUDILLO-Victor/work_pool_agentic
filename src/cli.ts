@@ -25,7 +25,8 @@ import { entryStaleReason, knowledgeFor, proposeEntry } from './knowledge.ts';
 import { keywordsOf } from './knowledge/consult.ts';
 import { draftFileOf } from './knowledge/draft.ts';
 import { DEFAULT_MAX_ENTRIES, describeTarget, targetOf as knowledgeTargetOf } from './knowledge/types.ts';
-import { attachmentsPath, draftPath, draftStaleReason, issueOfApproval, proposeAgain, proposeFromFile, proposeFromQaItem, trackerFor, type Proposed } from './tickets.ts';
+import { attachmentsPath, draftPath, draftStaleReason, issueOfApproval, knownTests, linkTestToIssue, proposeAgain, proposeFromFile, proposeFromQaItem, trackerFor, unlinkTest, type Proposed } from './tickets.ts';
+import { percent, qaStats } from './qa/stats.ts';
 import { trackerProfileProblems, type TrackerProfile } from './tracker/types.ts';
 import { queueDelivery, verifyDelivery } from './delivery.ts';
 import { changeNameFrom, isChangeName, PLAN_FILE, type SpecPlan } from './spec/plan.ts';
@@ -168,6 +169,19 @@ Product bugs in the team's tracker (WP-ADR-031)
                              The issue an approved ticket became, and its status in the tracker now.
                              Approving a ticket creates the issue exactly as proposed, unless one with
                              the same subject exists. The harness never edits nor closes an issue.
+
+Expected failures and unstable tests (WP-ADR-056)
+  ticket link <project> --test "<name>" --issue <id> [--note "<text>"]
+                             Say that an open issue of the tracker explains a failing test. A test whose
+                             ticket the harness created is linked on its own. While the issue is open
+                             and the smoke of the run passes, a run that fails that test ends
+                             PASSED_WITH_WARNINGS instead of FAILED, and says so.
+  ticket unlink <project> --test "<name>" --note "<why>"
+                             Take a link back: the failure counts again.
+  ticket known <project>     The tests that have a ticket, and what the tracker says of each one now.
+  qa stats [--project <id>] [--days 30]
+                             Test failure rate, flaky test rate and rework rate, with the tests that
+                             passed only on a retry and the ones excused by an open ticket.
 
 Code host of a project (WP-ADR-052; optional, declared in its profile as "codeHost")
   codehost check <project>   Ask the host, reading only: whose token it is and which project it sees, and
@@ -737,6 +751,80 @@ async function ticketStatus(pool: Pool, args: string[]): Promise<number> {
   if (!project.profile.tracker) throw new Error(`${id} registered ${registered.issue} (${registered.url}), but project ${project.id} declares no tracker now to ask for its status.`);
   const issue = await trackerFor(project.profile.tracker).status(registered.issue);
   console.log(issue ? `${id}: ${ticket.tracker.kind} ${issue.id} is ${issue.status}${issue.closed ? ' (closed)' : ''}: ${issue.url}\n  subject: ${issue.subject}` : `${id}: ${ticket.tracker.kind} no longer has the issue ${registered.issue} (${registered.url}), or this account cannot see it.`);
+  return 0;
+}
+
+/** ticket link: a person says an issue of the tracker explains a failing test (section 7.4, WP-ADR-056). */
+async function ticketLink(pool: Pool, args: string[]): Promise<number> {
+  const projectId = args[0];
+  const test = option(args, '--test');
+  const issue = option(args, '--issue');
+  if (!projectId || projectId.startsWith('--') || !test || !issue) throw new Error('ticket link needs a project, --test "<the name of the test>" and --issue <its id in the tracker>.');
+  const note = option(args, '--note');
+  const linked = await linkTestToIssue(pool, { projectId, test, issue, ...(note ? { note } : {}) }, new Date(), person());
+  console.log(`"${test.trim()}" is explained by ${linked.issue.id} (${linked.issue.status}): ${linked.issue.url}`);
+  if (linked.replaced && linked.replaced.issue !== linked.issue.id) console.log(`  It was linked to ${linked.replaced.issue} before.`);
+  console.log('  While that issue is open, a QA run that fails this test does not fail the change, as long as the smoke of the run passes.');
+  return 0;
+}
+
+async function ticketUnlink(pool: Pool, args: string[]): Promise<number> {
+  const projectId = args[0];
+  const test = option(args, '--test');
+  if (!projectId || projectId.startsWith('--') || !test) throw new Error('ticket unlink needs a project, --test "<the name of the test>" and --note "<why>".');
+  const known = await unlinkTest(pool, projectId, test, option(args, '--note') ?? '', new Date(), person());
+  console.log(`"${test.trim()}" is no longer linked to ${known.issue}: a run that fails it fails the change again.`);
+  return 0;
+}
+
+/** ticket known: the tests of a project that have a ticket, and what the tracker says of each one now. */
+async function ticketKnown(pool: Pool, args: string[]): Promise<number> {
+  const projectId = args[0];
+  if (!projectId || projectId.startsWith('--')) throw new Error('ticket known needs a project id.');
+  const project = await requireProject(pool, projectId);
+  const known = await knownTests(pool, project.id);
+  if (known.length === 0) {
+    console.log(`No test of ${project.id} has a ticket.`);
+    return 0;
+  }
+  const tracker = project.profile.tracker;
+  const adapter = tracker ? trackerFor(tracker) : null;
+  const states = new Map<string, string>();
+  for (const issue of new Set(known.map((entry) => entry.issue))) {
+    if (!adapter) {
+      states.set(issue, 'the project declares no tracker now: its failure counts');
+      continue;
+    }
+    try {
+      const found = await adapter.status(issue);
+      states.set(issue, !found ? 'the tracker has no such issue: its failure counts' : found.closed ? `${found.status} (closed): the test must pass again` : `${found.status} (open): an expected failure while the smoke passes`);
+    } catch (error) {
+      states.set(issue, `the tracker did not answer (${(error as Error).message}): its failure counts`);
+    }
+  }
+  for (const entry of known) console.log(`${entry.issue.padEnd(12)} ${entry.test}\n${''.padEnd(13)}${states.get(entry.issue)}${entry.approval ? `; from ${entry.approval}` : '; linked by a person'}`);
+  return 0;
+}
+
+/** qa stats: how often tests fail, how often one is unstable, and how many reworks QA sends back (QA.txt 13.1). */
+async function qaStatsReport(pool: Pool, args: string[]): Promise<number> {
+  const days = Number(option(args, '--days') ?? 30);
+  if (!Number.isFinite(days) || days <= 0) throw new Error('--days is a number of days, greater than 0.');
+  const projectId = option(args, '--project');
+  const stats = await qaStats(pool, { since: new Date(Date.now() - days * 86_400_000), ...(projectId ? { projectId } : {}) });
+  if (stats.length === 0) {
+    console.log(`No QA suite ran in the last ${days} day(s)${projectId ? ` for ${projectId}` : ''}.`);
+    return 0;
+  }
+  for (const entry of stats) {
+    console.log(`${entry.projectId}, last ${days} day(s): ${entry.runs} suite run(s) of ${entry.items} QA item(s), ${entry.tests} test(s)`);
+    console.log(`  test failure rate  ${percent(entry.testFailureRate).padStart(6)}  ${entry.failedTests} failed`);
+    console.log(`  flaky test rate    ${percent(entry.flakyTestRate).padStart(6)}  ${entry.flakyTests} passed only on a retry`);
+    console.log(`  expected failures  ${String(entry.expectedFailures).padStart(6)}  not counted: their ticket was open and the smoke passed`);
+    console.log(`  rework rate        ${(entry.reworkRate === null ? 'n/a' : entry.reworkRate.toFixed(2)).padStart(6)}  ${entry.reworks} rework(s) sent back by QA`);
+    if (entry.flaky.length > 0) console.log(`  most unstable:\n${entry.flaky.map((test) => `    ${String(test.runs).padStart(3)} run(s)  ${test.test}`).join('\n')}`);
+    if (entry.expected.length > 0) console.log(`  expected to fail:\n${entry.expected.map((test) => `    ${String(test.runs).padStart(3)} run(s)  ${test.test}  (ticket ${test.issue})`).join('\n')}`);
+  }
   return 0;
 }
 
@@ -1406,6 +1494,12 @@ async function main(argv: string[]): Promise<number> {
     case 'ticket':
       if (sub === 'propose') return withPool(config, (pool) => ticketPropose(config, pool, rest));
       if (sub === 'status') return withPool(config, (pool) => ticketStatus(pool, rest));
+      if (sub === 'link') return withPool(config, (pool) => ticketLink(pool, rest));
+      if (sub === 'unlink') return withPool(config, (pool) => ticketUnlink(pool, rest));
+      if (sub === 'known') return withPool(config, (pool) => ticketKnown(pool, rest));
+      break;
+    case 'qa':
+      if (sub === 'stats') return withPool(config, (pool) => qaStatsReport(pool, rest));
       break;
     case 'intake':
       if (sub === 'serve') return intakeServe(config, rest);

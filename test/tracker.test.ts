@@ -543,15 +543,24 @@ describe('tickets for the team tracker', () => {
     assert.deepEqual(rows, [{ type: 'tracker.issue_linked', issue: '26001' }]);
   });
 
-  test('once a defect has its ticket, a later run that fails the same test proposes nothing new', async () => {
+  test('once a defect has its ticket, a later run that fails the same test proposes nothing new: while the ticket is open it is an expected failure', async () => {
     const first = await runQa('QA-1', [PLATES], PRODUCT);
     await decideApproval(pool, first.tickets[0]!.id, 'approved', person, undefined, new Date());
 
     const second = await runQa('QA-2', [PLATES], PRODUCT);
     assert.deepEqual(second.tickets, []);
+    assert.equal(second.item.verdict, 'PASSED_WITH_WARNINGS', 'the team already knows: the failure is not counted against the base again (section 7.4)');
     const { rows } = await pool.query("SELECT payload FROM events WHERE work_item_id = 'QA-2' AND type = 'work_item.completed'");
-    assert.deepEqual(rows[0].payload.known_issues, [{ test: PLATES.name, issue: '27600', url: `${redmine.url}/issues/27600` }]);
+    assert.deepEqual(rows[0].payload.expected_failures, [{ test: PLATES.name, issue: '27600', url: `${redmine.url}/issues/27600` }]);
     await assert.rejects(proposeFromQaItem(pool, project.dataDir, 'QA-2', PLATES.name, new Date(), person), /already has a ticket: 27600/);
+
+    // The team closes the ticket: from then on the test must pass, and a run that fails it fails again.
+    redmine.issues[0]!.closed = true;
+    const third = await runQa('QA-3', [PLATES], PRODUCT);
+    assert.equal(third.item.verdict, 'FAILED');
+    assert.deepEqual(third.tickets, [], 'it still has its ticket, so nothing new is drafted');
+    const completed = await pool.query("SELECT payload FROM events WHERE work_item_id = 'QA-3' AND type = 'work_item.completed'");
+    assert.deepEqual(completed.rows[0].payload.known_issues, [{ test: PLATES.name, issue: '27600', url: `${redmine.url}/issues/27600` }]);
   });
 
   test('several product failures of one run are one draft; a later run reports only what has no ticket yet', async () => {
@@ -572,8 +581,10 @@ describe('tickets for the team tracker', () => {
     const second = await runQa('QA-2', [COMBO, STOCK], answering([[COMBO.name, 'product: the combo query has no company filter'], [STOCK.name, 'product: the stock is not clamped']]));
     assert.equal(second.tickets.length, 1);
     assert.deepEqual(ticketOf(second.tickets[0]!)!.tests, [STOCK.name], 'the combo already has its ticket');
+    assert.equal(second.item.verdict, 'FAILED', 'the new failure fails the run; the one with an open ticket is left out of it');
     const { rows } = await pool.query("SELECT payload FROM events WHERE work_item_id = 'QA-2' AND type = 'work_item.completed'");
-    assert.deepEqual(rows[0].payload.known_issues, [{ test: COMBO.name, issue: '27600', url: `${redmine.url}/issues/27600` }]);
+    assert.deepEqual(rows[0].payload.expected_failures, [{ test: COMBO.name, issue: '27600', url: `${redmine.url}/issues/27600` }]);
+    assert.equal(rows[0].payload.reasons.some((reason: string) => reason.includes(COMBO.name)), false);
     assert.equal(rows[0].payload.ticket_draft, second.tickets[0]!.id);
   });
 
